@@ -1,25 +1,27 @@
-From 987cf4f201def1900523369b736e9ed3644c5e66 Mon Sep 17 00:00:00 2001
+From 6d5b2ec3a05eb98af0bc91fb01ae1d2539be72d8 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 28 Nov 2026 15:44:53 +0300
 Subject: [PATCH] pipeline: simple: Faster contrast autofocus for the Qualcomm
  BPS
 
 Search from where the lens is instead of sweeping from the near end:
-coarse steps of a twelfth of the range in the direction that gets
-sharper, stop two steps past a clear peak and put the lens on the vertex
-of a Gaussian through the best measure and its neighbours, without a
-fine pass. Three frames of settling instead of five
-(LIBCAMERA_QCOM_BPS_AF_SETTLE to change it), the scene is watched every
-third frame, and the time of each search is logged.
+coarse steps of a twelfth of the range (double steps while nothing is
+sharp yet), towards infinity first from the upper two thirds, stop two
+steps past a clear peak and put the lens on the vertex of a Gaussian
+through the best measure and its nearest neighbours, without a fine
+pass. Three frames of settling instead of five
+(LIBCAMERA_QCOM_BPS_AF_SETTLE to change it). The scene is watched every
+third frame and smaller changes start a search, since one from the
+current position is short; the time of each search is logged.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_0146uC6EHM7KxhWz4MYhz5Mp
 ---
- src/libcamera/pipeline/simple/simple.cpp | 237 ++++++++++++++---------
- 1 file changed, 141 insertions(+), 96 deletions(-)
+ src/libcamera/pipeline/simple/simple.cpp | 262 ++++++++++++++---------
+ 1 file changed, 163 insertions(+), 99 deletions(-)
 
 diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
-index 58fd0a7..462fcb5 100644
+index 58fd0a7..cac2211 100644
 --- a/src/libcamera/pipeline/simple/simple.cpp
 +++ b/src/libcamera/pipeline/simple/simple.cpp
 @@ -10,6 +10,7 @@
@@ -114,7 +116,7 @@ index 58fd0a7..462fcb5 100644
  }
  
  void SimpleCameraData::bpsAfMove(int32_t position)
-@@ -1769,18 +1785,28 @@ void SimpleCameraData::bpsAfMove(int32_t position)
+@@ -1769,18 +1785,36 @@ void SimpleCameraData::bpsAfMove(int32_t position)
  		lastFocusPosition_ = position;
  	}
  	bpsAfPos_ = position;
@@ -135,7 +137,15 @@ index 58fd0a7..462fcb5 100644
  	bpsAfSceneMean_ = 0.0;
  	bpsAfState_ = BpsAfState::Scan;
 -	bpsAfMove(bpsAfMax_);
-+	bpsAfDir_ = bpsAfPos_ + bpsAfStep_ <= bpsAfMax_ ? 1 : -1;
++	/*
++	 * Most subjects sit in the lower third of the range (beyond about
++	 * 30 cm): from higher up, look towards infinity first.
++	 */
++	bpsAfDir_ = bpsAfPos_ > bpsAfMin_ + (bpsAfMax_ - bpsAfMin_) / 3 ? -1 : 1;
++	if (bpsAfPos_ + bpsAfStep_ > bpsAfMax_)
++		bpsAfDir_ = -1;
++	else if (bpsAfPos_ - bpsAfStep_ < bpsAfMin_)
++		bpsAfDir_ = 1;
 +	bpsAfLo_ = bpsAfHi_ = bpsAfPos_;
 +	bpsAfDrops_ = 0;
 +	/* Already in place: one frame for the measure to be a fresh one */
@@ -146,7 +156,7 @@ index 58fd0a7..462fcb5 100644
  }
  
  /*
-@@ -1826,6 +1852,28 @@ bool SimpleCameraData::bpsAfMeasure(const FrameBuffer *buffer, double *focus, do
+@@ -1826,6 +1860,28 @@ bool SimpleCameraData::bpsAfMeasure(const FrameBuffer *buffer, double *focus, do
  	return true;
  }
  
@@ -175,7 +185,7 @@ index 58fd0a7..462fcb5 100644
  void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
  {
  	if (bpsAfWait_) {
-@@ -1833,8 +1881,8 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+@@ -1833,8 +1889,8 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
  		return;
  	}
  
@@ -186,7 +196,23 @@ index 58fd0a7..462fcb5 100644
  		return;
  
  	double focus, mean;
-@@ -1858,7 +1906,7 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+@@ -1850,15 +1906,20 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+ 	}
+ 
+ 	if (bpsAfState_ == BpsAfState::Locked) {
+-		const bool changed = std::abs(mean - bpsAfRefMean_) > 0.2 * bpsAfRefMean_ ||
+-				     focus < 0.6 * bpsAfRefFocus_ || focus > 1.6 * bpsAfRefFocus_;
+-		const bool steady = std::abs(focus - bpsAfLastFocus_) < 0.1 * focus;
++		/*
++		 * A search from where the lens is costs little when nothing
++		 * changed (three positions): look again on smaller changes.
++		 */
++		const bool changed = std::abs(mean - bpsAfRefMean_) > 0.15 * bpsAfRefMean_ ||
++				     focus < 0.8 * bpsAfRefFocus_ || focus > 1.3 * bpsAfRefFocus_;
++		const double noise = bpsGain_ > 16 * bpsGainMin_ ? 0.25 : 0.15;
++		const bool steady = std::abs(focus - bpsAfLastFocus_) < noise * focus;
+ 		bpsAfLastFocus_ = focus;
+ 
  		bpsAfChanged_ = changed ? bpsAfChanged_ + 1 : 0;
  		bpsAfSteady_ = steady ? bpsAfSteady_ + 1 : 0;
  		/* The scene changed and stays still again: focus anew */
@@ -195,7 +221,7 @@ index 58fd0a7..462fcb5 100644
  			LOG(SimplePipeline, Debug)
  				<< "BPS autofocus: scene changed (focus " << focus
  				<< " / " << bpsAfRefFocus_ << ", mean " << mean
-@@ -1874,102 +1922,99 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+@@ -1874,102 +1935,105 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
  	bpsAfAcc_ += focus;
  	bpsAfSamples_++;
  	const unsigned int needed = bpsGain_ > 16 * bpsGainMin_ ? 2 : 1;
@@ -246,50 +272,12 @@ index 58fd0a7..462fcb5 100644
 -		const bool end = bpsAfPos_ <= bpsAfMin_;
 -		if (!pastPeak && !end) {
 -			bpsAfMove(bpsAfPos_ - bpsAfStep_);
+-			return;
+-		}
 +	bpsAfScan_.emplace_back(bpsAfPos_, focus);
 +	LOG(SimplePipeline, Debug)
 +		<< "BPS autofocus: lens " << bpsAfPos_ << " focus " << focus;
-+
-+	auto cmp = [](const auto &a, const auto &b) { return a.second < b.second; };
-+	const auto best = *std::max_element(bpsAfScan_.begin(), bpsAfScan_.end(), cmp);
-+	const double low = std::min_element(bpsAfScan_.begin(), bpsAfScan_.end(), cmp)->second;
-+	auto at = [&](int32_t p) -> double {
-+		for (const auto &s : bpsAfScan_)
-+			if (s.first == p)
-+				return s.second;
-+		return -1.0;
-+	};
-+
-+	if (bpsAfScan_.size() == 1) {
-+		bpsAfMove(bpsAfPos_ + bpsAfDir_ * bpsAfStep_);
-+		bpsAfHi_ = std::max(bpsAfHi_, bpsAfPos_);
-+		bpsAfLo_ = std::min(bpsAfLo_, bpsAfPos_);
-+		return;
-+	}
-+
-+	if (bpsAfScan_.size() == 2 && focus < 0.97 * bpsAfScan_[0].second) {
-+		/* Worse after the first step: go the other way */
-+		bpsAfDir_ = -bpsAfDir_;
-+	} else {
-+		bpsAfDrops_ = focus < 0.85 * best.second ? bpsAfDrops_ + 1 : 0;
-+	}
-+
-+	/* Past a clear peak: two lower measures, or one much lower */
-+	const bool clear = best.second > 1.15 * low;
-+	const bool past = clear && best.first != bpsAfPos_ &&
-+			  (bpsAfDrops_ >= 2 || focus < 0.6 * best.second);
-+
-+	const int32_t next = bpsAfDir_ > 0 ? bpsAfHi_ + bpsAfStep_ : bpsAfLo_ - bpsAfStep_;
-+	const bool inRange = bpsAfDir_ > 0 ? bpsAfHi_ < bpsAfMax_ : bpsAfLo_ > bpsAfMin_;
-+
-+	if (!past) {
-+		if (inRange) {
-+			bpsAfMove(next);
-+			bpsAfHi_ = std::max(bpsAfHi_, bpsAfPos_);
-+			bpsAfLo_ = std::min(bpsAfLo_, bpsAfPos_);
- 			return;
- 		}
--
+ 
 -		if (best->second < 1.1 * low) {
 -			/* No texture or too dark: towards infinity, wait for a change */
 -			LOG(SimplePipeline, Info) << "BPS autofocus: no peak found";
@@ -299,17 +287,12 @@ index 58fd0a7..462fcb5 100644
 -			bpsAfLastFocus_ = best->second;
 -			bpsAfNeedRef_ = false;
 -			bpsAfState_ = BpsAfState::Locked;
-+		/* End of the range: the other side if it has not been looked at */
-+		const bool otherSide = bpsAfDir_ > 0 ? bpsAfLo_ > bpsAfMin_ : bpsAfHi_ < bpsAfMax_;
-+		if (!clear && otherSide) {
-+			bpsAfDir_ = -bpsAfDir_;
-+			bpsAfDrops_ = 0;
-+			bpsAfMove(bpsAfDir_ > 0 ? bpsAfHi_ + bpsAfStep_ : bpsAfLo_ - bpsAfStep_);
-+			bpsAfHi_ = std::max(bpsAfHi_, bpsAfPos_);
-+			bpsAfLo_ = std::min(bpsAfLo_, bpsAfPos_);
- 			return;
- 		}
--
+-			return;
+-		}
++	auto cmp = [](const auto &a, const auto &b) { return a.second < b.second; };
++	const auto best = *std::max_element(bpsAfScan_.begin(), bpsAfScan_.end(), cmp);
++	const double low = std::min_element(bpsAfScan_.begin(), bpsAfScan_.end(), cmp)->second;
+ 
 -		/* Fine: half steps on either side of the best position */
 -		const int32_t p = best->first;
 -		const int32_t h = std::max(bpsAfStep_ / 2, 1);
@@ -317,7 +300,11 @@ index 58fd0a7..462fcb5 100644
 -		bpsAfFineIndex_ = 0;
 -		bpsAfState_ = BpsAfState::Fine;
 -		bpsAfMove(p - h);
--		return;
++	if (bpsAfScan_.size() == 1) {
++		bpsAfMove(bpsAfPos_ + bpsAfDir_ * bpsAfStep_);
++		bpsAfHi_ = std::max(bpsAfHi_, bpsAfPos_);
++		bpsAfLo_ = std::min(bpsAfLo_, bpsAfPos_);
+ 		return;
  	}
  
 -	/* Fine search */
@@ -325,11 +312,12 @@ index 58fd0a7..462fcb5 100644
 -	if (bpsAfFineIndex_ == 0) {
 -		bpsAfFineIndex_ = 2;
 -		bpsAfMove(bpsAfFine_[2].first);
-+	if (best.second < 1.1 * low) {
-+		/* No texture or too dark: towards infinity, wait for a change */
-+		bpsAfLock(bpsAfMin_ + (bpsAfMax_ - bpsAfMin_) / 5, best.second, mean,
-+			  "no peak");
- 		return;
+-		return;
++	if (bpsAfScan_.size() == 2 && focus < 0.97 * bpsAfScan_[0].second) {
++		/* Worse after the first step: go the other way */
++		bpsAfDir_ = -bpsAfDir_;
++	} else {
++		bpsAfDrops_ = focus < 0.85 * best.second ? bpsAfDrops_ + 1 : 0;
  	}
  
 -	/* Vertex of the parabola through the three measures */
@@ -344,7 +332,11 @@ index 58fd0a7..462fcb5 100644
 -		target = (fa > fc ? bpsAfFine_[0] : bpsAfFine_[2]).first;
 -	if (fb >= std::max(fa, fc) && den >= 0)
 -		target = bpsAfFine_[1].first;
--
++	/* Past a clear peak: two lower measures, or one much lower */
++	const bool clear = best.second > 1.15 * low;
++	const bool past = clear && best.first != bpsAfPos_ &&
++			  (bpsAfDrops_ >= 2 || focus < 0.6 * best.second);
+ 
 -	const double peak = std::max({ fa, fb, fc });
 -	bpsAfMove(static_cast<int32_t>(std::lround(target)));
 -	bpsAfRefFocus_ = peak;
@@ -355,22 +347,62 @@ index 58fd0a7..462fcb5 100644
 -	bpsAfState_ = BpsAfState::Locked;
 -	bpsAfNeedRef_ = false;
 -	bpsAfLastGood_ = bpsAfPos_;
--
++	/* Nothing sharp yet (far from the peak): double steps */
++	const int32_t stride = clear ? bpsAfStep_ : 2 * bpsAfStep_;
++	const int32_t next = bpsAfDir_ > 0 ? bpsAfHi_ + stride : bpsAfLo_ - stride;
++	const bool inRange = bpsAfDir_ > 0 ? bpsAfHi_ < bpsAfMax_ : bpsAfLo_ > bpsAfMin_;
+ 
 -	LOG(SimplePipeline, Info)
 -		<< "BPS autofocus: lens at " << bpsAfPos_ << " (focus " << peak
 -		<< ", " << bpsAfScan_.size() << " scan steps)";
++	if (!past) {
++		if (inRange) {
++			bpsAfMove(next);
++			bpsAfHi_ = std::max(bpsAfHi_, bpsAfPos_);
++			bpsAfLo_ = std::min(bpsAfLo_, bpsAfPos_);
++			return;
++		}
++		/* End of the range: the other side if it has not been looked at */
++		const bool otherSide = bpsAfDir_ > 0 ? bpsAfLo_ > bpsAfMin_ : bpsAfHi_ < bpsAfMax_;
++		if (!clear && otherSide) {
++			bpsAfDir_ = -bpsAfDir_;
++			bpsAfDrops_ = 0;
++			bpsAfMove(bpsAfDir_ > 0 ? bpsAfHi_ + bpsAfStep_ : bpsAfLo_ - bpsAfStep_);
++			bpsAfHi_ = std::max(bpsAfHi_, bpsAfPos_);
++			bpsAfLo_ = std::min(bpsAfLo_, bpsAfPos_);
++			return;
++		}
++	}
++
++	if (best.second < 1.1 * low) {
++		/* No texture or too dark: towards infinity, wait for a change */
++		bpsAfLock(bpsAfMin_ + (bpsAfMax_ - bpsAfMin_) / 5, best.second, mean,
++			  "no peak");
++		return;
++	}
++
 +	/*
-+	 * Gaussian through the best measure and its two neighbours: the vertex
-+	 * of the parabola through the logarithms.
++	 * Gaussian through the best measure and its nearest neighbours on
++	 * either side: the vertex of the parabola through the logarithms.
 +	 */
 +	double target = best.first;
-+	const double fl = at(best.first - bpsAfStep_), fr = at(best.first + bpsAfStep_);
-+	if (fl > 0 && fr > 0) {
-+		const double l = std::log(fl), m = std::log(best.second), r = std::log(fr);
-+		const double den = l - 2 * m + r;
-+		if (den < 0)
-+			target += std::clamp(0.5 * bpsAfStep_ * (l - r) / den,
-+					     -0.5 * bpsAfStep_, 0.5 * bpsAfStep_);
++	const std::pair<int32_t, double> *left = nullptr, *right = nullptr;
++	for (const auto &m : bpsAfScan_) {
++		if (m.first < best.first && (!left || m.first > left->first))
++			left = &m;
++		if (m.first > best.first && (!right || m.first < right->first))
++			right = &m;
++	}
++	if (left && right && best.first - left->first <= 2 * bpsAfStep_ &&
++	    right->first - best.first <= 2 * bpsAfStep_) {
++		const double x1 = left->first - best.first, x3 = right->first - best.first;
++		const double y1 = std::log(left->second), y2 = std::log(best.second),
++			     y3 = std::log(right->second);
++		/* y = a x^2 + b x + y2 through (x1, y1) and (x3, y3) */
++		const double a = ((y1 - y2) / x1 - (y3 - y2) / x3) / (x1 - x3);
++		const double b = (y1 - y2) / x1 - a * x1;
++		if (a < 0)
++			target += std::clamp(-b / (2 * a), x1 / 2, x3 / 2);
 +	}
 +	bpsAfLock(static_cast<int32_t>(std::lround(target)), best.second, mean, "peak");
  }
