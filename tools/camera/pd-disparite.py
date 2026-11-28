@@ -11,8 +11,9 @@ de la mise au point.
 
 Pour chaque fichier (plusieurs images à la suite possibles, --image choisit laquelle,
 dernière par défaut) : décalage de la vue droite par rapport à la gauche, en pixels de la
-vue (sous-pixel, par minimum de la somme des écarts absolus et parabole), au centre puis
-sur une grille ; « confiance » = contraste de la zone (petit : mesure peu fiable).
+vue, au centre puis sur une grille, avec la qualité de la mesure (voir decalage : petite =
+fiable, au-dessus de 0,9 sans valeur). Le niveau moyen doit être bien au-dessus du noir
+(quelques dizaines de niveaux au moins) : sinon augmenter la pose ou le gain du capteur.
 Le noir (64) est retiré et les deux vues sont égalisées colonne par colonne avant la mesure.
 """
 import sys
@@ -42,16 +43,23 @@ def vues(img):
 
 
 def decalage(g, d, maxs=16):
-    """Décalage s tel que d(x) ≈ g(x + s), sous-pixel ; contraste de la zone."""
-    h, w = g.shape
-    if w <= 2 * maxs + 8:
-        return float('nan'), 0.0
-    m = slice(maxs, w - maxs)
-    ref = g[:, m]
-    sad = []
-    for s in range(-maxs, maxs + 1):
-        sad.append(np.abs(ref - d[:, maxs - s:w - maxs - s]).mean())
-    sad = np.array(sad)
+    """Décalage s tel que d(x) ≈ g(x + s), sous-pixel, et qualité de la mesure.
+
+    Comme les systèmes PDAF : moyenne de chaque colonne de la zone (profils horizontaux
+    des deux vues, bien moins bruités), passe-haut (moins une moyenne glissante de 15
+    pixels), puis minimum de la somme des écarts absolus et parabole. Qualité : rapport
+    du minimum à la moyenne des écarts (petit = pic net, au-dessus de 0,9 la mesure ne
+    vaut rien) ; amplitude : contraste moyen des profils, en niveaux 10 bits.
+    """
+    gp, dp = g.mean(0), d.mean(0)
+    w = len(gp)
+    if w <= 2 * maxs + 24:
+        return float('nan'), 1.0, 0.0
+    k = np.ones(15) / 15
+    gp = gp - np.convolve(gp, k, 'same')
+    dp = dp - np.convolve(dp, k, 'same')
+    m = slice(maxs + 8, w - maxs - 8)
+    sad = np.array([np.abs(gp[m] - np.roll(dp, s)[m]).mean() for s in range(-maxs, maxs + 1)])
     i = int(sad.argmin())
     s = float(i - maxs)
     if 0 < i < len(sad) - 1:
@@ -59,8 +67,7 @@ def decalage(g, d, maxs=16):
         den = a - 2 * b + c
         if den > 0:
             s += 0.5 * (a - c) / den
-    contraste = float(np.abs(np.diff(ref, axis=1)).mean())
-    return s, contraste
+    return s, float(sad.min() / max(sad.mean(), 1e-9)), float(np.abs(gp[m]).mean())
 
 
 def main():
@@ -88,15 +95,16 @@ def main():
         hh = r1 - r0
         c = decalage(g[r0 + hh // 3:r0 + 2 * hh // 3, w // 3:2 * w // 3],
                      d[r0 + hh // 3:r0 + 2 * hh // 3, w // 3:2 * w // 3])
-        print(f'{f} : image {i + 1}/{n}, lignes utiles {r0}-{r1}, '
-              f'centre {c[0]:+.2f} px (confiance {c[1]:.1f})')
+        print(f'{f} : image {i + 1}/{n}, lignes utiles {r0}-{r1}, niveau moyen '
+              f'{g[r0:r1].mean():.1f} au-dessus du noir, centre {c[0]:+.2f} px '
+              f'(qualité {c[1]:.2f}, amplitude {c[2]:.2f})')
         for gy in range(grille):
             ligne = []
             for gx in range(grille):
                 ys = slice(r0 + gy * hh // grille, r0 + (gy + 1) * hh // grille)
                 xs = slice(gx * w // grille, (gx + 1) * w // grille)
-                s, k = decalage(g[ys, xs], d[ys, xs])
-                ligne.append(f'{s:+6.2f} ({k:4.1f})')
+                s, q, _ = decalage(g[ys, xs], d[ys, xs])
+                ligne.append(f'{s:+6.2f} ({q:.2f})')
             print('   ', '  '.join(ligne))
 
 
