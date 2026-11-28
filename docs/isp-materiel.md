@@ -587,3 +587,54 @@ l'EEPROM).
 Le 12T Pro est pourtant annoncé avec OIS : stabilisation autonome dans le module (contrôleur et
 gyroscope intégrés), démarrée à la mise sous tension, sans commande du téléphone. Rien à faire
 sous Linux. Outil : `tools/dtbo-noeuds.py`.
+
+### Autofocus par contraste (28 nov. 2026)
+
+Patches libcamera 0022 et 0027 (`libcamera-diting` pkgrel 39). Mesure : différence seconde
+absolue de la luminance (pas de 2 pixels) dans le tiers central, divisée par la somme de la
+luminance. Une mesure quadratique sur la moitié centrale, essayée pour une horloge sur un mur
+uni, échouait bien plus souvent : écartée. Recherche :
+- départ de la position actuelle (première fois : 1/5 de la course), pas de 1/12 de la course
+  (85 sur 0-1023), doubles tant qu'aucun pic ne se dessine ; vers l'infini d'abord si l'objectif
+  est dans les deux tiers « proches », demi-tour si la première mesure est moins bonne ;
+- arrêt deux pas après un pic net (ou un pas bien plus bas), objectif placé au sommet d'une
+  gaussienne passant par le meilleur point et ses voisins (parabole sur les logarithmes), sans
+  passe fine ;
+- une image floue devient souvent un peu plus nette vers une butée sans y avoir de pic : arrivée
+  à une butée, la recherche examine aussi l'autre côté, et un vrai pic l'emporte sur une valeur
+  de bout de course moins de 25 % plus haute ;
+- 3 images d'attente après chaque déplacement (`LIBCAMERA_QCOM_BPS_AF_SETTLE` ; à 2, quelques
+  recherches sans pic), deux images par position au-delà d'un gain de 16×.
+Surveillance : une mesure toutes les 2 images ; nouvelle recherche après deux mesures « changé »
+puis deux « immobile ». « Changé » : luminosité ±15 %, netteté < 70 % ou > 150 % de la référence,
+ou miniature 16 × 12 de l'image (cases rapportées à la moyenne) qui diffère de plus de 15 %
+(`LIBCAMERA_QCOM_BPS_AF_SCENE` ; à 10 %, le tremblement de la main relance). Après une recherche
+sans pic, nouvel essai 0,5 s plus tard, deux fois au plus. Mesuré : 130 à 900 ms, médiane vers
+400 ms, contre 1,5 à 2,5 s pour le balayage complet d'avant ; les recherches les plus longues
+sont celles des objets très proches.
+
+### Hautes lumières (28 nov. 2026)
+
+La boucle d'exposition vise une moyenne : un premier plan à l'ombre brûlait un mur au soleil.
+Patch libcamera 0028 : échantillons ≥ 245 comptés ; plus d'éclaircissement au-delà de la moitié
+de la part permise, pas de 0,9 (0,8 au-delà du double) tant que plus de 4 % de l'image est
+presque blanche et que la moyenne reste au-dessus de 80 (`LIBCAMERA_QCOM_BPS_AE_CLIP`, en %).
+
+### Pixels de phase (PDAF) : où on en est (28 nov. 2026)
+
+- 12 Mpx (`mode2`) : le capteur envoie la phase sur le canal virtuel 1 (DT 0x2b), 1360 × 1528
+  RAW10, pas de ligne 1712 octets ; chaque ligne est doublée (764 lignes utiles), colonnes paires
+  et impaires = vues gauche et droite, noir à 64. Patch noyau 0936 : le CSID 680 envoie le canal n
+  sur le RDI n (le canal 0 était codé en dur).
+- Étalonnage (`tools/camera/pd-disparite.py`, pose 4700, gain 1024) : disparité au centre
+  monotone avec la position de l'objectif, nulle vers 250 (position nette), environ 1 pixel pour
+  160 à 170 pas.
+- 1080p (`mode6`) : géométrie de phase 1280 × 540 présente mais désactivée (page 0x4000 :
+  0x0114 octet bas = canal de la phase, 0x0274 types de données, 0x0b08-0x0b0a, 0x0d00-0x0d02
+  activation, 0x0d06/0x0d08 taille). Une fois recopiés depuis le 12 Mpx (`camregs-patch.py`),
+  le flux arrive bien sur le canal 1 (864 000 octets par image), mais c'est une image réduite en
+  damier sans aucune disparité (décalage mesuré 0 px sur une scène très floue, différence des
+  vues non corrélée aux contours), et l'aperçu est abîmé : pas de PDAF en 1080p.
+- Reste, pour un PDAF avec un aperçu 12 Mpx : deux RDI d'un même CSID en même temps dans CAMSS
+  (aujourd'hui le second nœud vidéo redémarre la chaîne : -EBUSY), capture des deux nœuds dans
+  libcamera, puis l'algorithme (cible ≈ position + disparité × 165).

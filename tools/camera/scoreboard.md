@@ -19,8 +19,8 @@ reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
 | Photo 12 Mpx (BPS) | ✅ | aperçu 1920 × 1080, photo 4096 × 3072 (StillCapture), pose et gain total conservés entre les modes (patch libcamera 0024) |
 | Courbe de tons et saturation | ✅ | sRGB, noir écrasé 2,5, contraste 0,25, saturation 1,2 (`bps-gamma.py`, `bps-bloc.py --gamma --saturation`) ; balance des blancs sur la courbe du bloc (patch libcamera 0023) |
 | Exposition et gain en cours de flux | ✅ | appliqués dans tous les modes essayés ; en 1920 × 1080 (mode 120 i/s, pose limitée à 8 ms), la boucle du BPS peut allonger la trame jusqu'à 60 i/s par défaut (`LIBCAMERA_QCOM_BPS_MIN_FPS`, patch libcamera 0021) |
-| Autofocus à détection de phase (PDAF) | ⬜ | le HP1 a des pixels de phase ; sous Android, les données de phase du capteur et la calibration (mémoire OTP du module) vont à la bibliothèque PDAF propriétaire de Qualcomm. À explorer : flux des données de phase (canal virtuel CSI ?), calibration, puis algorithme libre |
-| Stabilisation optique (OIS) | ⬜ | contrôleur OIS séparé sur le bus du module (puce et firmware à identifier dans le device tree Android) ; aucun pilote sous Linux : objectif ni stabilisé ni piloté |
+| Autofocus à détection de phase (PDAF) | 🟡 | flux de phase capturé en 12 Mpx (canal virtuel 1, 1360 × 1528 RAW10, patch noyau 0936) et disparité étalonnée (≈ 1 px pour 165 pas d'objectif, `pd-disparite.py`) ; le mode 1080p n'a pas de phase exploitable (registres recopiés : flux sans disparité, aperçu abîmé). Reste : deux RDI simultanés dans CAMSS, capture double dans libcamera ; utile seulement avec un aperçu 12 Mpx |
+| Stabilisation optique (OIS) | ➖ | autonome dans le module (voir la ligne OIS plus haut) : rien à piloter |
 | Moteur de mise au point (AK7375) | ✅ | `focus_absolute` 0-1023, plus haut = plus proche ; ≈ 150 pour une pièce, plus bas pour le lointain |
 | Ultra grand-angle (S5K4H7) | ✅ | 3264 × 2448 et 3264 × 1836, GBRG ; traité aussi par le BPS (photo 8 Mpx) |
 | Frontale (IMX596), macro (GC02M1) | ✅ | ISP logiciel, 30 i/s |
@@ -67,18 +67,18 @@ reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
 | IPE (débruitage, netteté, mise à l'échelle) | ⬜ | session déjà créée par l'autotest, structures à décrire |
 | JPEG matériel | ⬜ | |
 
-## ISP matériel dans libcamera (`LIBCAMERA_QCOM_BPS=1`)
+## ISP matériel dans libcamera (par défaut, `LIBCAMERA_QCOM_BPS=0` pour le couper)
 
 | Fonction | État | Détails |
 |---|:---:|---|
-| BPS comme convertisseur du gestionnaire `simple` | ✅ | patch 0017 ; sans la variable, rien ne change (ISP logiciel) |
+| BPS comme convertisseur du gestionnaire `simple` | ✅ | patch 0017 ; par défaut pour les caméras qui ont un bloc (patch 0026) |
 | HP1 en 12 Mpx à 30 i/s | ✅ | `cam … role=viewfinder,pixelformat=NV12,width=4096,height=3072` |
-| Exposition automatique | 🟡 | patch 0018 : mesure de l'image sortie, exposition puis gain ; plafonnée à 1/30 s (blanking non réglé) |
-| Balance des blancs automatique | 🟡 | patch 0019 : moyenne grise, gains réécrits dans le bloc et renvoyés au pilote ; converge en ~6 mesures |
-| Matrice selon la température de couleur | ⬜ | calcul prêt (`chromatix-cc13.py --gains`), à porter dans libcamera |
-| Autofocus | ❌ | pas sur ce chemin ; régler `focus_absolute` à la main avant |
-| plasma-camera | 🟡 | aperçu ✅ (1920 × 1080, 60 à 120 i/s selon la lumière) ; autofocus BPS par contraste (patch libcamera 0022) ✅ photos nettes ; photo = image de l'aperçu (2 Mpx) |
-| Photo pleine résolution | ⬜ | 12 Mpx prêt côté BPS ; 50 Mpx demande découpage et bloc |
+| Exposition automatique | ✅ | patch 0018 : mesure de l'image sortie, exposition puis gain ; trame allongée en basse lumière (0021, 60 i/s mini en 1080p) ; hautes lumières préservées (0028 : plus de 4 % de l'image ≥ 245 → plus sombre tant que la moyenne reste > 80, `LIBCAMERA_QCOM_BPS_AE_CLIP`) |
+| Balance des blancs automatique | ✅ | patch 0019 : moyenne grise, gains réécrits dans le bloc et renvoyés au pilote ; sur la courbe de tons du bloc, pas amortis (0023) |
+| Matrice selon la température de couleur | ✅ | patch 0025, table `bps-ccm.bin` |
+| Autofocus | ✅ | contraste (0022, 0027) : montée depuis la position actuelle par pas de 1/12 de la course (doubles tant que tout est flou), vers l'infini d'abord, sommet d'une gaussienne, vérification de l'autre côté après une butée ; 130 à 900 ms, médiane ≈ 400 ms (avant : 1,5 à 2,5 s) ; nouvelle mise au point sur changement de cadrage (miniature 16 × 12, 15 %, `LIBCAMERA_QCOM_BPS_AF_SCENE`), nouvel essai 0,5 s après un échec ; `LIBCAMERA_QCOM_BPS_AF=0` le coupe |
+| plasma-camera | ✅ | aperçu 1920 × 1080 (60 à 120 i/s selon la lumière), autofocus, photo 12 Mpx en JPEG qualité 100 (`plasma-camera-diting` pkgrel 6) |
+| Photo pleine résolution | 🟡 | 12 Mpx ✅ (patch 0024) ; 50 Mpx demande découpage et bloc |
 
 ## Fonctions du matériel (fiche technique), à couvrir
 
