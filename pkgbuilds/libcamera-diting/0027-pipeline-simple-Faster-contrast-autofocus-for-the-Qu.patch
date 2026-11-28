@@ -1,4 +1,4 @@
-From 6d5b2ec3a05eb98af0bc91fb01ae1d2539be72d8 Mon Sep 17 00:00:00 2001
+From f74835ccc9c828c8114782f9313dea90580553c3 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 28 Nov 2026 15:44:53 +0300
 Subject: [PATCH] pipeline: simple: Faster contrast autofocus for the Qualcomm
@@ -10,18 +10,23 @@ sharp yet), towards infinity first from the upper two thirds, stop two
 steps past a clear peak and put the lens on the vertex of a Gaussian
 through the best measure and its nearest neighbours, without a fine
 pass. Three frames of settling instead of five
-(LIBCAMERA_QCOM_BPS_AF_SETTLE to change it). The scene is watched every
-third frame and smaller changes start a search, since one from the
-current position is short; the time of each search is logged.
+(LIBCAMERA_QCOM_BPS_AF_SETTLE to change it).
+
+The scene is watched every third frame. Besides sharpness and
+brightness, a 16x12 thumbnail of the image shows a new framing
+(LIBCAMERA_QCOM_BPS_AF_SCENE, in percent, default 10); smaller changes
+start a search, since one from the current position is short. After a
+search without a peak, look again about a second later, twice at most.
+The time of each search is logged.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_0146uC6EHM7KxhWz4MYhz5Mp
 ---
- src/libcamera/pipeline/simple/simple.cpp | 262 ++++++++++++++---------
- 1 file changed, 163 insertions(+), 99 deletions(-)
+ src/libcamera/pipeline/simple/simple.cpp | 339 ++++++++++++++++-------
+ 1 file changed, 238 insertions(+), 101 deletions(-)
 
 diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
-index 58fd0a7..cac2211 100644
+index 58fd0a7..308616c 100644
 --- a/src/libcamera/pipeline/simple/simple.cpp
 +++ b/src/libcamera/pipeline/simple/simple.cpp
 @@ -10,6 +10,7 @@
@@ -47,7 +52,7 @@ index 58fd0a7..cac2211 100644
  	BpsAfState bpsAfState_ = BpsAfState::Off;
  	int32_t bpsAfMin_ = 0;
  	int32_t bpsAfMax_ = 0;
-@@ -340,8 +342,12 @@ public:
+@@ -340,8 +342,18 @@ public:
  	double bpsAfSceneMean_ = 0.0;
  	unsigned int bpsAfRestarts_ = 0;
  	std::vector<std::pair<int32_t, double>> bpsAfScan_;
@@ -59,10 +64,16 @@ index 58fd0a7..cac2211 100644
 +	unsigned int bpsAfDrops_ = 0;
 +	unsigned int bpsAfSettle_ = 3;
 +	std::chrono::steady_clock::time_point bpsAfStartTime_;
++	std::array<float, 16 * 12> bpsAfGrid_ = {};
++	std::array<float, 16 * 12> bpsAfRefGrid_ = {};
++	std::array<float, 16 * 12> bpsAfPrevGrid_ = {};
++	double bpsAfSceneLimit_ = 0.1;
++	unsigned int bpsAfRetry_ = 0;
++	unsigned int bpsAfNoPeak_ = 0;
  	double bpsAfRefFocus_ = 0.0;
  	double bpsAfRefMean_ = 0.0;
  	unsigned int bpsAfChanged_ = 0;
-@@ -1710,9 +1716,11 @@ void SimpleCameraData::bpsAeProcess(const FrameBuffer *buffer)
+@@ -1710,9 +1722,25 @@ void SimpleCameraData::bpsAeProcess(const FrameBuffer *buffer)
  namespace {
  
  /* Frames between a lens move and the first image taken at the new position */
@@ -74,10 +85,24 @@ index 58fd0a7..cac2211 100644
 +constexpr int kBpsAfSteps = 12;
 +/* Locked: frames between two looks at the scene */
 +constexpr unsigned int kBpsAfWatch = 3;
++/* Scene thumbnail used to see a new framing */
++constexpr unsigned int kBpsAfGridW = 16;
++constexpr unsigned int kBpsAfGridH = 12;
++/* Watched frames before looking again after a search without a peak */
++constexpr unsigned int kBpsAfRetry = 20;
++
++double bpsAfGridDiff(const std::array<float, 16 * 12> &a,
++		     const std::array<float, 16 * 12> &b)
++{
++	double d = 0.0;
++	for (unsigned int i = 0; i < a.size(); i++)
++		d += std::abs(a[i] - b[i]);
++	return d / a.size();
++}
  
  } /* namespace */
  
-@@ -1737,27 +1745,35 @@ void SimpleCameraData::bpsAfStart()
+@@ -1737,27 +1765,42 @@ void SimpleCameraData::bpsAfStart()
  	if (bpsAfMax_ <= bpsAfMin_)
  		return;
  	bpsAfStep_ = std::max((bpsAfMax_ - bpsAfMin_) / kBpsAfSteps, 1);
@@ -86,6 +111,13 @@ index 58fd0a7..cac2211 100644
 +	env = utils::secure_getenv("LIBCAMERA_QCOM_BPS_AF_SETTLE");
 +	if (env)
 +		bpsAfSettle_ = std::clamp(atoi(env), 0, 15);
++	/* Thumbnail change, in percent of the mean level, for a new scene */
++	bpsAfSceneLimit_ = 0.1;
++	env = utils::secure_getenv("LIBCAMERA_QCOM_BPS_AF_SCENE");
++	if (env)
++		bpsAfSceneLimit_ = std::clamp(atoi(env), 1, 100) / 100.0;
++	bpsAfRetry_ = 0;
++	bpsAfNoPeak_ = 0;
 +
  	bpsAfRestarts_ = 0;
  	bpsAfChanged_ = 0;
@@ -116,7 +148,7 @@ index 58fd0a7..cac2211 100644
  }
  
  void SimpleCameraData::bpsAfMove(int32_t position)
-@@ -1769,18 +1785,36 @@ void SimpleCameraData::bpsAfMove(int32_t position)
+@@ -1769,18 +1812,36 @@ void SimpleCameraData::bpsAfMove(int32_t position)
  		lastFocusPosition_ = position;
  	}
  	bpsAfPos_ = position;
@@ -156,7 +188,33 @@ index 58fd0a7..cac2211 100644
  }
  
  /*
-@@ -1826,6 +1860,28 @@ bool SimpleCameraData::bpsAfMeasure(const FrameBuffer *buffer, double *focus, do
+@@ -1821,11 +1882,54 @@ bool SimpleCameraData::bpsAfMeasure(const FrameBuffer *buffer, double *focus, do
+ 	if (!n || !sum)
+ 		return false;
+ 
++	/* Thumbnail of the whole image, cells relative to the mean level */
++	std::array<uint32_t, kBpsAfGridW * kBpsAfGridH> cells = {};
++	std::array<uint32_t, kBpsAfGridW * kBpsAfGridH> counts = {};
++	uint64_t total = 0;
++	for (unsigned int j = 0; j < height; j += 8) {
++		const uint8_t *l = y + static_cast<size_t>(j) * stride;
++		const unsigned int cy = j * kBpsAfGridH / height;
++		for (unsigned int i = 0; i < width; i += 8) {
++			const unsigned int c = cy * kBpsAfGridW + i * kBpsAfGridW / width;
++			cells[c] += l[i];
++			counts[c]++;
++			total += l[i];
++		}
++	}
++	uint64_t samples = 0;
++	for (uint32_t c : counts)
++		samples += c;
++	const double level = std::max<double>(total, 1) / std::max<uint64_t>(samples, 1);
++	for (unsigned int c = 0; c < cells.size(); c++)
++		bpsAfGrid_[c] = counts[c] ? cells[c] / (counts[c] * level) : 0.0f;
++
+ 	*mean = static_cast<double>(sum) / n;
+ 	*focus = 1000.0 * edge / sum;
  	return true;
  }
  
@@ -185,7 +243,7 @@ index 58fd0a7..cac2211 100644
  void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
  {
  	if (bpsAfWait_) {
-@@ -1833,8 +1889,8 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+@@ -1833,8 +1937,8 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
  		return;
  	}
  
@@ -196,9 +254,23 @@ index 58fd0a7..cac2211 100644
  		return;
  
  	double focus, mean;
-@@ -1850,15 +1906,20 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+@@ -1845,26 +1949,51 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+ 		bpsAfRefFocus_ = focus;
+ 		bpsAfRefMean_ = mean;
+ 		bpsAfLastFocus_ = focus;
++		bpsAfRefGrid_ = bpsAfGrid_;
++		bpsAfPrevGrid_ = bpsAfGrid_;
+ 		bpsAfNeedRef_ = false;
+ 		return;
  	}
  
++	if (bpsAfState_ == BpsAfState::Locked && bpsAfRetry_ && !--bpsAfRetry_) {
++		/* The last search found nothing sharp: try again */
++		LOG(SimplePipeline, Info) << "BPS autofocus: no peak before, search again";
++		bpsAfBeginScan();
++		return;
++	}
++
  	if (bpsAfState_ == BpsAfState::Locked) {
 -		const bool changed = std::abs(mean - bpsAfRefMean_) > 0.2 * bpsAfRefMean_ ||
 -				     focus < 0.6 * bpsAfRefFocus_ || focus > 1.6 * bpsAfRefFocus_;
@@ -207,21 +279,40 @@ index 58fd0a7..cac2211 100644
 +		 * A search from where the lens is costs little when nothing
 +		 * changed (three positions): look again on smaller changes.
 +		 */
++		/*
++		 * A new framing shows in the thumbnail even when sharpness and
++		 * brightness stay alike.
++		 */
++		const double scene = bpsAfGridDiff(bpsAfGrid_, bpsAfRefGrid_);
++		const double motion = bpsAfGridDiff(bpsAfGrid_, bpsAfPrevGrid_);
++		bpsAfPrevGrid_ = bpsAfGrid_;
 +		const bool changed = std::abs(mean - bpsAfRefMean_) > 0.15 * bpsAfRefMean_ ||
-+				     focus < 0.8 * bpsAfRefFocus_ || focus > 1.3 * bpsAfRefFocus_;
++				     focus < 0.8 * bpsAfRefFocus_ || focus > 1.3 * bpsAfRefFocus_ ||
++				     scene > bpsAfSceneLimit_;
 +		const double noise = bpsGain_ > 16 * bpsGainMin_ ? 0.25 : 0.15;
-+		const bool steady = std::abs(focus - bpsAfLastFocus_) < noise * focus;
++		const bool steady = std::abs(focus - bpsAfLastFocus_) < noise * focus &&
++				    motion < 0.5 * bpsAfSceneLimit_;
  		bpsAfLastFocus_ = focus;
  
  		bpsAfChanged_ = changed ? bpsAfChanged_ + 1 : 0;
  		bpsAfSteady_ = steady ? bpsAfSteady_ + 1 : 0;
  		/* The scene changed and stays still again: focus anew */
 -		if (bpsAfChanged_ >= 4 && bpsAfSteady_ >= 3) {
+-			LOG(SimplePipeline, Debug)
 +		if (bpsAfChanged_ >= 3 && bpsAfSteady_ >= 2) {
- 			LOG(SimplePipeline, Debug)
++			LOG(SimplePipeline, Info)
  				<< "BPS autofocus: scene changed (focus " << focus
  				<< " / " << bpsAfRefFocus_ << ", mean " << mean
-@@ -1874,102 +1935,105 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+-				<< " / " << bpsAfRefMean_ << ")";
++				<< " / " << bpsAfRefMean_ << ", thumbnail " << scene << ")";
+ 			bpsAfChanged_ = 0;
+ 			bpsAfRestarts_ = 0;
++			bpsAfNoPeak_ = 0;
++			bpsAfRetry_ = 0;
+ 			bpsAfBeginScan();
+ 		}
+ 		return;
+@@ -1874,102 +2003,110 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
  	bpsAfAcc_ += focus;
  	bpsAfSamples_++;
  	const unsigned int needed = bpsGain_ > 16 * bpsGainMin_ ? 2 : 1;
@@ -378,6 +469,9 @@ index 58fd0a7..cac2211 100644
 +		/* No texture or too dark: towards infinity, wait for a change */
 +		bpsAfLock(bpsAfMin_ + (bpsAfMax_ - bpsAfMin_) / 5, best.second, mean,
 +			  "no peak");
++		/* Look again in about a second, twice at most for one scene */
++		if (bpsAfNoPeak_++ < 2)
++			bpsAfRetry_ = kBpsAfRetry;
 +		return;
 +	}
 +
@@ -404,6 +498,8 @@ index 58fd0a7..cac2211 100644
 +		if (a < 0)
 +			target += std::clamp(-b / (2 * a), x1 / 2, x3 / 2);
 +	}
++	bpsAfNoPeak_ = 0;
++	bpsAfRetry_ = 0;
 +	bpsAfLock(static_cast<int32_t>(std::lround(target)), best.second, mean, "peak");
  }
  
