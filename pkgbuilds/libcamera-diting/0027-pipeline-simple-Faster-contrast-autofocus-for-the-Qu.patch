@@ -1,4 +1,4 @@
-From 2824a1c3deec6cb86842bdb169d4fc811f2ab272 Mon Sep 17 00:00:00 2001
+From 05bda0819f42903db97610817454b36af91cb41a Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 28 Nov 2026 15:44:53 +0300
 Subject: [PATCH] pipeline: simple: Faster contrast autofocus for the Qualcomm
@@ -12,11 +12,11 @@ through the best measure and its nearest neighbours, without a fine
 pass. Three frames of settling instead of five
 (LIBCAMERA_QCOM_BPS_AF_SETTLE to change it).
 
-The scene is watched every third frame. Besides sharpness and
+The scene is watched every other frame. Besides sharpness and
 brightness, a 16x12 thumbnail of the image shows a new framing
 (LIBCAMERA_QCOM_BPS_AF_SCENE, in percent, default 10); smaller changes
 start a search, since one from the current position is short. After a
-search without a peak, look again about a second later, twice at most.
+search without a peak, look again about half a second later, twice at most.
 The time of each search is logged.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
