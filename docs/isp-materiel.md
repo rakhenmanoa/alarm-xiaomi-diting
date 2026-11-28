@@ -635,6 +635,24 @@ presque blanche et que la moyenne reste au-dessus de 80 (`LIBCAMERA_QCOM_BPS_AE_
   le flux arrive bien sur le canal 1 (864 000 octets par image), mais c'est une image réduite en
   damier sans aucune disparité (décalage mesuré 0 px sur une scène très floue, différence des
   vues non corrélée aux contours), et l'aperçu est abîmé : pas de PDAF en 1080p.
-- Reste, pour un PDAF avec un aperçu 12 Mpx : deux RDI d'un même CSID en même temps dans CAMSS
-  (aujourd'hui le second nœud vidéo redémarre la chaîne : -EBUSY), capture des deux nœuds dans
-  libcamera, puis l'algorithme (cible ≈ position + disparité × 165).
+- Piste pour garder un aperçu fluide : le **mode5** (4096 × 2304, 16:9, même champ que le
+  1080p, recadrage `0,1536,16384,9216`), exposé par le pilote `s5khp1`. Trame 2440 × 9280
+  (0x0340 = 0x0988, 0x0342 = 0x2440), soit la moitié de celle du 12 Mpx : **60 i/s**, avec la
+  phase activée (0x0114 = 0x0201, 0x0d00 = 0x0101) en **1360 × 1152** sur le canal 1. 1152
+  lignes = densité du 12 Mpx ramenée au recadrage (1528 × ¾ ≈ 1146) : vraie phase probable,
+  contrairement au 1080p. Sans doute le mode d'aperçu et de vidéo d'Android ; le 1080p à
+  120 i/s (`mode6`) sert au ralenti, d'où sa phase coupée. Modes du module CamX avec phase :
+  mode2 (4096 × 3072, 30 i/s, PD 1360 × 1528), mode3 (4096 × 2304 RAW12, 30 i/s), mode4
+  (4096 × 2304, 30 i/s), mode5 (4096 × 2304, 60 i/s), mode9 (7680 × 4320, PD 2560 × 1080),
+  mode10 (zoom 2× dans le capteur, 4096 × 3072, PD 1360 × 768) ; sans phase : mode6/mode7
+  (1080p 120/240 i/s), mode8 (720p).
+  À vérifier : flux de phase et cadence (capture manuelle 4096 × 2304, RDI1 en 1360 × 1152,
+  ≈ 1,97 Mo par image), décalage gauche/droite sur une image floue ; puis tenue du BPS en
+  4096 × 2304 à 60 i/s (4,5 fois plus de pixels que le 1080p, chauffe). Il faudrait aussi un
+  bloc `bps-params-4096x2304.bin` (ombrage `bps-lsc.py --champ 0,1536,16384,9216`, débruitage
+  `camx-abf.py --taille 4096x2304`) et que libcamera prenne ce mode pour l'aperçu quand le PDAF
+  est actif, l'appli réduisant l'image.
+- Reste dans tous les cas : deux RDI d'un même CSID en même temps dans CAMSS (aujourd'hui le
+  second nœud vidéo redémarre la chaîne : -EBUSY), capture des deux nœuds dans libcamera, puis
+  l'algorithme (cible ≈ position + disparité × 165, contraste pour finir, repli sur le contraste
+  en faible lumière, sans texture ou sur des lignes horizontales seules).
