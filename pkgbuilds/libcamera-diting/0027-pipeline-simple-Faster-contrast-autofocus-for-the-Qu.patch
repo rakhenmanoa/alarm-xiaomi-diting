@@ -1,4 +1,4 @@
-From f74835ccc9c828c8114782f9313dea90580553c3 Mon Sep 17 00:00:00 2001
+From 2824a1c3deec6cb86842bdb169d4fc811f2ab272 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 28 Nov 2026 15:44:53 +0300
 Subject: [PATCH] pipeline: simple: Faster contrast autofocus for the Qualcomm
@@ -26,7 +26,7 @@ Claude-Session: https://claude.ai/code/session_0146uC6EHM7KxhWz4MYhz5Mp
  1 file changed, 238 insertions(+), 101 deletions(-)
 
 diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
-index 58fd0a7..308616c 100644
+index 58fd0a7..630b5e2 100644
 --- a/src/libcamera/pipeline/simple/simple.cpp
 +++ b/src/libcamera/pipeline/simple/simple.cpp
 @@ -10,6 +10,7 @@
@@ -84,12 +84,12 @@ index 58fd0a7..308616c 100644
 +/* Coarse steps over the lens range */
 +constexpr int kBpsAfSteps = 12;
 +/* Locked: frames between two looks at the scene */
-+constexpr unsigned int kBpsAfWatch = 3;
++constexpr unsigned int kBpsAfWatch = 2;
 +/* Scene thumbnail used to see a new framing */
 +constexpr unsigned int kBpsAfGridW = 16;
 +constexpr unsigned int kBpsAfGridH = 12;
 +/* Watched frames before looking again after a search without a peak */
-+constexpr unsigned int kBpsAfRetry = 20;
++constexpr unsigned int kBpsAfRetry = 15;
 +
 +double bpsAfGridDiff(const std::array<float, 16 * 12> &a,
 +		     const std::array<float, 16 * 12> &b)
@@ -287,7 +287,7 @@ index 58fd0a7..308616c 100644
 +		const double motion = bpsAfGridDiff(bpsAfGrid_, bpsAfPrevGrid_);
 +		bpsAfPrevGrid_ = bpsAfGrid_;
 +		const bool changed = std::abs(mean - bpsAfRefMean_) > 0.15 * bpsAfRefMean_ ||
-+				     focus < 0.8 * bpsAfRefFocus_ || focus > 1.3 * bpsAfRefFocus_ ||
++				     focus < 0.7 * bpsAfRefFocus_ || focus > 1.5 * bpsAfRefFocus_ ||
 +				     scene > bpsAfSceneLimit_;
 +		const double noise = bpsGain_ > 16 * bpsGainMin_ ? 0.25 : 0.15;
 +		const bool steady = std::abs(focus - bpsAfLastFocus_) < noise * focus &&
@@ -299,7 +299,7 @@ index 58fd0a7..308616c 100644
  		/* The scene changed and stays still again: focus anew */
 -		if (bpsAfChanged_ >= 4 && bpsAfSteady_ >= 3) {
 -			LOG(SimplePipeline, Debug)
-+		if (bpsAfChanged_ >= 3 && bpsAfSteady_ >= 2) {
++		if (bpsAfChanged_ >= 2 && bpsAfSteady_ >= 2) {
 +			LOG(SimplePipeline, Info)
  				<< "BPS autofocus: scene changed (focus " << focus
  				<< " / " << bpsAfRefFocus_ << ", mean " << mean
