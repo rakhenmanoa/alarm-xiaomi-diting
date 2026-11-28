@@ -1,0 +1,72 @@
+From 42231c46999ea386f4366260f86df0a36c4e2490 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 17:40:08 +0300
+Subject: [PATCH 28/28] pipeline: simple: Keep highlights in the BPS exposure
+ loop
+
+The exposure loop aims at a mean level, so a scene with a shaded
+foreground burns its sunlit parts to white. Count the samples near
+white (245 and up instead of 250): no brighter once half of the allowed
+share is reached, and darker steps while more than the share
+(LIBCAMERA_QCOM_BPS_AE_CLIP, in percent, default 4) is near white, as
+long as the mean stays above 80 so that the shadows still show.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0146uC6EHM7KxhWz4MYhz5Mp
+---
+ src/libcamera/pipeline/simple/simple.cpp | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 728d645..f02ff1f 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -388,6 +388,7 @@ public:
+ 	std::array<size_t, 3> bpsWbOffsets_ = {};	/* G, B, R values in bpsParams_ */
+ 	std::array<double, 3> bpsWbGains_ = { 1.0, 1.0, 1.0 };
+ 	bool bpsAwb_ = false;
++	double bpsAeClip_ = 0.04;
+ 	/* Gains kept across restarts (a still capture restarts the camera) */
+ 	bool bpsWbKept_ = false;
+ 	/*
+@@ -1262,6 +1263,11 @@ void SimpleCameraData::bpsAeStart()
+ 	bpsAeFrame_ = 0;
+ 	bpsAe_ = true;
+ 
++	/* Share of the image allowed near white, in percent */
++	bpsAeClip_ = 0.04;
++	if (const char *clip = utils::secure_getenv("LIBCAMERA_QCOM_BPS_AE_CLIP"))
++		bpsAeClip_ = std::clamp(atoi(clip), 1, 50) / 100.0;
++
+ 	/* Same exposure time and total gain as the previous configuration */
+ 	if (bpsLineTime_ > 0 && bpsLastExposureTime_ > 0 && bpsLastGain_ > 0) {
+ 		const double total = bpsLastExposureTime_ / bpsLineTime_ * bpsLastGain_;
+@@ -2188,7 +2194,7 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 		const uint8_t *line = y + static_cast<size_t>(j) * stride;
+ 		for (unsigned int i = stepX / 2; i < width; i += stepX) {
+ 			sum += line[i];
+-			bright += line[i] >= 250;
++			bright += line[i] >= 245;
+ 			count++;
+ 		}
+ 	}
+@@ -2259,8 +2265,15 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 	double ratio = (kTarget - kBlack) / std::max(mean - kBlack, 1.0);
+ 	double factor = std::sqrt(std::pow(ratio, 2.2));
+ 	factor = std::clamp(factor, 0.5, 2.0);
+-	if (brightRatio > 0.05 && factor > 1.0)
++	/*
++	 * Highlights: no brighter once part of the image is near white, and
++	 * darker while too much of it is, down to a mean that still shows the
++	 * shadows. A bit of sky may stay white.
++	 */
++	if (brightRatio > 0.5 * bpsAeClip_ && factor > 1.0)
+ 		factor = 1.0;
++	if (brightRatio > bpsAeClip_ && mean > 80.0)
++		factor = std::min(factor, brightRatio > 2 * bpsAeClip_ ? 0.8 : 0.9);
+ 
+ 	LOG(SimplePipeline, Debug)
+ 		<< "BPS exposure loop: mean " << mean << ", bright " << brightRatio
+-- 
+2.43.0
+
