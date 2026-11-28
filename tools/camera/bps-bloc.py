@@ -17,6 +17,8 @@
 --saturation S  multiplie les coefficients de chrominance de la conversion YUV (CST,
          registres 0x5480-0x5484 pour Cb et 0x5498-0x549c pour Cr, 13 bits signés) : 1,2 =
          couleurs 20 % plus saturées ; s'applique aux valeurs du bloc
+--taille LxH  nouvelle taille d'image (autre mode ou autre capteur) : refaire alors aussi
+         l'ombrage (--lsc et ses --iq/--regs de bps-lsc.py) et le découpage (--sl)
 --sl     découpage recalculé (obligatoire dès que des octets de BpsIQSettings changent la
          géométrie des modules : LSC, ABF…)
 
@@ -119,12 +121,17 @@ def main():
     ap.add_argument('--lsc')
     ap.add_argument('--gamma')
     ap.add_argument('--saturation', type=float)
+    ap.add_argument('--taille')
     a = ap.parse_args()
 
     version, w, h, parts = lire(a.entree)
     if not a.sortie:
         decrire(version, w, h, parts)
         return
+    if a.taille:
+        w, h = (int(x) for x in a.taille.lower().split('x'))
+        if not a.sl:
+            sys.exit('--taille demande --sl (découpage de la nouvelle taille)')
 
     iq = bytearray(parts['iq'])
     v = [int(x, 0) for x in a.iq.split(',') if x]

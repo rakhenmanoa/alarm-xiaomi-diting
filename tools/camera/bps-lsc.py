@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Correction d'ombrage de l'objectif (LSC 4.1.1, BPSLSC411Titan680) à partir de l'EEPROM du HP1.
+"""Correction d'ombrage de l'objectif (LSC 4.1.1, BPSLSC411Titan680) à partir de l'EEPROM du HP1
+ou des tables d'un fichier de réglage CamX (module lsc41_bps_v2, autres capteurs).
 
 Le module applique, sur chaque canal Bayer, un gain interpolé sur une grille de
 17 x 13 points (16 x 12 blocs), dans le domaine Bayer (demi-largeur, demi-hauteur).
@@ -18,6 +19,13 @@ Usage :
   bps-lsc.py EEPROM.bin 4096x3072 --ajouter ANCIEN.bin NOUVEAU.bin --sl sl-avec-lsc.bin
   bps-lsc.py EEPROM.bin 4096x3072 --table lsc.bin     # écrit les tables, affiche les --regs
   bps-lsc.py EEPROM.bin 4096x3072 --iq                # affiche les --iq à ajouter
+Avec un fichier de réglage (com.qti.tuned.*.bin) à la place de l'EEPROM :
+  bps-lsc.py TUNED.bin 3264x2448 --natif 3264x2448 --lux 300 --cct 4000 --table lsc.bin
+les tables lsc41_bps_v2 (régions de 4 × 221 gains R, Gr, Gb, B en flottants, 1,0 au centre,
+déjà adoucies en basse lumière par le fabricant) sont interpolées selon l'indice de luminosité
+et la température de couleur, comme les matrices de couleurs (chromatix-cc13.py) ; --force vaut
+alors 1 par défaut. --natif donne la taille du capteur entier (défaut : 16384x12288, HP1) ;
+--champ le recadrage du mode dans ce capteur.
 Options : --force F (part de la chute de lumière corrigée, 1 = toute, défaut 0.85 ;
 la teinte des coins est toujours corrigée entièrement), --noir N (noir sur 10 bits
 retiré avant le gain puis remis, défaut 64), --sans-couleur (même gain sur les 4 canaux).
@@ -37,6 +45,35 @@ EE_LSC = 0x67            # début de la table dans l'EEPROM
 def eeprom_lsc(b):
     v = [(b[EE_LSC + 2 * i] << 8) | b[EE_LSC + 2 * i + 1] for i in range(GW * GH * 4)]
     return [[[v[(y * GW + x) * 4 + c] for x in range(GW)] for y in range(GH)] for c in range(4)]
+
+
+def est_reglage(b):
+    return b'Chromatix' in b[:0x100]
+
+
+def reglage_lsc(path, lux, cct, instance=1):
+    """Grille 17 x 13 au format de l'EEPROM (chute de lumière, centre 1023) tirée des gains
+    du module lsc41_bps_v2 du fichier de réglage."""
+    import importlib.util
+    import os
+    spec = importlib.util.spec_from_file_location(
+        'cc13', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'chromatix-cc13.py'))
+    cc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cc)
+    t = cc.Tuned(path)
+    root = None
+    for nid in t.order:
+        name, kind, _, sz = t.nodes[nid]
+        if name == 'lsc41_bps_v2' and kind[1] == 1 and kind[2] == instance:
+            raw = t.raw(nid)
+            root = struct.unpack_from('<I', raw, len(raw) - 4)[0]
+    if root is None:
+        sys.exit(f'lsc41_bps_v2 instance {instance} absent du fichier de réglage')
+    # déclencheurs : gain DRC, rapport HDR, ?, indice LED, indice de luminosité, température
+    r = t.interp(root, [1.0, 1.0, 1.0, 0.0, lux, cct])
+    n = GW * GH
+    return [[[1023.0 / max(r[c * n + y * GW + x], 1e-3) for x in range(GW)] for y in range(GH)]
+            for c in range(4)]
 
 
 def geometrie(w, h):
@@ -63,7 +100,7 @@ def bilin(g, u, v):
 NATIF = (16384, 12288)    # champ entier du HP1 (pixels natifs)
 
 
-def gains(ee, w, h, force, couleur, champ=None):
+def gains(ee, w, h, force, couleur, champ=None, natif=None):
     """Gains (R, Gr, Gb, B) aux nœuds de la grille matérielle, 1,0 = 1 024.
 
     champ : partie du capteur que couvre l'image (x, y, largeur, hauteur en pixels natifs,
@@ -71,14 +108,15 @@ def gains(ee, w, h, force, couleur, champ=None):
     l'EEPROM couvre tout le capteur."""
     _, _, _, bw, bh = geometrie(w, h)
     wb, hb = w // 2, h // 2
-    cx, cy, cw, ch = champ or (0, 0) + NATIF
+    nat = natif or NATIF
+    cx, cy, cw, ch = champ or (0, 0) + nat
     centre = [g[GH // 2][GW // 2] for g in ee]
     out = [[[0] * GW for _ in range(GH)] for _ in range(4)]
     for j in range(GH):
         for i in range(GW):
             # position du nœud matériel rapportée à la grille de l'EEPROM (champ entier)
-            fx = (cx + i * bw / wb * cw) / NATIF[0]
-            fy = (cy + j * bh / hb * ch) / NATIF[1]
+            fx = (cx + i * bw / wb * cw) / nat[0]
+            fy = (cy + j * bh / hb * ch) / nat[1]
             u, v = fx * (GW - 1), fy * (GH - 1)
             g = [centre[c] / bilin(ee[c], u, v) for c in range(4)]
             gv = (g[1] + g[2]) / 2
@@ -153,8 +191,7 @@ def ajouter(a, w, h):
     nv = regs(w, h, a.noir)
     paires += list(zip(nv[0::2], nv[1::2]))
     regs_b = struct.pack(f'<{2 * len(paires)}I', *(x for p in paires for x in p))
-    b = open(a.eeprom, 'rb').read()
-    lsc_b = tables(gains(eeprom_lsc(b), w, h, a.force, not a.sans_couleur, a.champ_t))
+    lsc_b = tables(gains(grille(a), w, h, a.force, not a.sans_couleur, a.champ_t, a.natif_t))
     sl_b = open(a.sl, 'rb').read()
     blobs = [bytes(iq_b), regs_b, parts[2], sl_b, lsc_b]
     off, data, secs = 56, b'', []
@@ -169,6 +206,13 @@ def ajouter(a, w, h):
     print(f'{a.ajouter[1]} : {len(out)} octets, {len(paires)} registres, ombrage force {a.force}')
 
 
+def grille(a):
+    b = open(a.eeprom, 'rb').read()
+    if est_reglage(b):
+        return reglage_lsc(a.eeprom, a.lux, a.cct, a.instance)
+    return eeprom_lsc(b)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -176,7 +220,11 @@ def main():
     ap.add_argument('taille')
     ap.add_argument('--table')
     ap.add_argument('--iq', action='store_true')
-    ap.add_argument('--force', type=float, default=0.85)
+    ap.add_argument('--force', type=float, help='défaut 0.85 (EEPROM), 1 (fichier de réglage)')
+    ap.add_argument('--lux', type=float, default=300, help='indice de luminosité (réglage)')
+    ap.add_argument('--cct', type=float, default=4000, help='température de couleur (réglage)')
+    ap.add_argument('--instance', type=int, default=1, help='instance lsc41_bps_v2 (réglage)')
+    ap.add_argument('--natif', help='taille du capteur entier LxH (défaut 16384x12288)')
     ap.add_argument('--noir', type=float, default=64)
     ap.add_argument('--sans-couleur', action='store_true')
     ap.add_argument('--champ', help='recadrage du mode en pixels natifs x,y,l,h '
@@ -190,14 +238,16 @@ def main():
     w, h = (int(x) for x in a.taille.lower().split('x'))
     champ = tuple(int(x) for x in a.champ.split(',')) if a.champ else None
     a.champ_t = champ
+    a.natif_t = tuple(int(x) for x in a.natif.lower().split('x')) if a.natif else None
+    if a.force is None:
+        a.force = 1.0 if est_reglage(open(a.eeprom, 'rb').read(0x100)) else 0.85
     if a.ajouter:
         ajouter(a, w, h)
         return
     if a.iq:
         print(','.join(str(x) for x in iq(w, h)))
         return
-    b = open(a.eeprom, 'rb').read()
-    gn = gains(eeprom_lsc(b), w, h, a.force, not a.sans_couleur, champ)
+    gn = gains(grille(a), w, h, a.force, not a.sans_couleur, champ, a.natif_t)
     if a.montrer:
         intp, sw, sh, bw, bh = geometrie(w, h)
         print(f'sous-blocs 2^{intp}, sous-bloc {sw}x{sh}, bloc {bw}x{bh}', file=sys.stderr)
