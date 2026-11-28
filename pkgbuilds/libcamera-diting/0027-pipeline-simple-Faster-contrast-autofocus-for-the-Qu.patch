@@ -1,4 +1,4 @@
-From 5ba3af507718b8032217e00b3683e05d17a8062a Mon Sep 17 00:00:00 2001
+From 7ad7afb0d6edf2e1fb4619b042ae15dce6ffc7ee Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 28 Nov 2026 15:44:53 +0300
 Subject: [PATCH] pipeline: simple: Faster contrast autofocus for the Qualcomm
@@ -14,13 +14,13 @@ side, and a real peak there wins over a slightly higher measure at the
 end: a blurred image often gets slowly sharper towards an end. Three frames of settling instead of five
 (LIBCAMERA_QCOM_BPS_AF_SETTLE to change it).
 
-The scene is watched every third frame. Besides sharpness and
+The scene is watched every other frame. Besides sharpness and
 brightness, a 16x12 thumbnail of the image shows a new framing
-(LIBCAMERA_QCOM_BPS_AF_SCENE, in percent, default 15); a change must
-last about 0.3 s, then the image stay still about 0.2 s; smaller changes
-start a search, since one from the current position is short. After a
-search without a peak, look again about 0.6 s later, twice at most. The
-time of each search is logged.
+(LIBCAMERA_QCOM_BPS_AF_SCENE, in percent, default 15); two changed
+measures followed by two still ones start a search, since one from the
+current position is short. After a search without a peak, look again
+about half a second later, twice at most. The time of each search is
+logged.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_0146uC6EHM7KxhWz4MYhz5Mp
@@ -29,7 +29,7 @@ Claude-Session: https://claude.ai/code/session_0146uC6EHM7KxhWz4MYhz5Mp
  1 file changed, 274 insertions(+), 100 deletions(-)
 
 diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
-index 58fd0a7..dcb5a87 100644
+index 58fd0a7..728d645 100644
 --- a/src/libcamera/pipeline/simple/simple.cpp
 +++ b/src/libcamera/pipeline/simple/simple.cpp
 @@ -10,6 +10,7 @@
@@ -88,12 +88,12 @@ index 58fd0a7..dcb5a87 100644
 +/* Coarse steps over the lens range */
 +constexpr int kBpsAfSteps = 12;
 +/* Locked: frames between two looks at the scene */
-+constexpr unsigned int kBpsAfWatch = 3;
++constexpr unsigned int kBpsAfWatch = 2;
 +/* Scene thumbnail used to see a new framing */
 +constexpr unsigned int kBpsAfGridW = 16;
 +constexpr unsigned int kBpsAfGridH = 12;
 +/* Watched frames before looking again after a search without a peak */
-+constexpr unsigned int kBpsAfRetry = 12;
++constexpr unsigned int kBpsAfRetry = 15;
 +
 +double bpsAfGridDiff(const std::array<float, 16 * 12> &a,
 +		     const std::array<float, 16 * 12> &b)
@@ -304,7 +304,7 @@ index 58fd0a7..dcb5a87 100644
  		/* The scene changed and stays still again: focus anew */
 -		if (bpsAfChanged_ >= 4 && bpsAfSteady_ >= 3) {
 -			LOG(SimplePipeline, Debug)
-+		if (bpsAfChanged_ >= 6 && bpsAfSteady_ >= 4) {
++		if (bpsAfChanged_ >= 2 && bpsAfSteady_ >= 2) {
 +			LOG(SimplePipeline, Info)
  				<< "BPS autofocus: scene changed (focus " << focus
  				<< " / " << bpsAfRefFocus_ << ", mean " << mean
