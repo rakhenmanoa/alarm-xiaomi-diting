@@ -1,4 +1,4 @@
-From 7ad7afb0d6edf2e1fb4619b042ae15dce6ffc7ee Mon Sep 17 00:00:00 2001
+From 143805c7f3e1d9ce1c1f7848f381855c0f568ea3 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 28 Nov 2026 15:44:53 +0300
 Subject: [PATCH] pipeline: simple: Faster contrast autofocus for the Qualcomm
@@ -11,7 +11,10 @@ steps past a clear peak and put the lens on the vertex of a Gaussian
 through the best measure and its nearest neighbours, without a fine
 pass. A search that ends at an end of the range also looks at the other
 side, and a real peak there wins over a slightly higher measure at the
-end: a blurred image often gets slowly sharper towards an end. Three frames of settling instead of five
+end: a blurred image often gets slowly sharper towards an end. The
+focus measure is the root mean square of the second differences over
+the centre half of the image, so that a small subject in front of a
+plain background outweighs its noise. Three frames of settling instead of five
 (LIBCAMERA_QCOM_BPS_AF_SETTLE to change it).
 
 The scene is watched every other frame. Besides sharpness and
@@ -25,11 +28,11 @@ logged.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_0146uC6EHM7KxhWz4MYhz5Mp
 ---
- src/libcamera/pipeline/simple/simple.cpp | 374 +++++++++++++++++------
- 1 file changed, 274 insertions(+), 100 deletions(-)
+ src/libcamera/pipeline/simple/simple.cpp | 393 +++++++++++++++++------
+ 1 file changed, 286 insertions(+), 107 deletions(-)
 
 diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
-index 58fd0a7..728d645 100644
+index 58fd0a7..4ff417d 100644
 --- a/src/libcamera/pipeline/simple/simple.cpp
 +++ b/src/libcamera/pipeline/simple/simple.cpp
 @@ -10,6 +10,7 @@
@@ -152,7 +155,7 @@ index 58fd0a7..728d645 100644
  }
  
  void SimpleCameraData::bpsAfMove(int32_t position)
-@@ -1769,18 +1813,37 @@ void SimpleCameraData::bpsAfMove(int32_t position)
+@@ -1769,23 +1813,42 @@ void SimpleCameraData::bpsAfMove(int32_t position)
  		lastFocusPosition_ = position;
  	}
  	bpsAfPos_ = position;
@@ -193,7 +196,40 @@ index 58fd0a7..728d645 100644
  }
  
  /*
-@@ -1821,11 +1884,54 @@ bool SimpleCameraData::bpsAfMeasure(const FrameBuffer *buffer, double *focus, do
+- * Focus measure: absolute second difference of luma (2 pixel spacing) in
+- * the centre third of the image, divided by the luma sum so that exposure
++ * Focus measure: second difference of luma (2 pixel spacing) in the
++ * centre half of the image, divided by the mean level so that exposure
+  * changes do not count as focus changes.
+  */
+ bool SimpleCameraData::bpsAfMeasure(const FrameBuffer *buffer, double *focus, double *mean)
+@@ -1804,16 +1867,21 @@ bool SimpleCameraData::bpsAfMeasure(const FrameBuffer *buffer, double *focus, do
+ 	if (stride < width || width < 64 || height < 64)
+ 		return false;
+ 
++	/*
++	 * Root mean square rather than mean of the differences: the strong
++	 * edges of a small subject outweigh the noise of a plain background.
++	 */
+ 	const uint8_t *y = map.planes()[0].data();
+-	const unsigned int x0 = width / 3, x1 = 2 * width / 3;
+-	const unsigned int y0 = height / 3, y1 = 2 * height / 3;
+-	const unsigned int stepY = std::max((y1 - y0) / 96, 1u);
++	const unsigned int x0 = width / 4, x1 = 3 * width / 4;
++	const unsigned int y0 = height / 4, y1 = 3 * height / 4;
++	const unsigned int stepY = std::max((y1 - y0) / 128, 1u);
+ 	uint64_t sum = 0, edge = 0;
+ 	unsigned int n = 0;
+ 	for (unsigned int j = y0; j < y1; j += stepY) {
+ 		const uint8_t *l = y + static_cast<size_t>(j) * stride;
+ 		for (unsigned int i = x0 + 2; i + 2 < x1; i += 2) {
+-			edge += std::abs(l[i - 2] + l[i + 2] - 2 * l[i]);
++			const int d = l[i - 2] + l[i + 2] - 2 * l[i];
++			edge += d * d;
+ 			sum += l[i];
+ 			n++;
+ 		}
+@@ -1821,11 +1889,54 @@ bool SimpleCameraData::bpsAfMeasure(const FrameBuffer *buffer, double *focus, do
  	if (!n || !sum)
  		return false;
  
@@ -219,7 +255,8 @@ index 58fd0a7..728d645 100644
 +		bpsAfGrid_[c] = counts[c] ? cells[c] / (counts[c] * level) : 0.0f;
 +
  	*mean = static_cast<double>(sum) / n;
- 	*focus = 1000.0 * edge / sum;
+-	*focus = 1000.0 * edge / sum;
++	*focus = 100.0 * std::sqrt(static_cast<double>(edge) / n) / *mean;
  	return true;
  }
  
@@ -248,7 +285,7 @@ index 58fd0a7..728d645 100644
  void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
  {
  	if (bpsAfWait_) {
-@@ -1833,8 +1939,8 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+@@ -1833,8 +1944,8 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
  		return;
  	}
  
@@ -259,7 +296,7 @@ index 58fd0a7..728d645 100644
  		return;
  
  	double focus, mean;
-@@ -1845,26 +1951,51 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+@@ -1845,26 +1956,51 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
  		bpsAfRefFocus_ = focus;
  		bpsAfRefMean_ = mean;
  		bpsAfLastFocus_ = focus;
@@ -317,7 +354,7 @@ index 58fd0a7..728d645 100644
  			bpsAfBeginScan();
  		}
  		return;
-@@ -1874,102 +2005,145 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+@@ -1874,102 +2010,145 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
  	bpsAfAcc_ += focus;
  	bpsAfSamples_++;
  	const unsigned int needed = bpsGain_ > 16 * bpsGainMin_ ? 2 : 1;
