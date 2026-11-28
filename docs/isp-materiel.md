@@ -656,3 +656,29 @@ presque blanche et que la moyenne reste au-dessus de 80 (`LIBCAMERA_QCOM_BPS_AE_
   second nœud vidéo redémarre la chaîne : -EBUSY), capture des deux nœuds dans libcamera, puis
   l'algorithme (cible ≈ position + disparité × 165, contraste pour finir, repli sur le contraste
   en faible lumière, sans texture ou sur des lignes horizontales seules).
+
+### Autres caméras : le grand-angle S5K4H7 (28 nov. 2026)
+
+Le BPS ne dépend pas du capteur ; il faut à chaque caméra ses fichiers, tirés de son propre
+réglage (`com.qti.tuned.diting_sunny_s5k4h7_ultra.bin`, `vendor/lib64/camera`, hors dépôt).
+Patch libcamera 0029 (`libcamera-diting` pkgrel 40) : libcamera cherche d'abord
+`/lib/firmware/<nom>-<modèle>[-LxH].bin` (`bps-params-s5k4h7-3264x2448.bin`,
+`bps-abf-s5k4h7-3264x2448.bin`, `bps-ccm-s5k4h7.bin`), puis l'ancien nom sans modèle (HP1).
+
+Fabrication (chaque mode : 3264 × 2448 et 3264 × 1836, recadré en 0,306,3264,1836) :
+- ombrage : `bps-lsc.py TUNED 3264x2448 --natif 3264x2448 [--champ …] --table lsc.bin`
+  (tables `lsc41_bps_v2` : 4 × 221 gains R, Gr, Gb, B par indice de luminosité et température,
+  coins ≈ × 3,4 en lumière normale, adoucis en basse lumière ; indice 300, 4000 K) ; `--iq`
+  donne les octets 444-488 (blocs de 104, 8 sous-blocs de 13) ;
+- découpage : `bps-striping.py libipebpsstriping.so 3264 2448 --in-format 2 --bayer 3 --iq …`
+  avec tous les octets de `BpsIQSettings` du bloc ;
+- débruitage : `camx-abf.py camera.qcom.so TUNED --instance 1 --taille 3264x2448`
+  (`--gain 2 --table` pour le bloc, `--gains` pour la série lue par libcamera) ;
+- couleurs : `bps-ccm-table.py TUNED bps-ccm-s5k4h7.bin --instance 4` (`cc13_ipe_v2`, 24
+  régions ; `cc13_bps_v2` n'en a que 2) ; matrice de départ à 300 / 4000 K ;
+- bloc : celui du HP1 en 1080p comme base (conversion YUV, courbe sRGB, saturation, noir 64 :
+  même `bls12` que le HP1), `bps-bloc.py p1080.bin SORTIE --taille 3264x2448 --iq … --regs
+  (ombrage, débruitage, matrice) --lsc … --sl … --lut 4,0x01003c08,abf.bin`.
+Pas d'autofocus (pas de moteur de mise au point) : la boucle se coupe d'elle-même. L'aperçu
+reste en 3264 × 2448 (aucun mode de 2048 pixels de large ou moins).
+

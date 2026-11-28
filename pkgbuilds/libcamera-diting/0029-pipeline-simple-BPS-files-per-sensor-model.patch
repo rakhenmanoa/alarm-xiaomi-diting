@@ -1,0 +1,125 @@
+From 648afcb0484e18ec48916dd5156d375b899e6ba6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 20:34:12 +0300
+Subject: [PATCH] pipeline: simple: BPS files per sensor model
+
+Look for /lib/firmware/<stem>-<model>[-<w>x<h>].bin before the name
+without the model, for the parameter block, the noise reduction series
+and the colour matrix table: each camera of a phone can then have the
+files made from its own tuning, and the main camera files of before
+keep working.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0146uC6EHM7KxhWz4MYhz5Mp
+---
+ src/libcamera/pipeline/simple/simple.cpp | 47 ++++++++++++++++++------
+ 1 file changed, 35 insertions(+), 12 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index f02ff1f..b3cb803 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -21,6 +21,7 @@
+ #include <set>
+ #include <stdint.h>
+ #include <string.h>
++#include <cctype>
+ #include <string>
+ #include <unordered_map>
+ #include <utility>
+@@ -380,6 +381,7 @@ public:
+ 	 * rewritten and sent back through the BPS parameters control.
+ 	 */
+ 	void bpsAwbLoad();
++	std::string bpsFile(const std::string &stem, const Size *size) const;
+ 	void bpsAwbApply();
+ 	void bpsParamsSend();
+ 	void bpsAeMeasure(const FrameBuffer *buffer);
+@@ -764,17 +766,14 @@ int SimpleCameraData::init()
+ 
+ 	/*
+ 	 * The Qualcomm BPS needs a parameter block for the sensor size
+-	 * (/lib/firmware/bps-params-<w>x<h>.bin, tools/camera/bps-params.py):
+-	 * cameras without one keep the software ISP.
++	 * (/lib/firmware/bps-params-<model>-<w>x<h>.bin, or without the model,
++	 * tools/camera/bps-params.py): cameras without one keep the software ISP.
+ 	 */
+ 	bool bpsBlock = false;
+ 	if (converter && pipe->bpsConverter()) {
+ 		for (unsigned int code : sensor_->mbusCodes()) {
+ 			for (const Size &size : sensor_->sizes(code)) {
+-				const std::string name = "/lib/firmware/bps-params-" +
+-							 std::to_string(size.width) + "x" +
+-							 std::to_string(size.height) + ".bin";
+-				if (std::ifstream(name).good())
++				if (!bpsFile("bps-params", &size).empty())
+ 					bpsBlock = true;
+ 			}
+ 		}
+@@ -1304,6 +1303,27 @@ void SimpleCameraData::bpsAeStart()
+ 		<< (bpsVblank_ >= 0 ? ", longer frames in low light" : "");
+ }
+ 
++/*
++ * BPS files of the sensor: /lib/firmware/<stem>-<model>[-<w>x<h>].bin first,
++ * then the same name without the model (main camera files of before).
++ */
++std::string SimpleCameraData::bpsFile(const std::string &stem, const Size *size) const
++{
++	std::string model = sensor_->model();
++	std::transform(model.begin(), model.end(), model.begin(),
++		       [](unsigned char c) { return std::tolower(c); });
++	const std::string dims = size ? "-" + std::to_string(size->width) + "x" +
++						std::to_string(size->height)
++				      : "";
++
++	for (const std::string &name : { "/lib/firmware/" + stem + "-" + model + dims + ".bin",
++					 "/lib/firmware/" + stem + dims + ".bin" }) {
++		if (std::ifstream(name).good())
++			return name;
++	}
++	return {};
++}
++
+ void SimpleCameraData::bpsAwbLoad()
+ {
+ 	bpsAwb_ = false;
+@@ -1311,8 +1331,7 @@ void SimpleCameraData::bpsAwbLoad()
+ 
+ 	const Size &size = streams_[0].configuration().size;
+ 	const std::string names[] = {
+-		"/lib/firmware/bps-params-" + std::to_string(size.width) + "x" +
+-			std::to_string(size.height) + ".bin",
++		bpsFile("bps-params", &size),
+ 		"/lib/firmware/bps-params.bin",
+ 	};
+ 
+@@ -1488,9 +1507,10 @@ void SimpleCameraData::bpsAbfLoad()
+ 		return;
+ 
+ 	const Size &size = streams_[0].configuration().size;
+-	std::ifstream file("/lib/firmware/bps-abf-" + std::to_string(size.width) +
+-				   "x" + std::to_string(size.height) + ".bin",
+-			   std::ios::binary);
++	const std::string name = bpsFile("bps-abf", &size);
++	if (name.empty())
++		return;
++	std::ifstream file(name, std::ios::binary);
+ 	if (!file)
+ 		return;
+ 	std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)),
+@@ -1529,7 +1549,10 @@ void SimpleCameraData::bpsCcmLoad()
+ 	if (bpsParams_.size() < 48)
+ 		return;
+ 
+-	std::ifstream file("/lib/firmware/bps-ccm.bin", std::ios::binary);
++	const std::string name = bpsFile("bps-ccm", nullptr);
++	if (name.empty())
++		return;
++	std::ifstream file(name, std::ios::binary);
+ 	if (!file)
+ 		return;
+ 	std::vector<uint8_t> d{ std::istreambuf_iterator<char>(file),
+-- 
+2.43.0
+

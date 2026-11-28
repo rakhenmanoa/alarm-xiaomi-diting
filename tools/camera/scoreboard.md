@@ -22,7 +22,7 @@ reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
 | Autofocus à détection de phase (PDAF) | 🟡 | flux de phase capturé en 12 Mpx (canal virtuel 1, 1360 × 1528 RAW10, patch noyau 0936) et disparité étalonnée (≈ 1 px pour 165 pas d'objectif, `pd-disparite.py`) ; le mode 1080p n'a pas de phase exploitable (registres recopiés : flux sans disparité, aperçu abîmé). piste : mode5 (4096 × 2304 à 60 i/s, phase 1360 × 1152) pour l'aperçu, à vérifier. Reste : deux RDI simultanés dans CAMSS, capture double dans libcamera, bloc BPS 4096 × 2304 |
 | Stabilisation optique (OIS) | ➖ | autonome dans le module (voir la ligne OIS plus haut) : rien à piloter |
 | Moteur de mise au point (AK7375) | ✅ | `focus_absolute` 0-1023, plus haut = plus proche ; ≈ 150 pour une pièce, plus bas pour le lointain |
-| Ultra grand-angle (S5K4H7) | ✅ | 3264 × 2448 et 3264 × 1836, GBRG ; traité aussi par le BPS (photo 8 Mpx) |
+| Ultra grand-angle (S5K4H7) | 🟡 | 3264 × 2448 et 3264 × 1836, GBRG ; BPS avec ses propres fichiers (ombrage, débruitage, matrices du fichier de réglage du S5K4H7, patch libcamera 0029) : à essayer sur le téléphone |
 | Frontale (IMX596), macro (GC02M1) | ✅ | ISP logiciel, 30 i/s |
 | Numéro de caméra dans libcamera | ⚠️ | change à chaque démarrage : `cam -l \| grep i2c-bus@1/camera@10` pour le HP1 |
 
