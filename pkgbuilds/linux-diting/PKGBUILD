@@ -7,7 +7,7 @@ pkgname=linux-diting
 _kver=7.2.10
 _ditingcommit=c68ff47db94792fb5fd608e98d1ae489c2e592b1
 pkgver=${_kver}
-pkgrel=42
+pkgrel=43
 pkgdesc="Linux ${_kver} pour le Xiaomi 12T Pro / Redmi K50 Ultra (diting, SM8475)"
 arch=(aarch64)
 url="https://github.com/royka1/diting-ubuntu"
@@ -207,6 +207,8 @@ prepare() {
   scripts/config --module VIDEO_QCOM_CAMSS_HARD_ISP
   # ntsync (/dev/ntsync) : primitives NT de Wine/Proton dans le noyau, sans passer par wineserver
   scripts/config --module NTSYNC
+  # séquenceur ALSA (snd-seq, MIDI logiciel) : snd-seq-device, snd-seq-midi et snd-seq-midi-event suivent par défaut
+  scripts/config --module SND_SEQUENCER
   _make olddefconfig
 
   # chaque option du fragment doit survivre à olddefconfig (comme diting-ubuntu)
