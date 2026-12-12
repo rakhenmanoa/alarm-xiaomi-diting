@@ -1,0 +1,51 @@
+# Ajouts diting à Plasma Mobile, installés À CÔTÉ du paquet plasma-mobile d'Arch
+# (au lieu de le remplacer comme plasma-mobile-diting) : ils survivent donc à ses
+# mises à jour.
+#   - tuile « Profil d'énergie » des réglages rapides (ex-patch 0003), paquet QML
+#     indépendant, même identifiant qu'avant (la tuile garde sa place) ;
+#   - module des réglages « RAM de Waydroid » : un interrupteur « Libérer la RAM
+#     à la fermeture » par app (ex-patch 0002, qui modifiait une page compilée
+#     de plasma-mobile, donc impossible à garder en ajout) ;
+#   - hook pacman qui réapplique la correction Qt 6.12 du sélecteur d'applis
+#     (bug KDE 529958) après chaque mise à jour de plasma-mobile.
+# Non repris : patch 0001 (tiroir des réglages rapides vide, taille de page
+# négative). Il corrige du code compilé (paginatemodel.cpp) : impossible sans
+# reconstruire plasma-mobile. Patch prêt pour KDE : ../plasma-mobile-diting/upstream/
+pkgname=plasma-mobile-diting-addons
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Xiaomi diting : ajouts à Plasma Mobile (tuile profil d'énergie, RAM de Waydroid, sélecteur d'applis Qt 6.12)"
+arch=(aarch64)
+url="https://github.com/rakhenmanoa/alarm-xiaomi-diting"
+license=(GPL-3.0-or-later)
+depends=(plasma-mobile plasma5support power-profiles-daemon kcmutils kirigami
+         kirigami-addons ki18n kcoreaddons qt6-declarative sed)
+makedepends=(cmake extra-cmake-modules)
+optdepends=('diting-waydroid-ram: libérer la RAM de Waydroid à la fermeture des apps')
+conflicts=(plasma-mobile-diting plasma-quicksetting-platformprofile-diting)
+replaces=(plasma-quicksetting-platformprofile-diting)
+install=plasma-mobile-diting-addons.install
+# Les dossiers platformprofile/ et kcm/ sont à côté du PKGBUILD : makepkg ne
+# copie pas les dossiers, on les lit donc directement depuis $startdir.
+source=(diting-taskswitcher-qt612
+        diting-taskswitcher-qt612.hook)
+sha256sums=('SKIP' 'SKIP')
+
+build() {
+  cmake -B build -S "$startdir/kcm" \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DBUILD_TESTING=OFF
+  cmake --build build
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+
+  local qs="$pkgdir/usr/share/plasma/quicksettings/org.kde.plasma.quicksetting.platformprofile"
+  install -Dm644 "$startdir/platformprofile/metadata.json" "$qs/metadata.json"
+  install -Dm644 "$startdir/platformprofile/contents/ui/main.qml" "$qs/contents/ui/main.qml"
+
+  install -Dm755 "$srcdir/diting-taskswitcher-qt612" "$pkgdir/usr/lib/diting/diting-taskswitcher-qt612"
+  install -Dm644 "$srcdir/diting-taskswitcher-qt612.hook" "$pkgdir/usr/share/libalpm/hooks/90-diting-taskswitcher-qt612.hook"
+}

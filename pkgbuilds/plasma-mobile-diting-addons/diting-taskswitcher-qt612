@@ -1,0 +1,19 @@
+#!/bin/sh
+# Sélecteur d'applis de Plasma Mobile (effet KWin mobiletaskswitcher) avec Qt 6.12 :
+# « Type annotations on default parameters are not supported » (bug KDE 529958,
+# QTBUG-153037). On retire les annotations de type des fonctions qui ont des
+# paramètres par défaut. Idempotent : sans effet si c'est déjà fait, ou si une
+# version corrigée de plasma-mobile n'a plus ces annotations.
+# Lancé par le hook pacman après chaque installation ou mise à jour de plasma-mobile.
+# Retour aux fichiers d'origine : sudo pacman -S plasma-mobile, après avoir
+# désinstallé plasma-mobile-diting-addons.
+set -eu
+dir=/usr/share/kwin/effects/mobiletaskswitcher/contents/ui
+n=0
+for f in "$dir/TaskList.qml" "$dir/TaskSwitcherHelpers.qml"; do
+	[ -f "$f" ] || continue
+	avant=$(cksum < "$f")
+	sed -i -E '/^[[:space:]]*function [A-Za-z0-9_]+\(.*=.*\)/ s/: *(int|bool|real|double|var|string|void)\>//g' "$f"
+	[ "$(cksum < "$f")" = "$avant" ] || n=$((n + 1))
+done
+[ "$n" -eq 0 ] || echo "  sélecteur d'applis : correction Qt 6.12 appliquée ($n fichier(s))"

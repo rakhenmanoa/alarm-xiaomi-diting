@@ -32,8 +32,12 @@ variable `DITING_WAYDROID_RECLAIM` (défaut `1G swappiness=200`).
 
 ## Dans les réglages Plasma Mobile
 
-`pkgbuilds/plasma-mobile-diting` (patch 0002) ajoute dans Réglages > Intégration Android > Applications un
-interrupteur « Libérer la RAM à la fermeture » par app ; il appelle `diting-waydroid-ram on/off <paquet>` et relit
-`diting-waydroid-ram list`. Sans le paquet `diting-waydroid-ram`, l'interrupteur est masqué. **Testé sur le téléphone le 2026-11-15.**
+Depuis le 2026-12-12, l'interrupteur « Libérer la RAM à la fermeture » est un module à part des Réglages,
+« RAM de Waydroid », fourni par `pkgbuilds/plasma-mobile-diting-addons` : un interrupteur par app, qui appelle
+`diting-waydroid-ram on/off <paquet>` et relit `diting-waydroid-ram list`. Il s'installe à côté du `plasma-mobile`
+d'Arch et survit donc à ses mises à jour. Sans le paquet `diting-waydroid-ram`, le module le signale.
+**Pas encore testé sur le téléphone.** L'ancienne version (patch 0002 de `pkgbuilds/plasma-mobile-diting`, interrupteur
+dans Réglages > Intégration Android > Applications, testée le 2026-11-15) disparaissait à chaque mise à jour de
+`plasma-mobile`, car elle modifiait une page compilée.
 L'écran de réglages garde l'ancienne page tant qu'on ne l'a pas rouverte : fermer puis rouvrir Réglages après l'installation.
 L'avertissement `Cannot read property 'width' of null` (ligne `ListView.view.width`) vient de KDE, sans conséquence.

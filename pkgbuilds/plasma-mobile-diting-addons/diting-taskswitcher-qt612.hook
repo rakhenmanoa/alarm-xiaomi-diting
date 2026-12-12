@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = plasma-mobile
+Target = plasma-mobile-diting-addons
+
+[Action]
+Description = Plasma Mobile : correction Qt 6.12 du sélecteur d'applis (diting)
+When = PostTransaction
+Exec = /usr/lib/diting/diting-taskswitcher-qt612

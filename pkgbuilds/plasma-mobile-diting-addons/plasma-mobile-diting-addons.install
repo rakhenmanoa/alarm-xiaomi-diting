@@ -1,0 +1,14 @@
+post_install() {
+  echo "  Tuile « Profil d'énergie » : réglages rapides (à ajouter dans leur configuration si elle n'apparaît pas)."
+  echo "  RAM de Waydroid : Paramètres > RAM de Waydroid."
+  echo "  Redémarrez la session (ou le téléphone) pour que Plasma Mobile les charge."
+}
+
+post_upgrade() {
+  post_install
+}
+
+post_remove() {
+  echo "  La correction Qt 6.12 reste dans les fichiers de plasma-mobile jusqu'à sa"
+  echo "  prochaine mise à jour. Fichiers d'origine : sudo pacman -S plasma-mobile"
+}

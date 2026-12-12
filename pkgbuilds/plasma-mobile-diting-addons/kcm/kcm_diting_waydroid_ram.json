@@ -1,0 +1,22 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Fanasina"
+            }
+        ],
+        "Description": "Libérer la RAM de Waydroid à la fermeture des applications choisies",
+        "Description[en]": "Free Waydroid's RAM when chosen apps are closed",
+        "FormFactors": [
+            "handset",
+            "tablet"
+        ],
+        "Icon": "folder-android-symbolic",
+        "License": "GPL-3.0-or-later",
+        "Name": "RAM de Waydroid",
+        "Name[en]": "Waydroid RAM",
+        "Website": "https://github.com/rakhenmanoa/alarm-xiaomi-diting"
+    },
+    "X-KDE-Keywords": "waydroid,ram,mémoire,memory,diting",
+    "X-KDE-System-Settings-Parent-Category": "system-administration"
+}

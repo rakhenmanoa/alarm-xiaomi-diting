@@ -44,16 +44,17 @@ Pour ne plus utiliser ces copies une fois le paquet installé : supprimer les de
 
 ## Tuile des réglages rapides (Plasma Mobile)
 
-La tuile « Profil d'énergie » du tiroir des réglages rapides est fournie par `pkgbuilds/plasma-mobile-diting`
-(patch 0003, sources dans `quicksettings/platformprofile` de Plasma Mobile). Un appui passe de `power-saver` à
+La tuile « Profil d'énergie » du tiroir des réglages rapides est fournie par `pkgbuilds/plasma-mobile-diting-addons`
+(paquet QML indépendant `org.kde.plasma.quicksetting.platformprofile`, installé à côté du `plasma-mobile` d'Arch,
+donc conservé à ses mises à jour ; auparavant patch 0003 de `pkgbuilds/plasma-mobile-diting`). Un appui passe de `power-saver` à
 `balanced` puis `performance` ; elle est allumée dès qu'on quitte `balanced`. Icônes de KDE (feuille, compteur,
 éclair). Elle passe par `powerprofilesctl` (power-profiles-daemon), donc par le pilote ci-dessus ; le profil est
 relu toutes les 10 s pour suivre les changements faits ailleurs. Elle remplace l'ancien paquet
 `plasma-quicksetting-platformprofile-diting` (retiré du dépôt ; `replaces`/`conflicts` dans le PKGBUILD).
 
-**Testée sur le téléphone le 2026-11-15** (la tuile s'affiche et change le profil). Installation puis rechargement du shell :
+**Testée sur le téléphone le 2026-11-15** dans `plasma-mobile-diting` (la tuile s'affiche et change le profil) ; même code dans l'ajout, pas encore retesté. Installation puis rechargement du shell :
 
-    cd pkgbuilds/plasma-mobile-diting && makepkg -si
+    cd pkgbuilds/plasma-mobile-diting-addons && makepkg -si
     kquitapp6 plasmashell; plasmashell --replace &   # ou se reconnecter
 
 La tuile s'ajoute en fin de liste des tuiles actives (éditeur du tiroir pour la déplacer). Si elle n'apparaît pas :
