@@ -11,7 +11,7 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 
 | Étape | Contenu | État |
 |---|---|---|
-| 1 | Menu à l'écran, boutons, **sans aucun accès au stockage** | ✅ menu et boutons (volume haut et bas, power) essayés sur le téléphone le 23 déc. 2026 ; journal en mémoire pas encore vu |
+| 1 | Menu à l'écran, boutons, **sans aucun accès au stockage** | ✅ menu et boutons (volume haut et bas, power) essayés sur le téléphone le 23 déc. 2026 ; journal en mémoire **perdu au redémarrage** (`pstore` vide), lire à l'écran |
 | 2 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
 | 3 | Lecture de l'UFS | à faire (PHY SM8475, tensions CX et MX : voir le patch noyau 0937) |
 | 4 | Démarrer un noyau depuis `/boot` | à faire |
@@ -82,7 +82,8 @@ laisse `pstore` vide. Sous Linux ensuite :
 sudo sh -c 'cat /sys/fs/pstore/console-ramoops* /var/lib/systemd/pstore/*/console-ramoops*'
 ```
 
-Pas encore vérifié : que ce redémarrage garde vraiment la mémoire sur le diting.
+Essayé le 23 déc. 2026 : `pstore` reste vide. Soit le redémarrage « à chaud » n'est pas accepté, soit le
+chargeur efface la mémoire. Le journal n'est donc pas utilisable, sauf si U-Boot lance Linux sans redémarrer.
 
 Si rien ne se passe après 3 minutes, power maintenu. `fastboot boot` n'écrit pas l'image, mais ABL peut
 toucher aux indicateurs du slot dans la GPT : vérifier ensuite `diting-boot-successful`.

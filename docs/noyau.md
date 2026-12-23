@@ -140,7 +140,9 @@ fdtget -l /boot/dtbs/qcom/sm8475-xiaomi-diting.dtb /reserved-memory
 
 ## Plantage ou gel : récupérer la trace
 
-`ramoops` est intégré au noyau (rien dans `lsmod`). Un redémarrage forcé avec power peut effacer la
+`ramoops` est intégré au noyau (rien dans `lsmod`). **Sur le diting, `pstore` est resté vide à chaque essai** (23 déc. 2026), même
+après un redémarrage tout seul ; la trace qui a servi venait de `dmesg`, lu par SSH juste après le plantage. Garder donc
+une session ouverte : `ssh -t alarm@… 'sudo dmesg -w' | tee trace.txt`. Un redémarrage forcé avec power peut effacer la
 mémoire ; faire redémarrer le noyau tout seul :
 
 ```sh
