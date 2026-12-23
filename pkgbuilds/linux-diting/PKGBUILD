@@ -8,7 +8,7 @@ pkgname=linux-diting
 _kver="${DITING_KVER:-7.4}"
 _ditingcommit=c68ff47db94792fb5fd608e98d1ae489c2e592b1
 pkgver=${_kver}
-pkgrel=2
+pkgrel=3
 pkgdesc="Linux ${_kver} pour le Xiaomi 12T Pro / Redmi K50 Ultra (diting, SM8475)"
 arch=(aarch64)
 url="https://github.com/royka1/diting-ubuntu"
@@ -74,6 +74,8 @@ prepare() {
   # manettes (DualShock 4, DualSense) et périphériques d'entrée virtuels
   scripts/config --module INPUT_UINPUT --module INPUT_JOYDEV \
     --module LEDS_CLASS_MULTICOLOR --module HID_PLAYSTATION --enable PLAYSTATION_FF
+  # port « Midi Through » et cartes MIDI virtuelles
+  scripts/config --module SND_SEQ_DUMMY --module SND_VIRMIDI
   _make olddefconfig
 
   # chaque option du fragment doit survivre à olddefconfig (comme diting-ubuntu)
@@ -118,7 +120,7 @@ package() {
   # l'image et les modules doivent être dans le même dossier
   [ -d "$modulesdir/kernel" ] || { echo "modules absents de $modulesdir"; return 1; }
   local m
-  for m in uinput joydev hid-playstation ntsync zram snd-seq diting-platform-profile \
+  for m in uinput joydev hid-playstation ntsync zram snd-seq snd-seq-dummy snd-virmidi diting-platform-profile \
            platform_profile qcom-camss-icp qcom-pm8350b-haptics; do
     [ -n "$(find "$modulesdir/kernel" -name "$m.ko*" -print -quit)" ] ||
       { echo "module manquant : $m"; return 1; }
