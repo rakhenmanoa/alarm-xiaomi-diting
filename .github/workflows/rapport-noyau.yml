@@ -54,7 +54,7 @@ jobs:
           python3 .github/scripts/rapport-noyau.py --base /tmp/base --neuf /tmp/neuf \
             --paquet pkgbuilds/linux-diting --amont /tmp/diting-ubuntu/kernel/patches \
             --cross aarch64-linux-gnu- --sortie "/tmp/rapport-${{ steps.s.outputs.kver }}.md"
-          cat /tmp/rapport-*.md >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/rapport-*.md | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: rapport-${{ steps.s.outputs.kver }}
