@@ -1,0 +1,310 @@
+Subject: [PATCH] snapdragon: Trace on the ABL framebuffer, carve out reserved memory
+
+SM8475: mark the no-map regions as faulting even with the memory map from
+ABL, and only inside the memory banks. The trace is a debugging aid.
+---
+diff --git a/arch/arm/mach-snapdragon/Kconfig b/arch/arm/mach-snapdragon/Kconfig
+index 2c182c7b..43e495e2 100644
+--- a/arch/arm/mach-snapdragon/Kconfig
++++ b/arch/arm/mach-snapdragon/Kconfig
+@@ -90,4 +90,14 @@ config QCOM_EL2_GUNYAH_EXIT_SUPPORT
+ 
+ endchoice
+ 
++config DITING_FBTRACE
++	bool "Early trace on the framebuffer left on by ABL (1220x2712)"
++	help
++	  Print the console and each probed device on the display before any
++	  video driver runs. Debugging aid for the Xiaomi 12T Pro.
++
++config DITING_FBTRACE_BASE
++	hex "Framebuffer address for the early trace"
++	default 0xb8000000
++
+ endif
+diff --git a/arch/arm/mach-snapdragon/Makefile b/arch/arm/mach-snapdragon/Makefile
+index 2360b7c6..9c111551 100644
+--- a/arch/arm/mach-snapdragon/Makefile
++++ b/arch/arm/mach-snapdragon/Makefile
+@@ -4,6 +4,7 @@
+ 
+ obj-y += dram.o
+ obj-y += mem_map.o
++obj-$(CONFIG_DITING_FBTRACE) += fbtrace.o
+ 
+ ifeq ($(CONFIG_SPL_BUILD),y)
+ obj-y += board_spl.o
+diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
+index d1003153..c59db047 100644
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -13,6 +13,7 @@
+ #include <asm/psci.h>
+ #include <dm/ofnode.h>
+ #include <env.h>
++#include <fbtrace.h>
+ #include <fdt_support.h>
+ #include <init.h>
+ #include <linux/arm-smccc.h>
+@@ -87,7 +88,9 @@ int board_fdt_blob_setup(void **fdtp)
+ 
+ 	internal_fdt = (struct fdt_header *)*fdtp;
+ 	external_fdt = (struct fdt_header *)get_prev_bl_fdt_addr();
++	fbtrace_puts("\nU-Boot diting: demarre\n");
+ 	external_valid = external_fdt && !fdt_check_header(external_fdt);
++	fbtrace_puts(external_valid ? "device tree d'ABL : ok\n" : "device tree d'ABL : ABSENT\n");
+ 	internal_valid = !fdt_check_header(internal_fdt);
+ 
+ 	/*
+@@ -110,6 +113,7 @@ int board_fdt_blob_setup(void **fdtp)
+ 			debug("No memory info in internal FDT, falling back to external\n");
+ 
+ 		ret = qcom_parse_memory(external_fdt, false);
++		fbtrace_puts(ret < 0 ? "memoire : ERREUR\n" : "memoire : ok\n");
+ 	}
+ 
+ 	if (ret < 0)
+diff --git a/arch/arm/mach-snapdragon/fbtrace.c b/arch/arm/mach-snapdragon/fbtrace.c
+new file mode 100644
+index 00000000..81798b08
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/fbtrace.c
+@@ -0,0 +1,80 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Early trace on the framebuffer left on by ABL, before any driver runs.
++ * Works before relocation: state lives in .data, no allocation.
++ */
++#include <asm/armv8/mmu.h>
++#include <asm/system.h>
++#include <cpu_func.h>
++#include <linux/kernel.h>
++#include <video_font_data.h>
++#include <video_font_ter16x32.h>
++
++#define FB	CONFIG_DITING_FBTRACE_BASE
++#define W	1220
++#define H	2712
++#define STRIDE	(W * 4)
++#define CW	16
++#define CH	32
++#define TOP	96	/* below the camera hole */
++#define COLS	(W / CW)
++
++static int col __section(".data") = 0;
++static int row __section(".data") = TOP;
++static int on __section(".data") = 1;
++static int mapped __section(".data") = 0;
++
++static void clear_row(int y)
++{
++	u32 *p = (u32 *)((ulong)FB + y * STRIDE);
++	int i;
++
++	for (i = 0; i < CH * W; i++)
++		p[i] = 0xff000000;
++}
++
++static void newline(void)
++{
++	flush_dcache_range((ulong)FB + row * STRIDE, (ulong)FB + (row + CH) * STRIDE);
++	col = 0;
++	row += CH;
++	if (row + 2 * CH > H)
++		row = TOP;
++	clear_row(row);
++	clear_row(row + CH);
++	flush_dcache_range((ulong)FB + row * STRIDE, (ulong)FB + (row + 2 * CH) * STRIDE);
++}
++
++void fbtrace_off(void)
++{
++	on = 0;
++}
++
++void fbtrace_puts(const char *s)
++{
++	int x, y;
++
++	if (!on)
++		return;
++	if (dcache_status() && !mapped) {
++		mapped = 1;
++		mmu_map_region(FB, H * STRIDE, false);
++	}
++	for (; *s; s++) {
++		const u8 *g = video_fontdata_16x32 + (u8)*s * CH * 2;
++
++		if (*s == '\n' || col >= COLS)
++			newline();
++		if (*s < ' ')
++			continue;
++		for (y = 0; y < CH; y++) {
++			u32 *p = (u32 *)((ulong)FB + (row + y) * STRIDE) + col * CW;
++			u16 bits = g[y * 2] << 8 | g[y * 2 + 1];
++
++			for (x = 0; x < CW; x++)
++				p[x] = bits & (0x8000 >> x) ? 0xffffffff : 0xff000000;
++		}
++		col++;
++	}
++	flush_dcache_range((ulong)FB + row * STRIDE, (ulong)FB + (row + CH) * STRIDE);
++}
+diff --git a/arch/arm/mach-snapdragon/mem_map.c b/arch/arm/mach-snapdragon/mem_map.c
+index f3d2308b..cc63edb2 100644
+--- a/arch/arm/mach-snapdragon/mem_map.c
++++ b/arch/arm/mach-snapdragon/mem_map.c
+@@ -14,6 +14,7 @@
+ #include <asm/system.h>
+ #include <asm-generic/unaligned.h>
+ #include <cpu_func.h>
++#include <fbtrace.h>
+ #include <fdt_support.h>
+ #include <linux/errno.h>
+ #include <linux/sizes.h>
+@@ -85,6 +86,24 @@ static int fdt_cmp_res(const void *v1, const void *v2)
+ 
+ #define N_RESERVED_REGIONS 64
+ 
++/* ABL leaves some reserved regions out of the memory banks: they are not mapped
++ * at all, and changing the attributes of an unmapped block panics. Only touch the
++ * part of the region that lies inside a bank.
++ */
++static void set_attr_in_banks(phys_addr_t start, size_t size, u64 attrs)
++{
++	int i;
++
++	for (i = 0; i < CONFIG_NR_DRAM_BANKS && gd->dram[i].size; i++) {
++		phys_addr_t lo = max_t(u64, start, gd->dram[i].start);
++		phys_addr_t hi = min_t(u64, start + size,
++				       gd->dram[i].start + gd->dram[i].size);
++
++		if (lo < hi)
++			mmu_change_region_attr_nobreak(lo, hi - lo, attrs);
++	}
++}
++
+ /* Map and unmap reserved memory regions as appropriate.
+  * Mark all no-map regions as PTE_TYPE_FAULT to prevent speculative access.
+  * On some platforms this is enough to trigger a security violation and trap
+@@ -168,7 +187,7 @@ static void configure_reserved_memory(void)
+ 			debug("  0x%016llx - 0x%016llx: %s\n",
+ 				start, start + size, attrs == PTE_TYPE_FAULT ? "FAULT" : "VALID");
+ 			/* No need to break-before-make since dcache is disabled */
+-			mmu_change_region_attr_nobreak(start, size, attrs);
++			set_attr_in_banks(start, size, attrs);
+ 			/* We have now mapped all the regions */
+ 			if (i == count)
+ 				break;
+@@ -201,6 +220,7 @@ void enable_caches(void)
+ 	icache_enable();
+ 
+ 	/* Create normal system page tables */
++	fbtrace_puts("tables de pages\n");
+ 	setup_pgtables();
+ 
+ 	pt_size = (uintptr_t)gd->arch.tlb_fillptr -
+@@ -220,11 +240,14 @@ void enable_caches(void)
+ 	 * reserved regions as inacessible (PTE_TYPE_FAULT)
+ 	 */
+ 	if (qcom_memmap_source == QCOM_MEMMAP_SOURCE_SMEM ||
+-	    fdt_node_check_compatible(gd->fdt_blob, 0, "qcom,qcs404") == 0) {
++	    fdt_node_check_compatible(gd->fdt_blob, 0, "qcom,qcs404") == 0 ||
++	    fdt_node_check_compatible(gd->fdt_blob, 0, "qcom,sm8475") == 0) {
+ 		carveout_start = get_timer(0);
+ 		/* Takes ~20-50ms on SDM845 */
+ 		configure_reserved_memory();
+ 		debug("carveout time: %lums\n", get_timer(carveout_start));
+ 	}
++	fbtrace_puts("caches\n");
+ 	dcache_enable();
++	fbtrace_puts("caches actives\n");
+ }
+diff --git a/common/console.c b/common/console.c
+index 54d12494..e7e5a3ab 100644
+--- a/common/console.c
++++ b/common/console.c
+@@ -7,6 +7,7 @@
+ #define LOG_CATEGORY	LOGC_CONSOLE
+ 
+ #include <console.h>
++#include <fbtrace.h>
+ #include <debug_uart.h>
+ #include <display_options.h>
+ #include <dm.h>
+@@ -723,6 +724,7 @@ void putc(const char c)
+ 		return;
+ 
+ 	console_record_putc(c);
++	fbtrace_puts((char []){ c, 0 });
+ 
+ 	/* sandbox can send characters to stdout before it has a console */
+ 	if (IS_ENABLED(CONFIG_SANDBOX) && !(gd->flags & GD_FLG_SERIAL_READY)) {
+@@ -764,6 +766,7 @@ void puts(const char *s)
+ 		return;
+ 
+ 	console_record_puts(s);
++	fbtrace_puts(s);
+ 
+ 	/* sandbox can send characters to stdout before it has a console */
+ 	if (IS_ENABLED(CONFIG_SANDBOX) && !(gd->flags & GD_FLG_SERIAL_READY)) {
+diff --git a/common/main.c b/common/main.c
+index 4b450455..81819ebc 100644
+--- a/common/main.c
++++ b/common/main.c
+@@ -13,6 +13,7 @@
+ #include <cli.h>
+ #include <command.h>
+ #include <console.h>
++#include <fbtrace.h>
+ #include <env.h>
+ #include <fdtdec.h>
+ #include <init.h>
+@@ -45,6 +46,7 @@ void main_loop(void)
+ 	const char *s;
+ 
+ 	bootstage_mark_name(BOOTSTAGE_ID_MAIN_LOOP, "main_loop");
++	fbtrace_off();
+ 
+ 	if (IS_ENABLED(CONFIG_VERSION_VARIABLE))
+ 		env_set("ver", version_string);  /* set version variable */
+diff --git a/drivers/core/device.c b/drivers/core/device.c
+index 6646358a..b28830a2 100644
+--- a/drivers/core/device.c
++++ b/drivers/core/device.c
+@@ -20,6 +20,7 @@
+ #include <malloc.h>
+ #include <asm/cache.h>
+ #include <dm/device.h>
++#include <fbtrace.h>
+ #include <dm/device-internal.h>
+ #include <dm/lists.h>
+ #include <dm/of_access.h>
+@@ -508,6 +509,10 @@ int device_probe(struct udevice *dev)
+ 	drv = dev->driver;
+ 	assert(drv);
+ 
++	fbtrace_puts("[");
++	fbtrace_puts(dev->name);
++	fbtrace_puts("] ");
++
+ 	ret = device_of_to_plat(dev);
+ 	if (ret)
+ 		goto fail;
+diff --git a/include/fbtrace.h b/include/fbtrace.h
+new file mode 100644
+index 00000000..642f038c
+--- /dev/null
++++ b/include/fbtrace.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __FBTRACE_H
++#define __FBTRACE_H
++#ifdef CONFIG_DITING_FBTRACE
++void fbtrace_puts(const char *s);
++void fbtrace_off(void);
++#else
++static inline void fbtrace_puts(const char *s) {}
++static inline void fbtrace_off(void) {}
++#endif
++#endif

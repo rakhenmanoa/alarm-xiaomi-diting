@@ -11,7 +11,7 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 
 | Étape | Contenu | État |
 |---|---|---|
-| 1 | Menu à l'écran, boutons, **sans aucun accès au stockage** | compile ; menu vu dans QEMU ; **pas essayé sur le téléphone** |
+| 1 | Menu à l'écran, boutons, **sans aucun accès au stockage** | menu vu dans QEMU avec le vrai device tree ; **1er essai sur le téléphone : écran noir**, 2e image avec trace à l'écran à essayer |
 | 2 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
 | 3 | Lecture de l'UFS | à faire (PHY SM8475, tensions CX et MX : voir le patch noyau 0937) |
 | 4 | Démarrer un noyau depuis `/boot` | à faire |
@@ -20,6 +20,7 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 
 - `construire.sh` : télécharge U-Boot (commit figé), applique `patches/`, produit `out/boot-uboot.img`. Ne flashe rien, et s'arrête si un accès au stockage est activé.
 - `patches/0001` : horloges et broches du SM8450/SM8475, d'après les pilotes Linux.
+- `patches/0002` : trace à l'écran dès la première instruction (`DITING_FBTRACE`) et zones `no-map` interdites d'accès.
 - `diting.config`, `diting.env` : options et menu de l'étape 1.
 
 Le device tree n'est pas dans l'image : ABL transmet celui de `vendor_boot`, le même que pour Linux.
