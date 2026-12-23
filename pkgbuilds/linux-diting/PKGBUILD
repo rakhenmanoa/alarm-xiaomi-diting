@@ -21,8 +21,8 @@ options=(!strip !debug)
 backup=("etc/mkinitcpio.d/${pkgbase}.preset")
 source=("https://cdn.kernel.org/pub/linux/kernel/v${_kver%%.*}.x/linux-${_kver}.tar.xz"
         "diting-ubuntu::git+https://github.com/royka1/diting-ubuntu.git#commit=${_ditingcommit}")
-# empreinte de l'archive ; la CI la lit dans sha256sums.asc de kernel.org
-sha256sums=("${DITING_SHA256:-SKIP}"
+# empreinte de la 7.4 ; pour une autre version la CI la lit dans sha256sums.asc de kernel.org
+sha256sums=("${DITING_SHA256:-59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6}"
             'SKIP')
 
 _make() {
