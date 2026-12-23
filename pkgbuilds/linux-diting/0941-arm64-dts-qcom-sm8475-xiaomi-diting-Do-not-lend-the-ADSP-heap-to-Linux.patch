@@ -1,0 +1,35 @@
+From: Fanasina <noreply@example.invalid>
+Subject: [PATCH] arm64: dts: qcom: sm8475-xiaomi-diting: Do not lend the ADSP heap to Linux
+
+Up to Linux 7.2 fastrpc allocated the audio PD heap from this CMA pool
+before giving it to the ADSP. Linux 7.4 assigns the whole region when it
+probes, without allocating it, so the page allocator still hands its pages
+out and any access is a synchronous external abort:
+
+  __pi_memset_generic (DC ZVA at physical address 0xff203000)
+  vma_alloc_anon_folio_pmd
+  do_huge_pmd_anonymous_page
+
+with the pool at 0xff000000-0xffbfffff. The in-tree device trees use no-map
+for this region in 7.4; do the same.
+
+---
+--- a/arch/arm64/boot/dts/qcom/sm8475-xiaomi-diting.dts
++++ b/arch/arm64/boot/dts/qcom/sm8475-xiaomi-diting.dts
+@@ -157,11 +157,15 @@
+ 		 * Remote heap of the ADSP audio PD, which loads the dynamic
+ 		 * AudioReach modules (e.g. Fluence ECNS); vendor
+ 		 * adsp_heap_region: 12 MiB below 4 GiB.
++		 *
++		 * Since Linux 7.4 fastrpc assigns the whole region to the ADSP
++		 * at probe: it must not be reusable, or the CPU touches pages
++		 * it no longer owns (synchronous external abort).
+ 		 */
+ 		adsp_rpc_remote_heap_mem: adsp-rpc-remote-heap {
+ 			compatible = "shared-dma-pool";
+ 			alloc-ranges = <0x0 0x0 0x0 0xffffffff>;
+-			reusable;
++			no-map;
+ 			alignment = <0x0 0x400000>;
+ 			size = <0x0 0xc00000>;
+ 		};

@@ -10,12 +10,11 @@ Retour au [README principal](../README.md).
 | Démarrage, Plasma Mobile, Wi-Fi | ✅ 7.4-5 |
 | Stockage UFS en `strict` | ✅ 16 Go lus à 1,5 Go/s, tous les compteurs d'erreur à 0 |
 | Caméra principale (capture brute), ICP et BPS | ✅ 7.4-5, nœud activé à la main ; aperçu et photo à confirmer |
-| Stabilité | ❌ redémarrages au bout de quelques minutes, parfois juste après l'extinction de l'écran (`synchronous external abort`) ; **cause inconnue** au 23 déc. 2026 |
+| Stabilité | ❌ jusqu'à la 7.4-9 : redémarrages au bout de quelques minutes. Cause trouvée et corrigée en 7.4-10 (`0941`, voir plus bas), à confirmer sur le téléphone |
 | Son, appels, Waydroid, autonomie | à vérifier |
 
-**Ne pas utiliser la 7.4 au quotidien tant que ces plantages ne sont pas expliqués** : l'un d'eux a coupé une
-mise à jour de pacman et tronqué des fichiers. Garder la 7.2.10 (étiquette `noyau-7.2.10`) avec
-`fw_devlink.sync_state=strict`. La 7.4-9 réunit les corrections ci-dessous et n'a pas encore tourné sur le téléphone.
+**Ne pas utiliser les versions 7.4-1 à 7.4-9** : un plantage a coupé une mise à jour de pacman et tronqué des
+fichiers. La 7.4-10 réunit les corrections ci-dessous et n'a pas encore tourné sur le téléphone.
 
 ## Contenu du paquet
 
@@ -86,6 +85,15 @@ toujours `timeout`. En contrepartie, certains votes restent au maximum (consomma
 `fw_devlink.sync_state=force-timeout` rend l'ancien comportement, pour les essais.
 
 Reste à trouver quel fournisseur est en cause : `gcc`, `gpucc`, `mc_virt` ou `aggre2`.
+
+## Le tas audio de l'ADSP (plantages de la 7.4-1 à la 7.4-9)
+
+Le nœud `adsp-rpc-remote-heap` (12 Mio) était `reusable` : Linux pouvait prêter ses pages aux applications.
+Jusqu'à la 7.2, `fastrpc` y réservait la mémoire avant de la donner au DSP. Depuis la 7.4, il donne toute la
+zone au DSP dès le démarrage, sans la réserver. Dès que Linux réutilisait une de ces pages, il plantait
+(`synchronous external abort`), sur n'importe quel programme. Trace du 23 déc. 2026 : effacement d'une grande
+page à l'adresse `0xff203000`, dans la zone `0xff000000`–`0xffbfffff`. Le patch `0941` passe la zone en `no-map`,
+comme les autres device trees de la 7.4.
 
 ## Mémoire de TrustZone
 

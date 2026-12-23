@@ -8,7 +8,7 @@ pkgname=linux-diting
 _kver="${DITING_KVER:-7.4}"
 _ditingcommit=c68ff47db94792fb5fd608e98d1ae489c2e592b1
 pkgver=${_kver}
-pkgrel=9
+pkgrel=10
 pkgdesc="Linux ${_kver} pour le Xiaomi 12T Pro / Redmi K50 Ultra (diting, SM8475)"
 arch=(aarch64)
 url="https://github.com/royka1/diting-ubuntu"
@@ -132,6 +132,10 @@ package() {
     fdtget arch/arm64/boot/dts/qcom/sm8475-xiaomi-diting.dtb "/reserved-memory/memory@$z" reg >/dev/null ||
       { echo "zone réservée absente du DTB : $z"; return 1; }
   done
+  # tas audio donné en entier à l'ADSP par fastrpc (7.4) : jamais prêté à Linux (patch 0941)
+  if fdtget -p arch/arm64/boot/dts/qcom/sm8475-xiaomi-diting.dtb /reserved-memory/adsp-rpc-remote-heap | grep -qx reusable; then
+    echo "adsp-rpc-remote-heap est « reusable »"; return 1
+  fi
   install -Dm644 arch/arm64/boot/dts/qcom/sm8475-xiaomi-diting.dtb \
     "$pkgdir/boot/dtbs/qcom/sm8475-xiaomi-diting.dtb"
   install -Dm644 .config "$pkgdir/usr/share/doc/$pkgname/config"
