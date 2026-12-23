@@ -1,0 +1,116 @@
+# Noyau `linux-diting` 7.4
+
+Version par défaut du dépôt depuis le 23 déc. 2026 (avant : 7.2.10, étiquette git `noyau-7.2.10`).
+Retour au [README principal](../README.md).
+
+## État
+
+| Point | État sur le téléphone |
+|---|---|
+| Démarrage, Plasma Mobile, Wi-Fi | ✅ 7.4-5 |
+| Stockage UFS en `strict` | ✅ 16 Go lus à 1,5 Go/s, tous les compteurs d'erreur à 0 |
+| Caméra principale (capture brute), ICP et BPS | ✅ 7.4-5, nœud activé à la main ; aperçu et photo à confirmer |
+| Écran éteint | ⚠️ un plantage du noyau le 23 déc. 2026 (`synchronous external abort`), pilote non identifié |
+| Son, appels, Waydroid, autonomie | à vérifier |
+
+La 7.4-8 réunit les corrections ci-dessous ; elle n'a pas encore tourné sur le téléphone.
+
+## Contenu du paquet
+
+Dans `pkgbuilds/linux-diting/` :
+
+- `apply-series.sh` applique la série diting-ubuntu puis les patches `09xx`, sans tolérance sur le
+  contexte (`-F0`) ;
+- `ports/7.4/` contient les patches portés (même nom que l'original), `skip` (à ne pas appliquer) et
+  `fixups.patch` (corrections de compilation) ;
+- [PATCHES.md](../pkgbuilds/linux-diting/PATCHES.md) décrit chaque patch `09xx`.
+
+En portant un patch, vérifier **où** il atterrit, pas seulement qu'il s'applique : des tableaux voisins
+ont le même contexte. Le portage de `0092` avait ainsi réglé l'A702 au lieu de l'A730, et celui de
+`0083` le décodeur `milos` au lieu de `sm8550` (corrigés en 7.4-6).
+
+## Compilation par GitHub Actions
+
+- `noyau.yml` : à chaque changement du paquet, environ une heure. Le paquet est dans les artefacts du run.
+- `veille-noyau.yml` : chaque lundi à 06:37 (Madagascar), cherche une version stable non rc plus récente,
+  applique la série et compile. Une étiquette `noyau-<version>` marque les versions construites ; un
+  patch qui ne s'applique plus fait échouer le run.
+
+Un build réussi ne prouve pas que le noyau marche sur le téléphone.
+
+## Installation
+
+Sur le PC, télécharger le dernier paquet construit :
+
+```sh
+gh run download -R rakhenmanoa/alarm-xiaomi-diting "$(gh run list -R rakhenmanoa/alarm-xiaomi-diting -w noyau.yml -b main -s success -L 1 --json databaseId -q '.[0].databaseId')" -D ~/noyau
+```
+
+Garder sur le PC les images de démarrage qui marchent, pour pouvoir revenir en arrière. Copier le
+paquet sur le téléphone, puis :
+
+```sh
+sudo pacman -U linux-diting-*.pkg.tar.*
+sudo mkinitcpio -P
+ls -l /boot/diting
+sudo diting-install-bootimg
+sudo reboot
+```
+
+`/boot/diting` doit contenir `boot.img` et `vendor_boot.img`, datés de l'instant. Pas besoin de fastboot.
+
+## Vérifications
+
+```sh
+uname -r
+sudo dmesg | grep -E 'staying strict|Forcing sync_state'
+sudo cat /sys/kernel/debug/ufshcd/1d84000.ufshc/stats
+cat /sys/bus/platform/devices/3d00000.gpu/power/autosuspend_delay_ms
+systemctl status camera-icp
+```
+
+Attendu : `staying strict` et aucun `Forcing sync_state` ; tous les compteurs UFS à 0, sauf
+`Logical Unit Resets: 1` (remise à zéro du démarrage) ; `1000`.
+
+## `sync_state` : toujours `strict`
+
+Les images de démarrage demandent `fw_devlink.sync_state=timeout` : vers 20 s, le noyau relâche de force
+les votes que le bootloader a laissés sur les horloges, les alimentations et les bus. La liaison UFS
+décroche alors quelques secondes après, et le téléphone se fige à chaque reprise. Vu en 7.2.10 et en
+7.4, même quand l'UFS vote lui-même pour ses tensions (`0937`).
+
+Le patch `0938` traite `timeout` comme `strict`, quelle que soit l'image. `/proc/cmdline` affiche donc
+toujours `timeout`. En contrepartie, certains votes restent au maximum (consommation au repos à mesurer).
+`fw_devlink.sync_state=force-timeout` rend l'ancien comportement, pour les essais.
+
+Reste à trouver quel fournisseur est en cause : `gcc`, `gpucc`, `mc_virt` ou `aggre2`.
+
+## Plantage ou gel : récupérer la trace
+
+`ramoops` est intégré au noyau (rien dans `lsmod`). Un redémarrage forcé avec power peut effacer la
+mémoire ; faire redémarrer le noyau tout seul :
+
+```sh
+sudo sysctl kernel.panic_on_oops=1 kernel.panic=5
+```
+
+Après le plantage :
+
+```sh
+sudo sh -c 'cat /sys/fs/pstore/* /var/lib/systemd/pstore/* /var/lib/systemd/pstore/*/* 2>/dev/null' | tail -120
+```
+
+## Revenir à la version précédente
+
+En fastboot, avec les images gardées sur le PC, si les modules de cette version sont encore dans
+`/usr/lib/modules` :
+
+```sh
+fastboot flash boot_a boot.img
+fastboot flash vendor_boot_a vendor_boot.img
+fastboot reboot
+```
+
+Adapter `_a` au slot actif (`fastboot getvar current-slot`). Pacman retire les modules de l'ancienne
+version à la mise à jour : en garder une copie avant (`/usr/lib/modules/7.2.10-diting`). Ne jamais
+utiliser `fastboot -w`, qui efface les données.

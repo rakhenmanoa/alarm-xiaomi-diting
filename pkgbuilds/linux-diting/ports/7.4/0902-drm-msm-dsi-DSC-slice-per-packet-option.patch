@@ -1,0 +1,14 @@
+diff --git a/drivers/gpu/drm/panel/panel-xiaomi-l12-36-02-0b.c b/drivers/gpu/drm/panel/panel-xiaomi-l12-36-02-0b.c
+index a3b2bfdd0..0da2044a6 100644
+--- a/drivers/gpu/drm/panel/panel-xiaomi-l12-36-02-0b.c
++++ b/drivers/gpu/drm/panel/panel-xiaomi-l12-36-02-0b.c
+@@ -1372,6 +1372,9 @@ static int xiaomi_l12_probe(struct mipi_dsi_device *dsi)
+ 	dsi->format = MIPI_DSI_FMT_RGB101010;
+ 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO_BURST |
+ 			  MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_LPM;
++	/* 42 02 0a: both DSC slices of a line must go in one DSI packet */
++	if (ctx->desc == &xiaomi_l12_42_02_0a_desc)
++		dsi->mode_flags |= MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT;
+ 
+ 	ctx->panel.prepare_prev_first = true;
+ 

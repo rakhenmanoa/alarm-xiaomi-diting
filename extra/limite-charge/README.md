@@ -16,7 +16,7 @@ firmware de charge (ADSP) connaît la commande. Il s'applique après les patches
 Avec l'arbre noyau de `docs/modules-sur-le-telephone.md` :
 
 ```sh
-cd ~/linux-7.2.10
+cd ~/linux-7.4
 patch -Np1 < ~/alarm-xiaomi-diting/extra/limite-charge/0001-power-supply-qcom_battmgr-Optional-charge-control-on.patch
 make LOCALVERSION= KBUILD_MODPOST_WARN=1 drivers/power/supply/qcom_battmgr.ko
 sudo install -Dm644 -t /usr/lib/modules/$(uname -r)/updates/ drivers/power/supply/qcom_battmgr.ko
@@ -56,7 +56,7 @@ activée » (`BATT_CHG_CTRL_EN`, indice 24 dans Linux, **25** dans le firmware
 Xiaomi qui a `BATT_CONSTANT_CURRENT` en 12) coupe la charge.
 
 ```sh
-cd ~/linux-7.2.10
+cd ~/linux-7.4
 patch -Np1 < ~/alarm-xiaomi-diting/extra/limite-charge/0002-power-supply-qcom_battmgr-debugfs-access-to-raw-batt.patch
 make LOCALVERSION= KBUILD_MODPOST_WARN=1 drivers/power/supply/qcom_battmgr.ko
 sudo install -Dm644 -t /usr/lib/modules/$(uname -r)/updates/ drivers/power/supply/qcom_battmgr.ko

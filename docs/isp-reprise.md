@@ -48,12 +48,12 @@ de test), `sl-1920x1080-mipi.bin` (découpage), `glut-noir.bin` (gamma 2,2 avec 
 ## Commandes de base sur le téléphone
 
 Dépôt dans `~/alarm-xiaomi-diting`, branche `isp-icp` (fusionnée dans `main`), noyau
-7.2.10-diting, arbre source `~/linux-7.2.10`.
+7.4, arbre source `~/linux-7.4` (voir [modules-sur-le-telephone.md](modules-sur-le-telephone.md)).
 
 ```
 cd ~/alarm-xiaomi-diting/extra/camss-icp
 git pull
-make extraire && make KDIR=~/linux-7.2.10 KBUILD_MODPOST_WARN=1
+make extraire && make KDIR=~/linux-7.4 KBUILD_MODPOST_WARN=1
 sudo modprobe -a v4l2-mem2mem videobuf2-dma-contig
 # après un démarrage à froid : réveiller la caméra AVANT le module, sinon « create handle: -110 »
 cam -c 1 -s role=viewfinder -s role=raw,width=1920,height=1080 --capture=5 --file=/tmp/reveil-#.raw
@@ -268,7 +268,7 @@ découpage par la bibliothèque `libipebpsstriping` (fonctions IPE). JPEG matér
 
 ### Entretien
 
-- `Module.symvers` manque dans `~/linux-7.2.10` : d'où `KBUILD_MODPOST_WARN=1`. Le recopier
+- `Module.symvers` manque dans `~/linux-7.4` : d'où `KBUILD_MODPOST_WARN=1`. Le recopier
   depuis le paquet du noyau ou refaire `make modules_prepare` complet évite l'option.
 - Le patch 0934 entre dans le paquet `linux-diting` : à la prochaine construction du noyau,
   vérifier que `CONFIG_VIDEO_QCOM_CAMSS_HARD_ISP=m` y est (il sélectionne maintenant

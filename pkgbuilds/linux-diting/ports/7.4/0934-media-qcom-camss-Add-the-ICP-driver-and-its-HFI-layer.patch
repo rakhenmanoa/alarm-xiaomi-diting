@@ -1,0 +1,4172 @@
+diff --git a/drivers/media/platform/qcom/camss/Kconfig b/drivers/media/platform/qcom/camss/Kconfig
+index b51745c94..a5be7ed12 100644
+--- a/drivers/media/platform/qcom/camss/Kconfig
++++ b/drivers/media/platform/qcom/camss/Kconfig
+@@ -7,5 +7,20 @@ config VIDEO_QCOM_CAMSS
+ 	select VIDEO_V4L2_SUBDEV_API
+ 	select VIDEOBUF2_DMA_SG
+ 	select V4L2_FWNODE
++
++config VIDEO_QCOM_CAMSS_HARD_ISP
++	tristate "Qualcomm CAMSS hardware ISP (ICP firmware interface)"
++	depends on VIDEO_QCOM_CAMSS
++	depends on QCOM_MDT_LOADER
++	depends on QCOM_SCM
++	depends on VIDEO_DEV
++	select V4L2_MEM2MEM_DEV
++	select VIDEOBUF2_DMA_CONTIG
++	help
++	  Boots the Image Control Processor (ICP) of the Titan camera
++	  subsystem and talks to its firmware through the HFI queues. This
++	  is the base for the BPS and IPE image processing engines.
++
++	  The firmware (CAMERA_ICP) is not part of the kernel tree.
+ 	select GENERIC_PHY
+ 	imply PHY_QCOM_MIPI_CSI2
+diff --git a/drivers/media/platform/qcom/camss/Makefile b/drivers/media/platform/qcom/camss/Makefile
+index 27898b3cc..9818038bc 100644
+--- a/drivers/media/platform/qcom/camss/Makefile
++++ b/drivers/media/platform/qcom/camss/Makefile
+@@ -31,3 +31,6 @@ qcom-camss-objs += \
+ 		camss-video.o
+ 
+ obj-$(CONFIG_VIDEO_QCOM_CAMSS) += qcom-camss.o
++
++qcom-camss-icp-objs += camss-icp.o camss-icp-hfi.o camss-bps.o
++obj-$(CONFIG_VIDEO_QCOM_CAMSS_HARD_ISP) += qcom-camss-icp.o
+diff --git a/drivers/media/platform/qcom/camss/camss-bps.c b/drivers/media/platform/qcom/camss/camss-bps.c
+new file mode 100644
+index 000000000..d537854ee
+--- /dev/null
++++ b/drivers/media/platform/qcom/camss/camss-bps.c
+@@ -0,0 +1,1223 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * V4L2 memory to memory driver for the BPS (Bayer Processing Segment) of
++ * the Titan camera subsystem, driven through the ICP firmware.
++ *
++ * OUTPUT queue: packed 10 bit Bayer frames (MIPI RAW10, as the CSI
++ * receiver writes them). CAPTURE queue: NV12. The image quality settings
++ * (IQ structure, register program, gamma tables) and the striping of the
++ * frame are computed in user space and handed to the driver as a single
++ * parameters blob, either through the "BPS Parameters" control or, as a
++ * default, from a firmware file. The driver only forwards them.
++ */
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/firmware.h>
++#include <linux/module.h>
++#include <linux/unaligned.h>
++#include <linux/slab.h>
++#include <linux/workqueue.h>
++
++#include <media/media-device.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-mem2mem.h>
++#include <media/videobuf2-dma-contig.h>
++
++#include "camss-icp.h"
++#include "camss-icp-hfi.h"
++
++#define BPS_NAME		"qcom-camss-bps"
++
++#define BPS_MIN_W		64
++#define BPS_MIN_H		64
++#define BPS_MAX_W		8192
++#define BPS_MAX_H		6144
++#define BPS_DEF_W		1920
++#define BPS_DEF_H		1080
++/* Spare lines after each buffer: the firmware may read or write past the image */
++#define BPS_PAD_LINES		16
++
++/* Offsets of the indirect payloads in the HFI shared memory */
++#define BPS_SHM_FRAME		0x4000
++#define BPS_SHM_IQ		0x6000
++#define BPS_SHM_PROG		0x7000
++#define BPS_SHM_SL		0x8000
++#define BPS_SHM_SL_SIZE		0x4000
++#define BPS_SHM_REGS		0xc000
++#define BPS_SHM_REGS_SIZE	0x1000
++#define BPS_SHM_GLUT		0xd000
++#define BPS_GLUT_SIZE		0xc00
++#define BPS_GLUT_TABLE		0x400
++#define BPS_GLUT_DMI_ADDR	0x5208
++/* Lens roll-off (LSC 4.1.1): 3 tables of 17 x 13 u32 (R/Gr, B/Gb gains, ALSC) */
++#define BPS_SHM_LSC		0xe000
++#define BPS_LSC_TABLE		(17 * 13 * 4)
++#define BPS_LSC_SIZE		(3 * BPS_LSC_TABLE)
++#define BPS_LSC_DMI_ADDR	0x3608
++
++/* CDM program types, as CamX uses them on Titan 680 */
++/*
++ * Other DMI tables (version 3 "luts" section): entries
++ * {u32 program; u32 dmi (selector << 24 | register); u32 bytes; data},
++ * consecutive entries of the same program are sent as one program.
++ */
++#define BPS_SHM_LUTS		0xf000
++#define BPS_LUTS_SIZE		0x4000
++#define BPS_SHM_LUTS_CMD	0x13000
++#define BPS_LUTS_MAX_CMDS	32
++#define BPS_MAX_PROGS		8
++
++#define BPS_PROG_GENERIC	72
++#define BPS_PROG_GLUT		7
++#define BPS_PROG_LSC		5	/* BPS_LENS_ROLLOFF_LUT_PROGRAM */
++
++#define BPS_TIMEOUT_MS		5000
++
++/*
++ * Parameters blob, little endian. All offsets are from the start of the
++ * blob; a section of length 0 is absent.
++ */
++#define BPS_PARAMS_MAGIC	0x50535042	/* "BPSP" */
++#define BPS_PARAMS_VERSION	3	/* 1: no lsc section, 2: no luts section */
++#define BPS_PARAMS_MAX		SZ_32K
++
++struct bps_params_section {
++	__le32 offset;
++	__le32 length;
++} __packed;
++
++struct bps_params_header {
++	__le32 magic;
++	__le32 version;
++	__le32 width;		/* frame size the striping was computed for */
++	__le32 height;
++	struct bps_params_section iq;	/* BpsIQSettings, up to 1276 bytes */
++	struct bps_params_section regs;	/* (register, value) pairs of u32 */
++	struct bps_params_section glut;	/* 3 gamma tables of 256 u32 */
++	struct bps_params_section sl;	/* BpsStripingLibOutMultiFrame */
++	struct bps_params_section lsc;	/* version 2: 3 roll-off tables */
++	struct bps_params_section luts;	/* version 3: other DMI tables */
++} __packed;
++
++#define BPS_PARAMS_V1_HEADER	offsetof(struct bps_params_header, lsc)
++
++static bool bps_params_has_lsc(const struct bps_params_header *h)
++{
++	return le32_to_cpu(h->version) >= 2 && h->lsc.length;
++}
++
++static bool bps_params_has_luts(const struct bps_params_header *h)
++{
++	return le32_to_cpu(h->version) >= 3 && h->luts.length;
++}
++
++/* Walks the luts section; returns the number of entries or -EINVAL. */
++static int bps_luts_walk(const u8 *luts, u32 len,
++			 void (*fn)(void *arg, u32 prog, u32 dmi, const u8 *data,
++				    u32 bytes),
++			 void *arg)
++{
++	u32 off = 0;
++	int n = 0;
++
++	while (off < len) {
++		u32 prog, dmi, bytes;
++
++		if (len - off < 12)
++			return -EINVAL;
++		prog = get_unaligned_le32(luts + off);
++		dmi = get_unaligned_le32(luts + off + 4);
++		bytes = get_unaligned_le32(luts + off + 8);
++		off += 12;
++		if (!bytes || bytes % 4 || bytes > len - off ||
++		    prog > 14 || ++n > BPS_LUTS_MAX_CMDS)
++			return -EINVAL;
++		if (fn)
++			fn(arg, prog, dmi, luts + off, bytes);
++		off += bytes;
++	}
++	return n;
++}
++
++#define V4L2_CID_CAMSS_BPS_PARAMS	(V4L2_CID_USER_BASE + 0x10f0)
++
++static char *bps_params_file = "bps-params.bin";
++module_param(bps_params_file, charp, 0644);
++MODULE_PARM_DESC(bps_params_file,
++		 "Firmware file with the default BPS parameters (empty: none)");
++
++struct bps_fmt {
++	u32 fourcc;
++	u32 bayer_order;	/* firmware BayerPixelOrder */
++};
++
++/* Only GB has been checked on hardware */
++static const struct bps_fmt bps_out_fmts[] = {
++	{ V4L2_PIX_FMT_SRGGB10P, 0 },
++	{ V4L2_PIX_FMT_SGRBG10P, 1 },
++	{ V4L2_PIX_FMT_SBGGR10P, 2 },
++	{ V4L2_PIX_FMT_SGBRG10P, 3 },
++};
++
++struct camss_bps {
++	struct device *dev;
++	struct icp_hfi *hfi;
++	struct v4l2_device v4l2_dev;
++	struct media_device mdev;
++	struct video_device vdev;
++	struct v4l2_m2m_dev *m2m_dev;
++	struct workqueue_struct *wq;
++	struct mutex lock;	/* ioctls and vb2 queues */
++};
++
++struct bps_ctx {
++	struct v4l2_fh fh;
++	struct camss_bps *bps;
++	struct v4l2_ctrl_handler hdl;
++
++	struct v4l2_pix_format out;	/* OUTPUT queue: Bayer */
++	struct v4l2_pix_format cap;	/* CAPTURE queue: NV12 */
++	const struct bps_fmt *out_fmt;
++	u32 out_seq, cap_seq;
++
++	struct work_struct work;
++
++	/* firmware session, opened on the first frame */
++	bool configured;
++	u32 fw_handle;
++	void *cdm;
++	dma_addr_t cdm_dma;
++	size_t cdm_size;
++
++	struct mutex params_lock;
++	u8 *params;
++	size_t params_len;
++};
++
++static struct bps_ctx *file_to_ctx(struct file *file)
++{
++	return container_of(file_to_v4l2_fh(file), struct bps_ctx, fh);
++}
++
++static const struct bps_fmt *bps_find_fmt(u32 fourcc)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(bps_out_fmts); i++)
++		if (bps_out_fmts[i].fourcc == fourcc)
++			return &bps_out_fmts[i];
++	return NULL;
++}
++
++/* --- parameters ------------------------------------------------------- */
++
++static int bps_params_check(struct camss_bps *bps, const u8 *blob, size_t len)
++{
++	const struct bps_params_header *h = (const void *)blob;
++	const struct bps_params_section *s;
++	static const size_t max[] = {
++		HFI_BPS_IQ_SETTINGS_SIZE, BPS_SHM_REGS_SIZE - 4,
++		BPS_GLUT_SIZE, BPS_SHM_SL_SIZE, BPS_LSC_SIZE,
++		BPS_LUTS_SIZE + 12 * BPS_LUTS_MAX_CMDS,
++	};
++	u32 version;
++	int i, nsec;
++
++	if (len < BPS_PARAMS_V1_HEADER ||
++	    le32_to_cpu(h->magic) != BPS_PARAMS_MAGIC)
++		return -EINVAL;
++	version = le32_to_cpu(h->version);
++	if (version < 1 || version > BPS_PARAMS_VERSION)
++		return -EINVAL;
++	nsec = version + 3;
++	if (len < 16 + 8 * nsec)
++		return -EINVAL;
++
++	for (i = 0, s = &h->iq; i < nsec; i++, s++) {
++		u32 off = le32_to_cpu(s->offset), n = le32_to_cpu(s->length);
++
++		if (!n)
++			continue;
++		if (off > len || n > len - off || n > max[i])
++			return -EINVAL;
++	}
++	if (le32_to_cpu(h->regs.length) % 8)
++		return -EINVAL;
++	if (h->glut.length && le32_to_cpu(h->glut.length) != BPS_GLUT_SIZE)
++		return -EINVAL;
++	if (bps_params_has_lsc(h) && le32_to_cpu(h->lsc.length) != BPS_LSC_SIZE)
++		return -EINVAL;
++	if (bps_params_has_luts(h)) {
++		u32 n = le32_to_cpu(h->luts.length);
++		int cmds = bps_luts_walk(blob + le32_to_cpu(h->luts.offset), n,
++					 NULL, NULL);
++
++		if (cmds < 0 || n - 12 * cmds > BPS_LUTS_SIZE)
++			return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int bps_params_set(struct bps_ctx *ctx, const u8 *blob, size_t len)
++{
++	int ret = bps_params_check(ctx->bps, blob, len);
++
++	if (ret)
++		return ret;
++
++	mutex_lock(&ctx->params_lock);
++	memcpy(ctx->params, blob, len);
++	ctx->params_len = len;
++	mutex_unlock(&ctx->params_lock);
++
++	return 0;
++}
++
++static int bps_params_load_file(struct bps_ctx *ctx, const char *name)
++{
++	const struct firmware *fw;
++	int ret;
++
++	ret = firmware_request_nowarn(&fw, name, ctx->bps->dev);
++	if (ret)
++		return ret;
++
++	if (fw->size > BPS_PARAMS_MAX ||
++	    bps_params_set(ctx, fw->data, fw->size)) {
++		dev_warn(ctx->bps->dev, "%s: invalid BPS parameters\n", name);
++		ret = -EINVAL;
++	} else {
++		dev_dbg(ctx->bps->dev, "default parameters from %s (%zu bytes)\n",
++			name, fw->size);
++	}
++	release_firmware(fw);
++	return ret;
++}
++
++/*
++ * Default parameters: bps-params-<width>x<height>.bin for the current input
++ * size if it exists (the striping only fits one size), else bps_params_file.
++ * Called at open and on every input format change, so that a client without
++ * its own parameters (libcamera, v4l2-ctl) gets the right ones.
++ */
++static void bps_params_load_default(struct bps_ctx *ctx)
++{
++	char name[48];
++
++	snprintf(name, sizeof(name), "bps-params-%ux%u.bin",
++		 ctx->out.width, ctx->out.height);
++	if (!bps_params_load_file(ctx, name))
++		return;
++
++	if (bps_params_file && *bps_params_file)
++		bps_params_load_file(ctx, bps_params_file);
++}
++
++static int bps_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct bps_ctx *ctx = container_of(ctrl->handler, struct bps_ctx, hdl);
++
++	switch (ctrl->id) {
++	case V4L2_CID_CAMSS_BPS_PARAMS:
++		/* a short array (the initial value) keeps the current parameters */
++		if (ctrl->new_elems < BPS_PARAMS_V1_HEADER)
++			return 0;
++		return bps_params_set(ctx, ctrl->p_new.p_u8, ctrl->new_elems);
++	}
++
++	return -EINVAL;
++}
++
++static const struct v4l2_ctrl_ops bps_ctrl_ops = {
++	.s_ctrl = bps_s_ctrl,
++};
++
++static const struct v4l2_ctrl_config bps_ctrl_params = {
++	.ops = &bps_ctrl_ops,
++	.id = V4L2_CID_CAMSS_BPS_PARAMS,
++	.name = "BPS Parameters",
++	.type = V4L2_CTRL_TYPE_U8,
++	.flags = V4L2_CTRL_FLAG_DYNAMIC_ARRAY,
++	.min = 0,
++	.max = 0xff,
++	.step = 1,
++	.def = 0,
++	.dims = { BPS_PARAMS_MAX },
++};
++
++/* --- firmware session ------------------------------------------------- */
++
++static u64 bps_hfi_ctx(struct bps_ctx *ctx)
++{
++	return (u64)(uintptr_t)ctx;
++}
++
++static void bps_image(struct hfi_image_desc *img, u32 format, u32 bayer_order,
++		      u32 width, u32 height, u32 stride)
++{
++	img->info.format = format;
++	img->info.width = width;
++	img->info.height = height;
++	img->info.bayer_order = bayer_order;
++	img->buf_layout[0].stride = stride;
++	img->buf_layout[0].height = height;
++	if (format == HFI_IMAGE_FORMAT_LINEAR_NV12) {
++		img->buf_layout[1].stride = stride;
++		img->buf_layout[1].height = height / 2;
++	}
++}
++
++static int bps_fw_open(struct bps_ctx *ctx)
++{
++	struct camss_bps *bps = ctx->bps;
++	struct hfi_bps_config_io *cfg;
++	u32 reply[3] = {};
++	int ret;
++
++	cfg = kzalloc(sizeof(*cfg), GFP_KERNEL);
++	if (!cfg)
++		return -ENOMEM;
++
++	bps_image(&cfg->images[HFI_BPS_INPUT_IMAGE], HFI_IMAGE_FORMAT_MIPI_10,
++		  ctx->out_fmt->bayer_order, ctx->out.width, ctx->out.height,
++		  ctx->out.bytesperline);
++	bps_image(&cfg->images[HFI_BPS_OUTPUT_IMAGE_FULL],
++		  HFI_IMAGE_FORMAT_LINEAR_NV12, 0, ctx->cap.width,
++		  ctx->cap.height, ctx->cap.bytesperline);
++
++	ret = icp_hfi_create_handle(bps->hfi, HFI_DEV_TYPE_BPS, bps_hfi_ctx(ctx),
++				    &ctx->fw_handle, 1000);
++	if (ret) {
++		dev_err(bps->dev, "create handle: %d\n", ret);
++		goto out;
++	}
++
++	ret = icp_hfi_config_io(bps->hfi, HFI_DEV_TYPE_BPS, bps_hfi_ctx(ctx),
++				ctx->fw_handle, cfg, sizeof(*cfg), reply,
++				BPS_TIMEOUT_MS);
++	if (ret) {
++		dev_err(bps->dev, "config io %ux%u: %d (fw rc 0x%x)\n",
++			ctx->out.width, ctx->out.height, ret, reply[0]);
++		goto err_handle;
++	}
++
++	/* the firmware tells how much command buffer memory it needs */
++	ctx->cdm_size = PAGE_ALIGN(reply[1] ?: SZ_512K);
++	ctx->cdm = dma_alloc_coherent(bps->dev, ctx->cdm_size, &ctx->cdm_dma,
++				      GFP_KERNEL);
++	if (!ctx->cdm) {
++		ret = -ENOMEM;
++		goto err_handle;
++	}
++
++	dev_dbg(bps->dev, "session %#x: %ux%u, CDM buffer %zu bytes\n",
++		ctx->fw_handle, ctx->out.width, ctx->out.height, ctx->cdm_size);
++	ctx->configured = true;
++	goto out;
++
++err_handle:
++	icp_hfi_destroy_handle(bps->hfi, HFI_DEV_TYPE_BPS, bps_hfi_ctx(ctx),
++			       ctx->fw_handle, 1000);
++out:
++	kfree(cfg);
++	return ret;
++}
++
++static void bps_fw_close(struct bps_ctx *ctx)
++{
++	struct camss_bps *bps = ctx->bps;
++
++	if (!ctx->configured)
++		return;
++
++	icp_hfi_destroy_handle(bps->hfi, HFI_DEV_TYPE_BPS, bps_hfi_ctx(ctx),
++			       ctx->fw_handle, 1000);
++	dma_free_coherent(bps->dev, ctx->cdm_size, ctx->cdm, ctx->cdm_dma);
++	ctx->cdm = NULL;
++	ctx->configured = false;
++}
++
++/* CdmProgram entry after the 8 byte CDMProgramArray header */
++static void bps_add_prog(void *array, u32 iova, u32 len, u32 type)
++{
++	u32 *n = array + 4;
++	u8 *p = array + 8 + *n * 24;
++	u64 base_len = iova | ((u64)(len - 1) << 44);
++
++	if (*n >= BPS_MAX_PROGS)
++		return;
++	memset(p, 0, 24);
++	memcpy(p, &base_len, 8);
++	memcpy(p + 8, &type, 4);
++	(*n)++;
++}
++
++struct bps_luts_fill {
++	void *prog;
++	u8 *lut;
++	u32 lut_iova, lut_off;
++	u32 *cmd;
++	u32 cmd_iova, ncmd, first, type;
++};
++
++static void bps_luts_flush(struct bps_luts_fill *f)
++{
++	if (f->ncmd > f->first)
++		bps_add_prog(f->prog, f->cmd_iova + 12 * f->first,
++			     12 * (f->ncmd - f->first), f->type);
++	f->first = f->ncmd;
++}
++
++static void bps_luts_add(void *arg, u32 type, u32 dmi, const u8 *data, u32 bytes)
++{
++	struct bps_luts_fill *f = arg;
++	u32 *cmd = f->cmd + 3 * f->ncmd;
++
++	if (f->lut_off + bytes > BPS_LUTS_SIZE)
++		return;
++	if (f->ncmd > f->first && type != f->type)
++		bps_luts_flush(f);
++	f->type = type;
++	memcpy(f->lut + f->lut_off, data, bytes);
++	cmd[0] = (1 << 24) | (bytes - 1);
++	cmd[1] = f->lut_iova + f->lut_off;
++	cmd[2] = dmi;
++	f->lut_off += ALIGN(bytes, 64);
++	f->ncmd++;
++}
++
++/* Copy the parameters into the shared memory and fill the frame */
++static int bps_fill_frame(struct bps_ctx *ctx, struct hfi_bps_frame_process *frame)
++{
++	struct icp_hfi *hfi = ctx->bps->hfi;
++	const struct bps_params_header *h;
++	u32 iq_iova, prog_iova, sl_iova, off, len, i;
++	void *iq, *prog, *sl;
++	int ret = 0;
++
++	iq = icp_hfi_shmem(hfi, BPS_SHM_IQ, HFI_BPS_IQ_SETTINGS_SIZE, &iq_iova);
++	prog = icp_hfi_shmem(hfi, BPS_SHM_PROG, 8 + BPS_MAX_PROGS * 24, &prog_iova);
++	sl = icp_hfi_shmem(hfi, BPS_SHM_SL, BPS_SHM_SL_SIZE, &sl_iova);
++	if (!iq || !prog || !sl)
++		return -ENOMEM;
++
++	memset(iq, 0, HFI_BPS_IQ_SETTINGS_SIZE);
++	memset(prog, 0, 8 + BPS_MAX_PROGS * 24);
++	memset(sl, 0, BPS_SHM_SL_SIZE);
++
++	mutex_lock(&ctx->params_lock);
++	if (!ctx->params_len) {
++		dev_warn_once(ctx->bps->dev, "no BPS parameters, the output will be empty\n");
++		goto fill;
++	}
++	h = (const void *)ctx->params;
++
++	if ((h->width && le32_to_cpu(h->width) != ctx->out.width) ||
++	    (h->height && le32_to_cpu(h->height) != ctx->out.height))
++		dev_warn_once(ctx->bps->dev,
++			      "parameters computed for %ux%u, frame is %ux%u\n",
++			      le32_to_cpu(h->width), le32_to_cpu(h->height),
++			      ctx->out.width, ctx->out.height);
++
++	memcpy(iq, ctx->params + le32_to_cpu(h->iq.offset),
++	       le32_to_cpu(h->iq.length));
++	memcpy(sl, ctx->params + le32_to_cpu(h->sl.offset),
++	       le32_to_cpu(h->sl.length));
++
++	len = le32_to_cpu(h->regs.length);
++	if (len) {
++		u32 n = len / 8, regs_iova;
++		u32 *cmd = icp_hfi_shmem(hfi, BPS_SHM_REGS, 4 + len, &regs_iova);
++
++		if (!cmd) {
++			ret = -ENOMEM;
++			goto unlock;
++		}
++		/* CDM REG_RANDOM: header, then (register, value) pairs */
++		cmd[0] = (4 << 24) | n;
++		memcpy(cmd + 1, ctx->params + le32_to_cpu(h->regs.offset), len);
++		bps_add_prog(prog, regs_iova, 4 + len, BPS_PROG_GENERIC);
++	}
++
++	off = le32_to_cpu(h->glut.offset);
++	if (h->glut.length) {
++		u32 lut_iova, cmd_iova;
++		void *lut = icp_hfi_shmem(hfi, BPS_SHM_GLUT, BPS_GLUT_SIZE, &lut_iova);
++		u32 *cmd = icp_hfi_shmem(hfi, BPS_SHM_GLUT + BPS_GLUT_SIZE, 3 * 12,
++					 &cmd_iova);
++
++		if (!lut || !cmd) {
++			ret = -ENOMEM;
++			goto unlock;
++		}
++		memcpy(lut, ctx->params + off, BPS_GLUT_SIZE);
++		/* CDM DMI: length - 1 and opcode, data address, selector and register */
++		for (i = 0; i < 3; i++) {
++			cmd[3 * i] = (1 << 24) | (BPS_GLUT_TABLE - 1);
++			cmd[3 * i + 1] = lut_iova + i * BPS_GLUT_TABLE;
++			cmd[3 * i + 2] = ((i + 1) << 24) | BPS_GLUT_DMI_ADDR;
++		}
++		bps_add_prog(prog, cmd_iova, 3 * 12, BPS_PROG_GLUT);
++	}
++
++	if (bps_params_has_lsc(h)) {
++		u32 lut_iova, cmd_iova;
++		void *lut = icp_hfi_shmem(hfi, BPS_SHM_LSC, BPS_LSC_SIZE, &lut_iova);
++		u32 *cmd = icp_hfi_shmem(hfi, BPS_SHM_LSC + BPS_LSC_SIZE, 3 * 12,
++					 &cmd_iova);
++
++		if (!lut || !cmd) {
++			ret = -ENOMEM;
++			goto unlock;
++		}
++		memcpy(lut, ctx->params + le32_to_cpu(h->lsc.offset), BPS_LSC_SIZE);
++		/* same DMI commands as CamX (BPSLSC411Titan680::CreateCmdList) */
++		for (i = 0; i < 3; i++) {
++			cmd[3 * i] = (1 << 24) | (BPS_LSC_TABLE - 1);
++			cmd[3 * i + 1] = lut_iova + i * BPS_LSC_TABLE;
++			cmd[3 * i + 2] = ((i + 1) << 24) | BPS_LSC_DMI_ADDR;
++		}
++		bps_add_prog(prog, cmd_iova, 3 * 12, BPS_PROG_LSC);
++	}
++
++	if (bps_params_has_luts(h)) {
++		struct bps_luts_fill f = { .prog = prog };
++
++		f.lut = icp_hfi_shmem(hfi, BPS_SHM_LUTS, BPS_LUTS_SIZE, &f.lut_iova);
++		f.cmd = icp_hfi_shmem(hfi, BPS_SHM_LUTS_CMD, 12 * BPS_LUTS_MAX_CMDS,
++				      &f.cmd_iova);
++		if (!f.lut || !f.cmd) {
++			ret = -ENOMEM;
++			goto unlock;
++		}
++		bps_luts_walk(ctx->params + le32_to_cpu(h->luts.offset),
++			      le32_to_cpu(h->luts.length), bps_luts_add, &f);
++		bps_luts_flush(&f);
++		dev_dbg(ctx->bps->dev, "%u DMI tables, %u programs\n", f.ncmd,
++			*(u32 *)(prog + 4));
++	}
++
++fill:
++	memset(frame, 0, sizeof(*frame));
++	frame->max_num_cores = 1;
++	frame->cdm_buffer_addr = lower_32_bits(ctx->cdm_dma);
++	frame->cdm_buffer_size = ctx->cdm_size;
++	frame->iq_settings_addr = iq_iova;
++	frame->cdm_program_array_addr = prog_iova;
++	frame->striping_lib_out_addr = sl_iova;
++	frame->num_frame_sets = 1;
++	frame->bayer_order = ctx->out_fmt->bayer_order;
++unlock:
++	mutex_unlock(&ctx->params_lock);
++	return ret;
++}
++
++/* --- mem2mem ---------------------------------------------------------- */
++
++static void bps_work(struct work_struct *work)
++{
++	struct bps_ctx *ctx = container_of(work, struct bps_ctx, work);
++	struct camss_bps *bps = ctx->bps;
++	struct vb2_v4l2_buffer *src, *dst;
++	struct hfi_bps_frame_process *frame;
++	enum vb2_buffer_state state = VB2_BUF_STATE_ERROR;
++	dma_addr_t in, out;
++	u32 frame_iova, reply[3] = {};
++	int ret;
++
++	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
++	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
++	if (!src || !dst)
++		goto finish;
++
++	if (!ctx->configured && bps_fw_open(ctx))
++		goto done;
++
++	frame = icp_hfi_shmem(bps->hfi, BPS_SHM_FRAME, sizeof(*frame), &frame_iova);
++	if (!frame)
++		goto done;
++	ret = bps_fill_frame(ctx, frame);
++	if (ret) {
++		dev_err(bps->dev, "frame %u: cannot fill the frame: %d\n",
++			ctx->cap_seq, ret);
++		goto done;
++	}
++
++	in = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0);
++	out = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
++	frame->request_id = ctx->cap_seq;
++	frame->frame_sets[0][HFI_BPS_INPUT_IMAGE].buf_ptr[0] = lower_32_bits(in);
++	frame->frame_sets[0][HFI_BPS_OUTPUT_IMAGE_FULL].buf_ptr[0] = lower_32_bits(out);
++	frame->frame_sets[0][HFI_BPS_OUTPUT_IMAGE_FULL].buf_ptr[1] =
++		lower_32_bits(out) + ctx->cap.bytesperline * ctx->cap.height;
++
++	ret = icp_hfi_async_indirect(bps->hfi, HFI_IPEBPS_CMD_OPCODE_BPS_FRAME_PROCESS,
++				     bps_hfi_ctx(ctx), ctx->fw_handle, frame_iova,
++				     reply, BPS_TIMEOUT_MS);
++	if (ret) {
++		dev_err(bps->dev, "frame %u: %d (fw rc 0x%x)\n", ctx->cap_seq,
++			ret, reply[0]);
++		icp_hfi_flush_debug_queue(bps->hfi);
++		goto done;
++	}
++	state = VB2_BUF_STATE_DONE;
++
++done:
++	src = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++	dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++	src->sequence = ctx->out_seq++;
++	dst->sequence = ctx->cap_seq++;
++	vb2_set_plane_payload(&dst->vb2_buf, 0, ctx->cap.sizeimage);
++	v4l2_m2m_buf_copy_metadata(src, dst);
++	if (state != VB2_BUF_STATE_DONE)
++		dev_warn_ratelimited(bps->dev, "frame %u returned with an error\n",
++				     dst->sequence);
++	v4l2_m2m_buf_done(src, state);
++	v4l2_m2m_buf_done(dst, state);
++finish:
++	v4l2_m2m_job_finish(bps->m2m_dev, ctx->fh.m2m_ctx);
++}
++
++static void bps_device_run(void *priv)
++{
++	struct bps_ctx *ctx = priv;
++
++	/* the firmware calls sleep: run them from a work item */
++	queue_work(ctx->bps->wq, &ctx->work);
++}
++
++static const struct v4l2_m2m_ops bps_m2m_ops = {
++	.device_run = bps_device_run,
++};
++
++/* --- vb2 -------------------------------------------------------------- */
++
++static struct v4l2_pix_format *bps_pix(struct bps_ctx *ctx, u32 type)
++{
++	return V4L2_TYPE_IS_OUTPUT(type) ? &ctx->out : &ctx->cap;
++}
++
++/*
++ * Smallest buffer accepted. The input may come straight from the CSI receiver
++ * (libcamera imports its buffers, vb2 checks their size against this): the
++ * image only, without the spare lines that sizeimage adds for our own buffers.
++ */
++static unsigned int bps_min_size(struct bps_ctx *ctx, enum v4l2_buf_type type)
++{
++	struct v4l2_pix_format *pix = bps_pix(ctx, type);
++
++	return V4L2_TYPE_IS_OUTPUT(type) ? pix->bytesperline * pix->height :
++					   pix->sizeimage;
++}
++
++static int bps_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
++			   unsigned int *nplanes, unsigned int sizes[],
++			   struct device *alloc_devs[])
++{
++	struct bps_ctx *ctx = vb2_get_drv_priv(vq);
++
++	if (*nplanes)
++		return sizes[0] < bps_min_size(ctx, vq->type) ? -EINVAL : 0;
++
++	*nplanes = 1;
++	/*
++	 * vb2 also takes this size as the minimum of imported buffers: the
++	 * input (OUTPUT queue) has no spare lines, the NV12 output keeps them.
++	 */
++	sizes[0] = bps_min_size(ctx, vq->type);
++	return 0;
++}
++
++static int bps_buf_prepare(struct vb2_buffer *vb)
++{
++	struct bps_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	struct v4l2_pix_format *pix = bps_pix(ctx, vb->vb2_queue->type);
++
++	if (vb2_plane_size(vb, 0) < bps_min_size(ctx, vb->vb2_queue->type)) {
++		dev_dbg(ctx->bps->dev, "buffer too small: %lu\n",
++			vb2_plane_size(vb, 0));
++		return -EINVAL;
++	}
++	if (V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type))
++		vb2_set_plane_payload(vb, 0, pix->sizeimage);
++	return 0;
++}
++
++static void bps_buf_queue(struct vb2_buffer *vb)
++{
++	struct bps_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++
++	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
++}
++
++static int bps_start_streaming(struct vb2_queue *q, unsigned int count)
++{
++	struct bps_ctx *ctx = vb2_get_drv_priv(q);
++
++	if (V4L2_TYPE_IS_OUTPUT(q->type))
++		ctx->out_seq = 0;
++	else
++		ctx->cap_seq = 0;
++	return 0;
++}
++
++static void bps_stop_streaming(struct vb2_queue *q)
++{
++	struct bps_ctx *ctx = vb2_get_drv_priv(q);
++	struct vb2_v4l2_buffer *vbuf;
++
++	/* the m2m core waits for the running job before calling us */
++	for (;;) {
++		vbuf = V4L2_TYPE_IS_OUTPUT(q->type) ?
++			v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx) :
++			v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++		if (!vbuf)
++			break;
++		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
++	}
++
++	/* a new format may follow: close the firmware session */
++	bps_fw_close(ctx);
++}
++
++static const struct vb2_ops bps_qops = {
++	.queue_setup = bps_queue_setup,
++	.buf_prepare = bps_buf_prepare,
++	.buf_queue = bps_buf_queue,
++	.start_streaming = bps_start_streaming,
++	.stop_streaming = bps_stop_streaming,
++};
++
++static int bps_queue_init(void *priv, struct vb2_queue *src_vq,
++			  struct vb2_queue *dst_vq)
++{
++	struct bps_ctx *ctx = priv;
++	int ret;
++
++	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
++	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	src_vq->drv_priv = ctx;
++	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	src_vq->ops = &bps_qops;
++	src_vq->mem_ops = &vb2_dma_contig_memops;
++	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	src_vq->lock = &ctx->bps->lock;
++	src_vq->dev = ctx->bps->dev;
++
++	ret = vb2_queue_init(src_vq);
++	if (ret)
++		return ret;
++
++	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	dst_vq->drv_priv = ctx;
++	dst_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	dst_vq->ops = &bps_qops;
++	dst_vq->mem_ops = &vb2_dma_contig_memops;
++	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	dst_vq->lock = &ctx->bps->lock;
++	dst_vq->dev = ctx->bps->dev;
++
++	return vb2_queue_init(dst_vq);
++}
++
++/* --- formats ---------------------------------------------------------- */
++
++static void bps_set_sizes(struct v4l2_pix_format *out, struct v4l2_pix_format *cap)
++{
++	u32 min_bpl;
++
++	out->width = clamp(ALIGN(out->width, 16), BPS_MIN_W, BPS_MAX_W);
++	out->height = clamp(ALIGN(out->height, 2), BPS_MIN_H, BPS_MAX_H);
++	out->field = V4L2_FIELD_NONE;
++	out->colorspace = V4L2_COLORSPACE_RAW;
++	min_bpl = out->width * 5 / 4;
++	/* keep the stride of the CSI receiver, if it pads the lines */
++	if (out->bytesperline < min_bpl || out->bytesperline > 2 * min_bpl)
++		out->bytesperline = min_bpl;
++	out->bytesperline = ALIGN(out->bytesperline, 16);
++	out->sizeimage = out->bytesperline * (out->height + BPS_PAD_LINES);
++
++	cap->pixelformat = V4L2_PIX_FMT_NV12;
++	cap->width = out->width;
++	cap->height = out->height;
++	cap->field = V4L2_FIELD_NONE;
++	cap->colorspace = V4L2_COLORSPACE_SRGB;
++	cap->ycbcr_enc = V4L2_YCBCR_ENC_601;
++	cap->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	cap->xfer_func = V4L2_XFER_FUNC_SRGB;
++	cap->bytesperline = cap->width;
++	cap->sizeimage = cap->bytesperline * (cap->height * 3 / 2 + BPS_PAD_LINES);
++}
++
++static int bps_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, BPS_NAME, sizeof(cap->driver));
++	strscpy(cap->card, "Qualcomm Titan BPS", sizeof(cap->card));
++	return 0;
++}
++
++static int bps_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *f)
++{
++	if (f->index >= ARRAY_SIZE(bps_out_fmts))
++		return -EINVAL;
++	f->pixelformat = bps_out_fmts[f->index].fourcc;
++	return 0;
++}
++
++static int bps_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc *f)
++{
++	if (f->index)
++		return -EINVAL;
++	f->pixelformat = V4L2_PIX_FMT_NV12;
++	return 0;
++}
++
++static int bps_enum_framesizes(struct file *file, void *priv,
++			       struct v4l2_frmsizeenum *fs)
++{
++	if (fs->index || (fs->pixel_format != V4L2_PIX_FMT_NV12 &&
++			  !bps_find_fmt(fs->pixel_format)))
++		return -EINVAL;
++
++	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
++	fs->stepwise.min_width = BPS_MIN_W;
++	fs->stepwise.max_width = BPS_MAX_W;
++	fs->stepwise.step_width = 16;
++	fs->stepwise.min_height = BPS_MIN_H;
++	fs->stepwise.max_height = BPS_MAX_H;
++	fs->stepwise.step_height = 2;
++	return 0;
++}
++
++static int bps_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct bps_ctx *ctx = file_to_ctx(file);
++
++	f->fmt.pix = *bps_pix(ctx, f->type);
++	return 0;
++}
++
++static int bps_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct v4l2_pix_format cap = {};
++
++	if (!bps_find_fmt(f->fmt.pix.pixelformat))
++		f->fmt.pix.pixelformat = bps_out_fmts[3].fourcc;
++	bps_set_sizes(&f->fmt.pix, &cap);
++	return 0;
++}
++
++/*
++ * The output has the size of the input. TRY answers for the size asked (an
++ * NV12 image of that size, as the input of the same size would give: libcamera
++ * takes the stride and the frame size from it before configuring); S_FMT keeps
++ * the size of the current input.
++ */
++static int bps_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct v4l2_pix_format out = {
++		.width = f->fmt.pix.width,
++		.height = f->fmt.pix.height,
++	};
++
++	bps_set_sizes(&out, &f->fmt.pix);
++	return 0;
++}
++
++static int bps_s_fmt_cap_get(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct bps_ctx *ctx = file_to_ctx(file);
++
++	f->fmt.pix = ctx->cap;
++	return 0;
++}
++
++static int bps_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct bps_ctx *ctx = file_to_ctx(file);
++	struct vb2_queue *vq;
++
++	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
++	if (vb2_is_busy(vq) ||
++	    vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
++		return -EBUSY;
++
++	bps_try_fmt_out(file, priv, f);
++	ctx->out = f->fmt.pix;
++	ctx->out_fmt = bps_find_fmt(ctx->out.pixelformat);
++	bps_set_sizes(&ctx->out, &ctx->cap);
++	bps_params_load_default(ctx);
++	dev_info(ctx->bps->dev, "input %ux%u %.4s, %u bytes per line\n",
++		 ctx->out.width, ctx->out.height, (char *)&ctx->out.pixelformat,
++		 ctx->out.bytesperline);
++	return 0;
++}
++
++/*
++ * No cropping or scaling: the selection is always the whole input image. It is
++ * still reported, as libcamera's converter asks for it.
++ */
++static int bps_g_selection(struct file *file, void *priv, struct v4l2_selection *s)
++{
++	struct bps_ctx *ctx = file_to_ctx(file);
++
++	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
++		return -EINVAL;
++
++	switch (s->target) {
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		s->r.left = 0;
++		s->r.top = 0;
++		s->r.width = ctx->out.width;
++		s->r.height = ctx->out.height;
++		return 0;
++	}
++	return -EINVAL;
++}
++
++static int bps_s_selection(struct file *file, void *priv, struct v4l2_selection *s)
++{
++	if (s->target != V4L2_SEL_TGT_CROP)
++		return -EINVAL;
++	return bps_g_selection(file, priv, s);
++}
++
++static int bps_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
++{
++	return bps_s_fmt_cap_get(file, priv, f);
++}
++
++static const struct v4l2_ioctl_ops bps_ioctl_ops = {
++	.vidioc_querycap = bps_querycap,
++
++	.vidioc_enum_fmt_vid_out = bps_enum_fmt_out,
++	.vidioc_g_fmt_vid_out = bps_g_fmt,
++	.vidioc_try_fmt_vid_out = bps_try_fmt_out,
++	.vidioc_s_fmt_vid_out = bps_s_fmt_out,
++
++	.vidioc_enum_fmt_vid_cap = bps_enum_fmt_cap,
++	.vidioc_g_fmt_vid_cap = bps_g_fmt,
++	.vidioc_try_fmt_vid_cap = bps_try_fmt_cap,
++	.vidioc_s_fmt_vid_cap = bps_s_fmt_cap,
++
++	.vidioc_enum_framesizes = bps_enum_framesizes,
++
++	.vidioc_g_selection = bps_g_selection,
++	.vidioc_s_selection = bps_s_selection,
++
++	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
++	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
++	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
++	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
++	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
++	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
++	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
++	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
++	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
++
++	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
++	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
++};
++
++/* --- file operations -------------------------------------------------- */
++
++static int bps_open(struct file *file)
++{
++	struct camss_bps *bps = video_drvdata(file);
++	struct bps_ctx *ctx;
++	int ret;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->params = kvzalloc(BPS_PARAMS_MAX, GFP_KERNEL);
++	if (!ctx->params) {
++		ret = -ENOMEM;
++		goto err_free;
++	}
++
++	ctx->bps = bps;
++	mutex_init(&ctx->params_lock);
++	INIT_WORK(&ctx->work, bps_work);
++
++	ctx->out.pixelformat = V4L2_PIX_FMT_SGBRG10P;
++	ctx->out.width = BPS_DEF_W;
++	ctx->out.height = BPS_DEF_H;
++	ctx->out_fmt = bps_find_fmt(ctx->out.pixelformat);
++	bps_set_sizes(&ctx->out, &ctx->cap);
++
++	v4l2_fh_init(&ctx->fh, video_devdata(file));
++
++	v4l2_ctrl_handler_init(&ctx->hdl, 1);
++	v4l2_ctrl_new_custom(&ctx->hdl, &bps_ctrl_params, NULL);
++	if (ctx->hdl.error) {
++		ret = ctx->hdl.error;
++		goto err_ctrl;
++	}
++	ctx->fh.ctrl_handler = &ctx->hdl;
++
++	bps_params_load_default(ctx);
++
++	mutex_lock(&bps->lock);
++	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(bps->m2m_dev, ctx, bps_queue_init);
++	mutex_unlock(&bps->lock);
++	if (IS_ERR(ctx->fh.m2m_ctx)) {
++		ret = PTR_ERR(ctx->fh.m2m_ctx);
++		goto err_ctrl;
++	}
++
++	v4l2_fh_add(&ctx->fh, file);
++	return 0;
++
++err_ctrl:
++	v4l2_ctrl_handler_free(&ctx->hdl);
++	v4l2_fh_exit(&ctx->fh);
++	kvfree(ctx->params);
++err_free:
++	kfree(ctx);
++	return ret;
++}
++
++static int bps_release(struct file *file)
++{
++	struct bps_ctx *ctx = file_to_ctx(file);
++	struct camss_bps *bps = ctx->bps;
++
++	v4l2_fh_del(&ctx->fh, file);
++	v4l2_fh_exit(&ctx->fh);
++	mutex_lock(&bps->lock);
++	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++	mutex_unlock(&bps->lock);
++	flush_work(&ctx->work);
++	bps_fw_close(ctx);
++	v4l2_ctrl_handler_free(&ctx->hdl);
++	kvfree(ctx->params);
++	kfree(ctx);
++	return 0;
++}
++
++static const struct v4l2_file_operations bps_fops = {
++	.owner = THIS_MODULE,
++	.open = bps_open,
++	.release = bps_release,
++	.poll = v4l2_m2m_fop_poll,
++	.unlocked_ioctl = video_ioctl2,
++	.mmap = v4l2_m2m_fop_mmap,
++};
++
++static void bps_vdev_release(struct video_device *vdev)
++{
++	struct camss_bps *bps = container_of(vdev, struct camss_bps, vdev);
++
++	v4l2_m2m_release(bps->m2m_dev);
++	media_device_cleanup(&bps->mdev);
++	v4l2_device_unregister(&bps->v4l2_dev);
++	destroy_workqueue(bps->wq);
++	kfree(bps);
++}
++
++struct camss_bps *camss_bps_register(struct device *dev, struct icp_hfi *hfi)
++{
++	struct camss_bps *bps;
++	int ret;
++
++	bps = kzalloc(sizeof(*bps), GFP_KERNEL);
++	if (!bps)
++		return ERR_PTR(-ENOMEM);
++
++	bps->dev = dev;
++	bps->hfi = hfi;
++	mutex_init(&bps->lock);
++
++	bps->wq = alloc_ordered_workqueue(BPS_NAME, 0);
++	if (!bps->wq) {
++		ret = -ENOMEM;
++		goto err_free;
++	}
++
++	/*
++	 * A media device of its own, named qcom-camss-bps: libcamera finds its
++	 * memory-to-memory converters by media device driver name.
++	 */
++	bps->mdev.dev = dev;
++	strscpy(bps->mdev.driver_name, BPS_NAME, sizeof(bps->mdev.driver_name));
++	strscpy(bps->mdev.model, BPS_NAME, sizeof(bps->mdev.model));
++	snprintf(bps->mdev.bus_info, sizeof(bps->mdev.bus_info), "platform:%s",
++		 dev_name(dev));
++	media_device_init(&bps->mdev);
++	bps->v4l2_dev.mdev = &bps->mdev;
++
++	ret = v4l2_device_register(dev, &bps->v4l2_dev);
++	if (ret)
++		goto err_mdev;
++
++	bps->m2m_dev = v4l2_m2m_init(&bps_m2m_ops);
++	if (IS_ERR(bps->m2m_dev)) {
++		ret = PTR_ERR(bps->m2m_dev);
++		goto err_v4l2;
++	}
++
++	strscpy(bps->vdev.name, BPS_NAME, sizeof(bps->vdev.name));
++	bps->vdev.vfl_dir = VFL_DIR_M2M;
++	bps->vdev.fops = &bps_fops;
++	bps->vdev.ioctl_ops = &bps_ioctl_ops;
++	bps->vdev.minor = -1;
++	bps->vdev.release = bps_vdev_release;
++	bps->vdev.lock = &bps->lock;
++	bps->vdev.v4l2_dev = &bps->v4l2_dev;
++	bps->vdev.device_caps = V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING;
++	video_set_drvdata(&bps->vdev, bps);
++
++	ret = video_register_device(&bps->vdev, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		goto err_m2m;
++
++	ret = v4l2_m2m_register_media_controller(bps->m2m_dev, &bps->vdev,
++						 MEDIA_ENT_F_PROC_VIDEO_PIXEL_FORMATTER);
++	if (ret)
++		goto err_vdev;
++
++	ret = media_device_register(&bps->mdev);
++	if (ret)
++		goto err_mc;
++
++	dev_info(dev, "BPS registered as /dev/video%d (media device %s)\n",
++		 bps->vdev.num, BPS_NAME);
++	return bps;
++
++err_mc:
++	v4l2_m2m_unregister_media_controller(bps->m2m_dev);
++err_vdev:
++	/* the release callback frees everything */
++	video_unregister_device(&bps->vdev);
++	return ERR_PTR(ret);
++err_m2m:
++	v4l2_m2m_release(bps->m2m_dev);
++err_v4l2:
++	v4l2_device_unregister(&bps->v4l2_dev);
++err_mdev:
++	media_device_cleanup(&bps->mdev);
++err_wq:
++	destroy_workqueue(bps->wq);
++err_free:
++	kfree(bps);
++	return ERR_PTR(ret);
++}
++
++void camss_bps_unregister(struct camss_bps *bps)
++{
++	if (IS_ERR_OR_NULL(bps))
++		return;
++
++	media_device_unregister(&bps->mdev);
++	v4l2_m2m_unregister_media_controller(bps->m2m_dev);
++	video_unregister_device(&bps->vdev);
++}
+diff --git a/drivers/media/platform/qcom/camss/camss-icp-hfi.c b/drivers/media/platform/qcom/camss/camss-icp-hfi.c
+new file mode 100644
+index 000000000..bd55dd3a0
+--- /dev/null
++++ b/drivers/media/platform/qcom/camss/camss-icp-hfi.c
+@@ -0,0 +1,650 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Qualcomm CAMSS ICP - HFI (Host Firmware Interface) queue handling
++ *
++ * Protocol layout follows the downstream camera-kernel hfi.c (GPL-2.0).
++ */
++
++#include <linux/completion.h>
++#include <linux/dma-mapping.h>
++#include <linux/minmax.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#include "camss-icp.h"
++#include "camss-icp-hfi.h"
++
++#define HFI_MAX_PKT_WORDS	25600
++#define HFI_MSGQ_MAX_WORDS	2048
++
++#define HFI_QHDR_ACTIVE		1
++#define HFI_Q_TABLE_QUEUES	4	/* table holds 4 headers, 3 are active */
++#define HFI_Q_DBG_TX_WM		1024
++#define HFI_CMD_TIMEOUT_MS	2000
++
++/* Queue data sizes in bytes, same as the downstream driver */
++static const u32 hfi_q_bytes[HFI_Q_MAX] = {
++	[HFI_Q_CMD_TYPE] = 8192,
++	[HFI_Q_MSG_TYPE] = 8192,
++	[HFI_Q_DBG_TYPE] = 102400,
++};
++
++static struct hfi_q_hdr *hfi_q(struct icp_hfi *hfi, int id)
++{
++	return &hfi->q_tbl->q_hdr[id];
++}
++
++static int hfi_alloc(struct device *dev, struct icp_hfi_mem_region *r, size_t size)
++{
++	r->vaddr = dma_alloc_coherent(dev, size, &r->dma_addr, GFP_KERNEL);
++	if (!r->vaddr)
++		return -ENOMEM;
++	r->size = size;
++	return 0;
++}
++
++static void hfi_free(struct device *dev, struct icp_hfi_mem_region *r)
++{
++	if (r->vaddr)
++		dma_free_coherent(dev, r->size, r->vaddr, r->dma_addr);
++	memset(r, 0, sizeof(*r));
++}
++
++static void hfi_carve(struct icp_hfi_mem_region *dst,
++		      const struct icp_hfi_mem_region *base,
++		      size_t off, size_t size)
++{
++	dst->vaddr = base->vaddr + off;
++	dst->dma_addr = base->dma_addr + off;
++	dst->size = size;
++}
++
++static void hfi_q_setup(struct icp_hfi *hfi, int id)
++{
++	struct hfi_q_hdr *q = hfi_q(hfi, id);
++
++	memset(q, 0, sizeof(*q));
++	q->status = HFI_QHDR_ACTIVE;
++	q->start_addr = lower_32_bits(hfi->hfi_mem.q_data[id].dma_addr);
++	q->q_size = hfi_q_bytes[id] >> HFI_BYTE_WORD_SHIFT;
++	q->pkt_size = 0;		/* variable size packets */
++	q->type = id;
++
++	/* Interrupt driven mode, as in the downstream INTR_MODE */
++	q->rx_wm = 1;
++	q->tx_wm = 1;
++	if (id == HFI_Q_DBG_TYPE) {
++		q->tx_wm = HFI_Q_DBG_TX_WM;
++		q->rx_req = 0;
++	} else {
++		q->rx_req = 1;
++	}
++}
++
++int icp_hfi_init_queues(struct icp_hfi *hfi)
++{
++	const struct hfi_resources *res = hfi->res;
++	struct icp_hfi_mem *mem = &hfi->hfi_mem;
++	struct hfi_q_tbl_hdr *tbl;
++	size_t off = 0;
++	int i, ret;
++
++	/*
++	 * The firmware registers are 32 bit wide. The downstream camera driver
++	 * puts the shared, fw_uncached and QDSS regions below 0x10c00000,
++	 * under the "io" region the firmware uses for client buffers. Keep the
++	 * IOVAs under 256 MiB for the same reason: the default top-down
++	 * allocation would place them at the very top of the 32 bit space.
++	 */
++	ret = dma_set_mask_and_coherent(hfi->dev, DMA_BIT_MASK(28));
++	if (ret)
++		return ret;
++
++	mutex_init(&hfi->cmd_lock);
++	init_completion(&hfi->cmd_complete);
++
++	hfi->rx_buf = kmalloc_array(HFI_MAX_PKT_WORDS, sizeof(u32), GFP_KERNEL);
++	if (!hfi->rx_buf)
++		return -ENOMEM;
++
++	ret = hfi_alloc(hfi->dev, &mem->shmem, res->shmem_size);
++	if (ret)
++		goto err;
++	ret = hfi_alloc(hfi->dev, &mem->qdss, res->qdss_size);
++	if (ret)
++		goto err;
++	ret = hfi_alloc(hfi->dev, &mem->fwuncached, res->fwuncached_size);
++	if (ret)
++		goto err;
++
++	/* Sub-regions of the firmware uncached heap */
++	hfi_carve(&mem->secheap, &mem->fwuncached, off, res->secheap_size);
++	off += res->secheap_size;
++	hfi_carve(&mem->q_tbl, &mem->fwuncached, off, res->q_tbl_size);
++	off += res->q_tbl_size;
++	for (i = 0; i < HFI_Q_MAX; i++) {
++		hfi_carve(&mem->q_data[i], &mem->fwuncached, off,
++			  res->qdata_size[i]);
++		off += res->qdata_size[i];
++	}
++	hfi_carve(&mem->sfr, &mem->fwuncached, off, res->sfr_size);
++	off += res->sfr_size;
++
++	if (off > mem->fwuncached.size) {
++		dev_err(hfi->dev, "HFI sub-regions (%zu) exceed fw uncached (%zu)\n",
++			off, mem->fwuncached.size);
++		ret = -ENOSPC;
++		goto err;
++	}
++
++	memset(mem->fwuncached.vaddr, 0, mem->fwuncached.size);
++
++	/* Queue table */
++	tbl = mem->q_tbl.vaddr;
++	hfi->q_tbl = tbl;
++	tbl->version = HFI_QTBL_VERSION;
++	tbl->size = sizeof(*tbl) + HFI_Q_TABLE_QUEUES * sizeof(struct hfi_q_hdr);
++	tbl->q_hdr0_offset = sizeof(*tbl);
++	tbl->q_hdr_size = sizeof(struct hfi_q_hdr);
++	tbl->num_queues = HFI_Q_MAX;
++	tbl->num_active_queues = HFI_Q_MAX;
++
++	for (i = 0; i < HFI_Q_MAX; i++)
++		hfi_q_setup(hfi, i);
++
++	hfi->sfr = mem->sfr.vaddr;
++	hfi->sfr->size = HFI_SFR_LOG_SIZE;
++
++	hfi->ready = false;
++
++	/* Make the tables visible to the firmware before it is started */
++	wmb();
++
++	/*
++	 * Image buffers (BPS input and output, CDM programs) go to the firmware
++	 * "io" region 1, 0x10c00000-0xe0000000. Under the 256 MiB mask kept
++	 * for the HFI memory, four 4096x3072 frames already exhaust the IOVA
++	 * space: libcamera's NV12 buffers then fail to map ("failed to map
++	 * dmabuf"). The IOVA allocator works top-down from the mask.
++	 */
++	ret = dma_set_mask_and_coherent(hfi->dev, 0xdfffffffULL);
++	if (ret)
++		dev_warn(hfi->dev, "image buffers stay under 256 MiB: %d\n", ret);
++	return 0;
++err:
++	icp_hfi_deinit_queues(hfi);
++	return ret;
++}
++
++void icp_hfi_deinit_queues(struct icp_hfi *hfi)
++{
++	struct icp_hfi_mem *mem = &hfi->hfi_mem;
++
++	hfi->ready = false;
++	hfi->q_tbl = NULL;
++	hfi->sfr = NULL;
++
++	kfree(hfi->rx_buf);
++	hfi->rx_buf = NULL;
++
++	memset(&mem->secheap, 0, sizeof(mem->secheap));
++	memset(&mem->q_tbl, 0, sizeof(mem->q_tbl));
++	memset(mem->q_data, 0, sizeof(mem->q_data));
++	memset(&mem->sfr, 0, sizeof(mem->sfr));
++
++	hfi_free(hfi->dev, &mem->fwuncached);
++	hfi_free(hfi->dev, &mem->qdss);
++	hfi_free(hfi->dev, &mem->shmem);
++}
++
++/* Copy one packet into the command queue and kick the firmware */
++static int hfi_write_cmd(struct icp_hfi *hfi, void *pkt)
++{
++	struct hfi_q_hdr *q = hfi_q(hfi, HFI_Q_CMD_TYPE);
++	u32 *data = hfi->hfi_mem.q_data[HFI_Q_CMD_TYPE].vaddr;
++	u32 words = hfi_pkt_size(pkt) >> HFI_BYTE_WORD_SHIFT;
++	u32 ri, wi, size, space, first;
++
++	if (!hfi->q_tbl)
++		return -ENODEV;
++	if (!words)
++		return -EINVAL;
++
++	size = q->q_size;
++	ri = READ_ONCE(q->read_idx);
++	wi = READ_ONCE(q->write_idx);
++	if (ri >= size || wi >= size)
++		return -EIO;
++
++	space = (wi >= ri) ? size - (wi - ri) : ri - wi;
++	if (space <= words)
++		return -ENOSPC;
++
++	first = min(words, size - wi);
++	memcpy(data + wi, pkt, first * 4);
++	if (words > first)
++		memcpy(data, (u32 *)pkt + first, (words - first) * 4);
++
++	/* Data must be visible before the index moves */
++	wmb();
++	WRITE_ONCE(q->write_idx, (wi + words) % size);
++	wmb();
++
++	hfi->ops->raise_irq(hfi->priv);
++	return 0;
++}
++
++/* Read one packet from a firmware-to-host queue. Returns words, 0 if empty */
++static int hfi_read_pkt(struct icp_hfi *hfi, int id, u32 *buf, u32 max_words)
++{
++	struct hfi_q_hdr *q = hfi_q(hfi, id);
++	u32 *data = hfi->hfi_mem.q_data[id].vaddr;
++	u32 size = q->q_size;
++	u32 ri = READ_ONCE(q->read_idx);
++	u32 wi = READ_ONCE(q->write_idx);
++	u32 avail, words, first;
++
++	if (ri == wi)
++		return 0;
++
++	if (ri >= size || wi >= size) {
++		dev_err(hfi->dev, "HFI q%d: bad indexes r=%u w=%u size=%u\n",
++			id, ri, wi, size);
++		WRITE_ONCE(q->read_idx, wi < size ? wi : 0);
++		return -EIO;
++	}
++
++	dma_rmb();
++	avail = (wi > ri) ? wi - ri : size - ri + wi;
++	words = data[ri] >> HFI_BYTE_WORD_SHIFT;
++	if (!words || words > avail || words > max_words) {
++		dev_err(hfi->dev, "HFI q%d: bad packet size %u words (avail %u)\n",
++			id, words, avail);
++		WRITE_ONCE(q->read_idx, wi);
++		return -EIO;
++	}
++
++	first = min(words, size - ri);
++	memcpy(buf, data + ri, first * 4);
++	if (words > first)
++		memcpy(buf + first, data, (words - first) * 4);
++
++	wmb();
++	WRITE_ONCE(q->read_idx, (ri + words) % size);
++	return words;
++}
++
++static void hfi_handle_msg(struct icp_hfi *hfi, u32 *pkt)
++{
++	u32 type = hfi_pkt_type(pkt);
++
++	switch (type) {
++	case HFI_MSG_SYS_INIT_DONE: {
++		struct hfi_msg_init_done *m = (void *)pkt;
++
++		hfi->ack_error = m->error;
++		hfi->prop_num = min_t(u32, m->prop_num, HFI_MAX_PROPS);
++		memcpy(hfi->properties, m->prop_data, hfi->prop_num * 4);
++		dev_dbg(hfi->dev, "HFI SYS_INIT_DONE error=%u props=%u\n",
++			m->error, m->prop_num);
++		complete(&hfi->cmd_complete);
++		break;
++	}
++	case HFI_MSG_SYS_PING_ACK:
++		hfi->ack_error = 0;
++		complete(&hfi->cmd_complete);
++		break;
++	case HFI_MSG_IPEBPS_CREATE_HANDLE_ACK: {
++		struct hfi_msg_create_handle_ack *m = (void *)pkt;
++
++		hfi->ack_error = m->error;
++		hfi->ack_handle = m->fw_handle;
++		complete(&hfi->cmd_complete);
++		break;
++	}
++	case HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK:
++	case HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK: {
++		struct hfi_msg_async_ack *m = (void *)pkt;
++
++		dev_dbg(hfi->dev, "HFI async ack opcode=%u error=%u status=%u\n",
++			m->opcode, m->error, m->msg[0]);
++		/* msg[0] is the status of the abort/destroy/config reply */
++		hfi->ack_error = m->error ? m->error : m->msg[0];
++		hfi->ack_msg[0] = m->msg[0];
++		hfi->ack_msg[1] = m->msg[1];
++		hfi->ack_msg[2] = m->msg[2];
++		complete(&hfi->cmd_complete);
++		break;
++	}
++	case HFI_MSG_EVENT_NOTIFY: {
++		struct hfi_msg_event *m = (void *)pkt;
++
++		dev_err(hfi->dev, "HFI event: session=%u id=%u data=%u,%u\n",
++			m->session_id, m->event_id, m->data1, m->data2);
++		break;
++	}
++	case HFI_MSG_SYS_IDLE:
++	case HFI_MSG_SYS_PC_PREP_DONE:
++	case HFI_MSG_SYS_PROPERTY_INFO:
++	case HFI_MSG_SYS_RESET_ACK:
++		dev_dbg(hfi->dev, "HFI message 0x%x\n", type);
++		break;
++	default:
++		dev_warn(hfi->dev, "HFI: unhandled message 0x%x\n", type);
++		break;
++	}
++}
++
++bool icp_hfi_process_msg_queue(struct icp_hfi *hfi)
++{
++	bool any = false;
++	int words;
++
++	if (!hfi->q_tbl || !hfi->rx_buf)
++		return false;
++
++	while ((words = hfi_read_pkt(hfi, HFI_Q_MSG_TYPE, hfi->rx_buf,
++				     HFI_MSGQ_MAX_WORDS)) != 0) {
++		if (words < 0)
++			continue;
++		hfi_handle_msg(hfi, hfi->rx_buf);
++		any = true;
++	}
++
++	return any;
++}
++
++void icp_hfi_flush_debug_queue(struct icp_hfi *hfi)
++{
++	int words, budget = 1024;
++
++	if (!hfi->q_tbl || !hfi->rx_buf)
++		return;
++
++	while (budget-- &&
++	       (words = hfi_read_pkt(hfi, HFI_Q_DBG_TYPE, hfi->rx_buf,
++				     HFI_MAX_PKT_WORDS)) != 0) {
++		struct hfi_msg_debug *m = (void *)hfi->rx_buf;
++		u32 len;
++
++		if (words < 0 || words * 4 < sizeof(*m))
++			continue;
++		len = min_t(u32, m->msg_size, words * 4 - sizeof(*m));
++		dev_info(hfi->dev, "ICP: %.*s\n", (int)len, m->msg_data);
++	}
++}
++
++void icp_hfi_dump_sfr(struct icp_hfi *hfi)
++{
++	if (!hfi->sfr)
++		return;
++
++	/* Make sure the log is a C string */
++	hfi->sfr->msg[HFI_SFR_LOG_SIZE - 1] = '\0';
++	if (hfi->sfr->msg[0])
++		dev_err(hfi->dev, "ICP SFR: %s\n", hfi->sfr->msg);
++	else
++		dev_err(hfi->dev, "ICP SFR: empty\n");
++}
++
++/* Send a command and wait for its reply. Caller holds cmd_lock. */
++static int hfi_send_wait(struct icp_hfi *hfi, void *pkt, u32 timeout_ms)
++{
++	int ret;
++
++	reinit_completion(&hfi->cmd_complete);
++	hfi->ack_error = 0;
++
++	ret = hfi_write_cmd(hfi, pkt);
++	if (ret)
++		return ret;
++
++	if (!wait_for_completion_timeout(&hfi->cmd_complete,
++					 msecs_to_jiffies(timeout_ms))) {
++		dev_err(hfi->dev, "HFI command 0x%x timed out\n", hfi_pkt_type(pkt));
++		return -ETIMEDOUT;
++	}
++
++	if (hfi->ack_error) {
++		dev_err(hfi->dev, "HFI command 0x%x: firmware error 0x%x\n",
++			hfi_pkt_type(pkt), hfi->ack_error);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++int icp_hfi_core_init(struct icp_hfi *hfi)
++{
++	struct hfi_cmd_sys_init init = {
++		.hdr = { .size = sizeof(init), .type = HFI_CMD_SYS_INIT },
++	};
++	struct hfi_cmd_ping ping = {
++		.hdr = { .size = sizeof(ping), .type = HFI_CMD_SYS_PING },
++		.user_data = 0x1234,
++	};
++	int ret;
++
++	mutex_lock(&hfi->cmd_lock);
++
++	ret = hfi_send_wait(hfi, &init, HFI_CMD_TIMEOUT_MS);
++	if (ret) {
++		dev_err(hfi->dev, "HFI SYS_INIT failed: %d\n", ret);
++		icp_hfi_dump_sfr(hfi);
++		goto out;
++	}
++
++	ret = hfi_send_wait(hfi, &ping, HFI_CMD_TIMEOUT_MS);
++	if (ret) {
++		dev_err(hfi->dev, "HFI ping failed: %d\n", ret);
++		icp_hfi_dump_sfr(hfi);
++		goto out;
++	}
++
++	hfi->ready = true;
++	dev_info(hfi->dev, "HFI ready, fw version 0x%08x\n", hfi->fw_version);
++out:
++	mutex_unlock(&hfi->cmd_lock);
++	return ret;
++}
++
++int icp_hfi_create_handle(struct icp_hfi *hfi, u32 handle_type,
++			  u64 ctx, u32 *fw_handle, u32 timeout_ms)
++{
++	struct hfi_cmd_create_handle cmd = {
++		.hdr = { .size = sizeof(cmd), .type = HFI_CMD_IPEBPS_CREATE_HANDLE },
++		.handle_type = handle_type,
++		.user_data0 = ctx,
++	};
++	int ret;
++
++	if (!hfi->ready)
++		return -ENODEV;
++
++	mutex_lock(&hfi->cmd_lock);
++	ret = hfi_send_wait(hfi, &cmd, timeout_ms);
++	if (!ret)
++		*fw_handle = hfi->ack_handle;
++	mutex_unlock(&hfi->cmd_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(icp_hfi_create_handle);
++
++int icp_hfi_destroy_handle(struct icp_hfi *hfi, u32 handle_type,
++			   u64 ctx, u32 fw_handle, u32 timeout_ms)
++{
++	/* The direct payload is one u64 of user data (hfi_cmd_abort_destroy) */
++	struct {
++		struct hfi_cmd_async cmd;
++		u64 user_data;
++	} __packed pkt = {
++		.cmd = {
++			.hdr = {
++				.size = sizeof(pkt),
++				.type = HFI_CMD_IPEBPS_ASYNC_COMMAND_DIRECT,
++			},
++			.opcode = handle_type == HFI_DEV_TYPE_BPS ?
++				  HFI_IPEBPS_CMD_OPCODE_BPS_DESTROY :
++				  HFI_IPEBPS_CMD_OPCODE_IPE_DESTROY,
++			.user_data0 = ctx,
++			.num_handles = 1,
++			.handle = { fw_handle },
++		},
++		.user_data = ctx,
++	};
++	int ret;
++
++	if (!hfi->ready)
++		return -ENODEV;
++
++	mutex_lock(&hfi->cmd_lock);
++	ret = hfi_send_wait(hfi, &pkt, timeout_ms);
++	mutex_unlock(&hfi->cmd_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(icp_hfi_destroy_handle);
++
++/* Address of a chunk of the shared memory region, for indirect payloads */
++void *icp_hfi_shmem(struct icp_hfi *hfi, size_t offset, size_t size, u32 *iova)
++{
++	struct icp_hfi_mem_region *shmem = &hfi->hfi_mem.shmem;
++
++	if (!shmem->vaddr || offset + size > shmem->size)
++		return NULL;
++	if (iova)
++		*iova = lower_32_bits(shmem->dma_addr) + offset;
++	return shmem->vaddr + offset;
++}
++EXPORT_SYMBOL_GPL(icp_hfi_shmem);
++
++/*
++ * Send an IPE/BPS command whose payload is passed by address and wait for
++ * its reply. reply[] receives the first three words of the reply data.
++ */
++int icp_hfi_async_indirect(struct icp_hfi *hfi, u32 opcode, u64 ctx,
++			   u32 fw_handle, u32 iova, u32 *reply, u32 timeout_ms)
++{
++	struct {
++		struct hfi_cmd_async cmd;
++		u32 indirect;
++	} __packed pkt = {
++		.cmd = {
++			.hdr = {
++				.size = sizeof(pkt),
++				.type = HFI_CMD_IPEBPS_ASYNC_COMMAND_INDIRECT,
++			},
++			.opcode = opcode,
++			.user_data0 = ctx,
++			.num_handles = 1,
++			.handle = { fw_handle },
++		},
++		.indirect = iova,
++	};
++	int ret;
++
++	if (!hfi->ready)
++		return -ENODEV;
++
++	mutex_lock(&hfi->cmd_lock);
++	memset(hfi->ack_msg, 0, sizeof(hfi->ack_msg));
++	ret = hfi_send_wait(hfi, &pkt, timeout_ms);
++	if (reply)
++		memcpy(reply, hfi->ack_msg, sizeof(hfi->ack_msg));
++	mutex_unlock(&hfi->cmd_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(icp_hfi_async_indirect);
++
++/*
++ * Describe the input and output images of a session. The description is
++ * copied at the start of the shared memory region. reply[0] is the firmware
++ * return code, reply[1] and reply[2] the buffer sizes it asks for.
++ */
++int icp_hfi_config_io(struct icp_hfi *hfi, u32 handle_type, u64 ctx,
++		      u32 fw_handle, const void *cfg, size_t cfg_size,
++		      u32 *reply, u32 timeout_ms)
++{
++	u32 iova;
++	void *dst = icp_hfi_shmem(hfi, 0, cfg_size, &iova);
++
++	if (!dst)
++		return -EINVAL;
++	memcpy(dst, cfg, cfg_size);
++
++	return icp_hfi_async_indirect(hfi, handle_type == HFI_DEV_TYPE_BPS ?
++				      HFI_IPEBPS_CMD_OPCODE_BPS_CONFIG_IO :
++				      HFI_IPEBPS_CMD_OPCODE_IPE_CONFIG_IO,
++				      ctx, fw_handle, iova, reply, timeout_ms);
++}
++EXPORT_SYMBOL_GPL(icp_hfi_config_io);
++
++/* Firmware log levels (HFI_DEBUG_MSG_*), sent to the debug queue */
++int icp_hfi_set_debug(struct icp_hfi *hfi, u32 level)
++{
++	struct hfi_msg_debug_level pkt = {
++		.hdr = {
++			.hdr = {
++				.size = sizeof(pkt),
++				.type = HFI_CMD_SYS_SET_PROPERTY,
++			},
++			.num_prop = 1,
++		},
++		.prop_id = HFI_PROP_SYS_DEBUG_CFG,
++		.cfg = {
++			.debug_config = level,
++			.debug_mode = 1,	/* HFI_DEBUG_MODE_QUEUE */
++		},
++	};
++	int ret;
++
++	if (!hfi->ready)
++		return -ENODEV;
++
++	/* no reply is sent for a property */
++	mutex_lock(&hfi->cmd_lock);
++	ret = hfi_write_cmd(hfi, &pkt);
++	mutex_unlock(&hfi->cmd_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(icp_hfi_set_debug);
++
++/*
++ * What the firmware dumps after a failed job (HFI_FW_DUMP_*). With
++ * HFI_FW_DUMP_ON_FAILURE, the default of the Android driver, the report it
++ * writes in the CDM buffer also holds the engine registers.
++ */
++int icp_hfi_set_fw_dump(struct icp_hfi *hfi, u32 level)
++{
++	struct {
++		struct hfi_cmd_set_property hdr;
++		u32 prop_id;
++		u32 level;
++	} __packed pkt = {
++		.hdr = {
++			.hdr = {
++				.size = sizeof(pkt),
++				.type = HFI_CMD_SYS_SET_PROPERTY,
++			},
++			.num_prop = 1,
++		},
++		.prop_id = HFI_PROP_SYS_FW_DUMP_CFG,
++		.level = level,
++	};
++	int ret;
++
++	if (!hfi->ready)
++		return -ENODEV;
++
++	/* no reply is sent for a property */
++	mutex_lock(&hfi->cmd_lock);
++	ret = hfi_write_cmd(hfi, &pkt);
++	mutex_unlock(&hfi->cmd_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(icp_hfi_set_fw_dump);
+diff --git a/drivers/media/platform/qcom/camss/camss-icp-hfi.h b/drivers/media/platform/qcom/camss/camss-icp-hfi.h
+new file mode 100644
+index 000000000..1aab00128
+--- /dev/null
++++ b/drivers/media/platform/qcom/camss/camss-icp-hfi.h
+@@ -0,0 +1,718 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Qualcomm CAMSS ICP HFI Protocol Definitions
++ *
++ * Copyright (c) 2025 Linaro Ltd.
++ */
++
++#ifndef __CAMSS_ICP_HFI_H__
++#define __CAMSS_ICP_HFI_H__
++
++#include <linux/build_bug.h>
++#include <linux/types.h>
++
++#define HFI_QTBL_VERSION			0xFFFFFFFF
++
++/* ICP firmware boot command/response */
++#define ICP_INIT_REQUEST_RESET			0x0
++#define ICP_INIT_REQUEST_SET			0x01
++
++#define ICP_INIT_RESP_RESET			0x00
++#define ICP_INIT_RESP_SUCCESS			0x01
++#define	ICP_INIT_RESP_FAILED			0x02
++
++/* Command / Response groups */
++#define HFI_CMD_GRP_ICP				0
++#define HFI_CMD_GRP_IPE_BPS			BIT(24)
++#define HFI_CMD_GRP_CDM				BIT(25)
++#define HFI_CMD_GRP_DBG				(BIT(24) | BIT(25))
++
++/* Command / Response offsets */
++#define HFI_CMD_BASE				BIT(16)
++#define HFI_RSP_BASE				BIT(17)
++
++/* System Commands */
++#define HFI_CMD_SYS_INIT			0x10001
++#define HFI_CMD_SYS_PC_PREP			0x10002
++#define HFI_CMD_SYS_SET_PROPERTY		0x10003
++#define HFI_CMD_SYS_GET_PROPERTY		0x10004
++#define HFI_CMD_SYS_PING			0x10005
++#define HFI_CMD_SYS_RESET			0x10006
++
++/* ICP Firmware result codes */
++#define CAMERAICP_OK				0x00
++#define CAMERAICP_EFAILED			0x01
++#define CAMERAICP_ENOMEMORY			0x02
++#define CAMERAICP_EBADSTATE			0x03
++#define CAMERAICP_EBADPARM			0x04
++#define CAMERAICP_EBADITEM			0x05
++#define CAMERAICP_EINVALIDFORMAT		0x06
++#define CAMERAICP_EUNSUPPORTED			0x07
++#define CAMERAICP_EOUTOFBOUND			0x08
++#define CAMERAICP_ETIMEDOUT			0x09
++#define CAMERAICP_EABORTED			0x0a
++#define CAMERAICP_EHWVIOLATION			0x0b
++#define CAMERAICP_ECDMERROR			0x0c
++
++/* System Messages */
++#define HFI_MSG_ICP_COMMON_START		0x20000
++#define HFI_MSG_SYS_INIT_DONE			0x20001
++#define HFI_MSG_SYS_PC_PREP_DONE		0x20002
++#define HFI_MSG_SYS_DEBUG			0x20003
++#define HFI_MSG_SYS_IDLE			0x20004
++#define HFI_MSG_SYS_PROPERTY_INFO		0x20005
++#define HFI_MSG_SYS_PING_ACK			0x20006
++#define HFI_MSG_SYS_RESET_ACK			0x20007
++#define HFI_MSG_EVENT_NOTIFY			0x20008
++
++/* IPE/BPS Commands */
++#define HFI_CMD_IPEBPS_CREATE_HANDLE		0x1010008
++#define HFI_CMD_IPEBPS_ASYNC_COMMAND_DIRECT	0x101000a
++#define HFI_CMD_IPEBPS_ASYNC_COMMAND_INDIRECT	0x101000e
++
++/* IPE/BPS Messages */
++#define HFI_MSG_IPEBPS_CREATE_HANDLE_ACK	0x1020008
++#define HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK		0x102000a
++#define HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK	0x102000e
++
++/* Opcodes */
++#define HFI_IPEBPS_CMD_OPCODE_BPS_CONFIG_IO	0x1
++#define HFI_IPEBPS_CMD_OPCODE_BPS_FRAME_PROCESS	0x2
++#define HFI_IPEBPS_CMD_OPCODE_BPS_ABORT		0x3
++#define HFI_IPEBPS_CMD_OPCODE_BPS_DESTROY	0x4
++
++#define HFI_IPEBPS_CMD_OPCODE_IPE_CONFIG_IO	0x5
++#define HFI_IPEBPS_CMD_OPCODE_IPE_FRAME_PROCESS	0x6
++#define HFI_IPEBPS_CMD_OPCODE_IPE_ABORT		0x7
++#define HFI_IPEBPS_CMD_OPCODE_IPE_DESTROY	0x8
++
++#define HFI_IPEBPS_CMD_OPCODE_BPS_WAIT_FOR_IPE	0x9
++#define HFI_IPEBPS_CMD_OPCODE_BPS_WAIT_FOR_BPS	0xa
++#define HFI_IPEBPS_CMD_OPCODE_IPE_WAIT_FOR_BPS	0xb
++#define HFI_IPEBPS_CMD_OPCODE_IPE_WAIT_FOR_IPE	0xc
++
++#define HFI_IPEBPS_CMD_OPCODE_MEM_MAP		0xe
++#define HFI_IPEBPS_CMD_OPCODE_MEM_UNMAP		0xf
++
++/* Device Types */
++#define HFI_DEV_TYPE_BPS			1
++#define HFI_DEV_TYPE_IPE_RT			2
++#define HFI_DEV_TYPE_IPE			3
++#define HFI_DEV_TYPE_IPE_SEMI_RT		4
++#define HFI_DEV_TYPE_BPS_RT			5
++#define HFI_DEV_TYPE_BPS_SEMI_RT		6
++
++/* Events */
++#define HFI_EVENT_SYS_ERROR			0x01
++#define HFI_EVENT_ICP_ERROR			0x02
++#define HFI_EVENT_IPE_BPS_ERROR			0x03
++#define HFI_EVENT_CDM_ERROR			0x04
++#define HFI_EVENT_DBG_ERROR			0x05
++
++/* Property Types */
++#define HFI_PROP_SYS_DEBUG_CFG			0x01
++#define HFI_PROP_SYS_UBWC_CFG			0x02
++#define HFI_PROP_SYS_IMAGE_VER			0x03
++#define HFI_PROP_SYS_SUPPORTED			0x04
++#define HFI_PROP_SYS_IPEBPS_PC			0x05
++#define HFI_PROP_SYS_FW_DUMP_CFG		0x08
++
++/* HFI_PROP_SYS_FW_DUMP_CFG levels */
++#define HFI_FW_DUMP_DISABLED			0x00
++#define HFI_FW_DUMP_ON_FAILURE			0x01
++#define HFI_FW_DUMP_ALWAYS			0x02
++
++/*
++ * Debug levels
++ */
++#define HFI_DEBUG_MSG_LOW			BIT(0)
++#define HFI_DEBUG_MSG_MEDIUM			BIT(1)
++#define HFI_DEBUG_MSG_HIGH			BIT(2)
++#define HFI_DEBUG_MSG_ERROR			BIT(3)
++#define HFI_DEBUG_MSG_FATAL			BIT(4)
++#define HFI_DEBUG_MSG_PERF			BIT(5)
++
++/*
++ * Debug output modes
++ */
++#define HFI_DEBUG_MODE_QUEUE			0x00000001
++#define HFI_DEBUG_MODE_QDSS			0x00000002
++
++/*
++ * Handle types for CREATE_HANDLE
++ */
++#define HFI_HANDLE_TYPE_BPS			1
++#define HFI_HANDLE_TYPE_IPE			2
++
++/*
++ * Queue indexes
++ */
++enum {
++	HFI_Q_CMD_TYPE = 0,
++	HFI_Q_MSG_TYPE,
++	HFI_Q_DBG_TYPE,
++	HFI_Q_MAX,
++};
++
++/* Memory Sizes */
++#define HFI_QTBL_SIZE				SZ_1M
++#define HFI_CMD_Q_SIZE				SZ_1M
++#define HFI_MSG_Q_SIZE				SZ_1M
++#define HFI_DBG_Q_SIZE				SZ_1M
++#define HFI_SFR_LOG_SIZE			SZ_4K
++
++#define HFI_CMD_Q_DATA_SIZE			SZ_4K
++#define HFI_MSG_Q_DATA_SIZE			SZ_4K
++#define HFI_DBG_Q_DATA_SIZE			102400
++
++#define HFI_SHMEM_SIZE				SZ_1M
++#define HFI_FWUNCACHED_SIZE			(7 * SZ_1M)
++#define HFI_QDSS_SIZE				SZ_1M
++#define HFI_QTBL_SIZE				SZ_1M
++#define HFI_Q_SIZE				SZ_1M
++#define HFI_SFR_SIZE				SZ_8K
++#define HFI_SECHEAP_SIZE			SZ_1M
++
++/*
++ * General Purpose registers
++ *
++ * GP registers start at CSR base + 0x20. CAMX defines them as:
++ *   GEN_PURPOSE_REG(n) = n * 4, relative to (CSR + 0x20)
++ *
++ * So GP0 = CSR+0x20, GP1 = CSR+0x24, GP2 = CSR+0x28, GP3 = CSR+0x2C, etc.
++ *
++ * Offsets below are absolute from CSR base for direct use with csr_base.
++ */
++#define HFI_REG_FW_VERSION			0x24  /* GP1 - firmware writes version */
++#define HFI_REG_HOST_ICP_INIT_REQ		0x28  /* GP2 - host signals init request */
++#define HFI_REG_ICP_HOST_INIT_RESP		0x2C  /* GP3 - firmware signals ready */
++#define HFI_REG_SHARED_MEM_PTR			0x30  /* GP4 - shared memory IOVA */
++#define HFI_REG_SHARED_MEM_SIZE			0x34  /* GP5 - shared memory size */
++#define HFI_REG_QTBL_PTR			0x38  /* GP6 - q table IOVA */
++#define HFI_REG_SECONDARY_HEAP_PTR		0x3C  /* GP7 - secondary heap IOVA */
++#define HFI_REG_SECONDARY_HEAP_SIZE		0x40  /* GP8 - secondary heap size */
++#define HFI_REG_RESERVED			0x44  /* GP9 - reserved/status */
++#define HFI_REG_SFR_PTR				0x48  /* GP10 - SFR buffer IOVA */
++#define HFI_REG_QDSS_IOVA			0x4C  /* GP11 - QDSS buffer IOVA */
++#define HFI_REG_QDSS_IOVA_SIZE			0x50  /* GP12 - QDSS buffer size */
++#define HFI_REG_IO_REGION_1_IOVA		0x54  /* GP13 - IO region 1 IOVA */
++#define HFI_REG_IO_REGION_1_SIZE		0x58  /* GP14 - IO region 1 size */
++#define HFI_REG_IO_REGION_2_IOVA		0x5C  /* GP15 - IO region 2 IOVA */
++#define HFI_REG_IO_REGION_2_SIZE		0x60  /* GP16 - IO region 2 size */
++#define HFI_REG_FWUNCACHED_IOVA			0x64  /* GP17 - FW uncached region IOVA */
++#define HFI_REG_FWUNCACHED_SIZE			0x68  /* GP18 - FW uncached region size */
++
++/* HFI constants */
++#define HFI_QUEUE_TABLE_VERSION			0xFFFFFFFF
++
++#define HFI_BYTE_WORD_SHIFT			0x02
++
++#define HFI_MAX_PROPS				16
++
++struct hfi_resources {
++	u32 shmem_size;
++	u32 qdss_size;
++	u32 fwuncached_size;
++	u32 secheap_size;
++	u32 q_tbl_size;
++	u32 qdata_size[HFI_Q_MAX];
++	u32 sfr_size;
++};
++
++struct icp_hfi_mem_region {
++	void *vaddr;
++	dma_addr_t dma_addr;
++	size_t size;
++};
++
++struct icp_hfi_mem {
++	/* These get their own allocations */
++	struct icp_hfi_mem_region shmem;
++	struct icp_hfi_mem_region qdss;
++	struct icp_hfi_mem_region fwuncached;
++
++	/* Pointers into the fwuncached region */
++	struct icp_hfi_mem_region secheap;
++	struct icp_hfi_mem_region q_tbl;
++	struct icp_hfi_mem_region q_data[HFI_Q_MAX];
++	struct icp_hfi_mem_region sfr;
++};
++
++struct icp_hfi_ops {
++	void (*raise_irq)(void *priv);
++};
++
++struct icp_hfi {
++	struct device *dev;
++	struct icp_hfi_mem hfi_mem;
++	const struct hfi_resources *res;
++
++	const struct icp_hfi_ops *ops;
++	void *priv;
++
++	/*
++	 * Queue Table Pointer
++	 * Points to hfi_q_tbl_hdr at hfi_mem.q_tbl.vaddr
++	 * Contains header + 4 x struct hfi_q_header
++	 */
++	struct hfi_q_tbl_hdr *q_tbl;
++
++	/*
++	* Synchronization
++	*/
++	struct mutex cmd_lock;
++	struct completion cmd_complete;
++
++	/*
++	 * State
++	 */
++	bool ready;         /* HFI fully initialized */
++	u32 fw_version;     /* From GP1 register after boot */
++	u32 api_version;    /* From INIT_DONE response */
++
++	/* Properties */
++	u32 prop_num;
++	u32 properties[HFI_MAX_PROPS];
++
++	/* Debug */
++	struct hfi_sfr *sfr;
++
++	/* Reply handling (one command in flight, protected by cmd_lock) */
++	u32 *rx_buf;
++	int ack_error;
++	u32 ack_handle;
++	u32 ack_msg[3];
++};
++
++/*
++ * HFI Queue Header - CAMX compatible
++ * Each field is padded to 64 bytes (16 u32s) for cache line alignment.
++ * The firmware expects this exact layout.
++ */
++struct hfi_q_hdr {
++	u32 dummy0[15];
++	u32 status;
++	u32 dummy1[15];
++	u32 start_addr;
++	u32 dummy2[15];
++	u32 type;
++	u32 dummy3[15];
++	u32 q_size;
++	u32 dummy4[15];
++	u32 pkt_size;
++	u32 dummy5[15];
++	u32 pkt_drop_cnt;
++	u32 dummy6[15];
++	u32 rx_wm;
++	u32 dummy7[15];
++	u32 tx_wm;
++	u32 dummy8[15];
++	u32 rx_req;
++	u32 dummy9[15];
++	u32 tx_req;
++	u32 dummy10[15];
++	u32 rx_irq_status;
++	u32 dummy11[15];
++	u32 tx_irq_status;
++	u32 dummy12[15];
++	u32 read_idx;
++	u32 dummy13[15];
++	u32 write_idx;
++	u32 dummy14[15];
++} __packed;
++
++struct hfi_q_tbl_hdr {
++	u32 version;
++	u32 size;
++	u32 q_hdr0_offset;
++	u32 q_hdr_size;
++	u32 num_queues;
++	u32 num_active_queues;
++	struct hfi_q_hdr q_hdr[];
++} __packed;
++
++struct hfi_pkt_hdr {
++	u32 size;
++	u32 type;
++} __packed;
++
++struct hfi_cmd_sys_init {
++	struct hfi_pkt_hdr hdr;
++} __packed;
++
++struct hfi_msg_init_done {
++	struct hfi_pkt_hdr hdr;
++	u32 error;
++	u32 prop_num;
++	u32 prop_data[];
++} __packed;
++
++struct hfi_cmd_ping {
++	struct hfi_pkt_hdr hdr;
++	u64 user_data;
++} __packed;
++
++struct hfi_msg_ping_ack {
++	struct hfi_pkt_hdr hdr;
++	u64 user_data;
++} __packed;
++
++struct hfi_msg_event {
++	struct hfi_pkt_hdr hdr;
++	u32 session_id;
++	u32 event_id;
++	u32 data1;
++	u32 data2;
++} __packed;
++
++struct hfi_cmd_ubwc_cfg {
++	struct hfi_pkt_hdr hdr;
++	u32 num_params;
++	u32 prop_type;
++	u32 ipe_fetch;
++	u32 ipe_write;
++	u32 bps_fetch;
++	u32 bps_write;
++} __packed;
++
++struct hfi_cmd_create_handle {
++	struct hfi_pkt_hdr hdr;
++	u32 handle_type;
++	u64 user_data0;
++	u64 user_data1;
++} __packed;
++
++struct hfi_msg_create_handle_ack {
++	struct hfi_pkt_hdr hdr;
++	u32 error;
++	u32 fw_handle;
++	u64 user_data0;
++	u64 user_data1;
++} __packed;
++
++/*
++ * CONFIG_IO payloads. The layouts are those of the CICP.FW.5.0 firmware
++ * (API 0x23200ba): they are larger than the structures of the downstream
++ * kernel header, which the downstream kernel only forwards.
++ */
++#define HFI_IMAGE_FORMAT_INVALID		0
++#define HFI_IMAGE_FORMAT_MIPI_10		2
++#define HFI_IMAGE_FORMAT_BAYER_10		6
++#define HFI_IMAGE_FORMAT_UBWC_TP_10		14
++#define HFI_IMAGE_FORMAT_UBWC_NV_12		15
++#define HFI_IMAGE_FORMAT_LINEAR_TP_10		18
++#define HFI_IMAGE_FORMAT_LINEAR_P010		19
++#define HFI_IMAGE_FORMAT_LINEAR_NV12		20
++#define HFI_IMAGE_FORMAT_LINEAR_PLAIN_16	21
++
++#define HFI_UBWC_VERSION_2			0
++#define HFI_UBWC_VERSION_3			1
++#define HFI_UBWC_VERSION_4			2
++
++#define HFI_MAX_IMAGE_PLANES			2
++
++#define HFI_BPS_INPUT_IMAGE			0
++#define HFI_BPS_OUTPUT_IMAGE_FULL		1
++#define HFI_BPS_OUTPUT_IMAGE_DS4		2
++#define HFI_BPS_OUTPUT_IMAGE_DS16		3
++#define HFI_BPS_OUTPUT_IMAGE_DS64		4
++#define HFI_BPS_OUTPUT_IMAGE_STATS_BG		5
++#define HFI_BPS_OUTPUT_IMAGE_STATS_BHIST	6
++#define HFI_BPS_OUTPUT_IMAGE_REG1		7
++#define HFI_BPS_OUTPUT_IMAGE_REG2		8
++#define HFI_BPS_IO_IMAGES_MAX			12
++
++#define HFI_IPE_INPUT_IMAGE_FULL		0
++#define HFI_IPE_INPUT_IMAGE_FULL_REF		4
++#define HFI_IPE_OUTPUT_IMAGE_DISPLAY		8
++#define HFI_IPE_OUTPUT_IMAGE_VIDEO		9
++#define HFI_IPE_OUTPUT_IMAGE_FULL_REF		10
++#define HFI_IPE_IO_IMAGES_MAX			62
++
++#define HFI_IPE_TOPOLOGY_DEFAULT		0
++
++struct hfi_image_info {
++	u32 format;
++	u32 width;
++	u32 height;
++	u32 bayer_order;
++	u32 pix_align;
++	u32 yuv422_order;
++	u32 byte_swap;
++	u32 ubwc_version;
++	u32 ubwc_lossy_mode;
++	u32 ubwc_bw_limit;
++	u32 ubwc_thresh_lossy0;
++	u32 ubwc_thresh_lossy1;
++	u32 argb_alpha;
++	u32 ubwc_offsets_var_lossy;
++	u32 from_downscale;
++	u32 is_hdr_content;
++} __packed;
++
++struct hfi_buffer_layout {
++	u32 stride;
++	u32 height;
++} __packed;
++
++struct hfi_image_desc {
++	struct hfi_image_info info;
++	struct hfi_buffer_layout buf_layout[HFI_MAX_IMAGE_PLANES];
++	struct hfi_buffer_layout meta_buf_layout[HFI_MAX_IMAGE_PLANES];
++} __packed;
++
++struct hfi_image_dimensions {
++	u32 width;
++	u32 height;
++} __packed;
++
++struct hfi_cadl_multi_pass {
++	struct hfi_image_dimensions dimensions;
++	u32 num_channels;
++	u32 bps_in;
++	u32 cadl_in1;
++} __packed;
++
++struct hfi_bps_config_io {
++	struct hfi_image_desc images[HFI_BPS_IO_IMAGES_MAX];
++	u32 secure_mode;
++	u32 cadl_num_passes;
++	struct hfi_cadl_multi_pass cadl_multi_pass[4];
++} __packed;
++
++struct hfi_ipe_extra_pass_config_io {
++	struct hfi_image_desc images[7];
++	struct hfi_image_dimensions stabilization_margins;
++	u32 mux_mode;
++	u32 ica_max_upscaling_q16;
++} __packed;
++
++struct hfi_scratch_intermediate {
++	u32 offset[4];
++	u32 size[4];
++} __packed;
++
++struct hfi_ipe_config_io {
++	struct hfi_image_desc images[HFI_IPE_IO_IMAGES_MAX];
++	struct hfi_image_dimensions stabilization_margins;
++	u32 secure_mode;
++	u32 ica_max_upscaling_q16;
++	u32 max_batch_size;
++	u32 mux_mode;
++	u32 topology_type;
++	u32 num_extra_passes;
++	struct hfi_ipe_extra_pass_config_io extra_pass[3];
++	struct hfi_scratch_intermediate scratch[9];
++} __packed;
++
++struct hfi_frame_buffers {
++	u32 buf_ptr[HFI_MAX_IMAGE_PLANES];
++	u32 meta_buf_ptr[HFI_MAX_IMAGE_PLANES];
++} __packed;
++
++/* CDMProgramArray with no program */
++struct hfi_cdm_program_array {
++	u32 allocator;
++	u32 num_programs;
++	struct {
++		u64 base_and_length;
++		u32 program_type;
++		u32 uid;
++		u32 has_single_reg;
++		u32 buffer_allocated_internally;
++	} __packed programs[1];
++} __packed;
++
++#define HFI_BPS_IQ_SETTINGS_SIZE		1276
++#define HFI_BPS_MAX_BATCH			16
++
++/* BpsFrameProcessData */
++struct hfi_bps_frame_process {
++	u32 max_num_cores;
++	u32 target_time_ns;
++	u32 ubwc_stats_buffer_addr;
++	u32 ubwc_stats_buffer_size;
++	u32 cdm_buffer_addr;
++	u32 cdm_buffer_size;
++	u32 iq_settings_addr;
++	u32 striping_lib_out_addr;
++	u32 cdm_program_array_addr;
++	u32 request_id;
++	u64 timestamp;
++	u32 num_frame_sets;
++	struct hfi_frame_buffers frame_sets[HFI_BPS_MAX_BATCH][HFI_BPS_IO_IMAGES_MAX];
++	u8 frame_sets_cadl[560];
++	u32 bayer_order;
++	u32 reconfig_io_valid;
++	struct hfi_bps_config_io reconfig_io;
++} __packed;
++
++static_assert(sizeof(struct hfi_bps_frame_process) == 4932);
++static_assert(sizeof(struct hfi_cdm_program_array) == 32);
++static_assert(sizeof(struct hfi_image_desc) == 96);
++static_assert(sizeof(struct hfi_bps_config_io) == 1240);
++static_assert(sizeof(struct hfi_ipe_config_io) == 8336);
++
++/* Same layout as the downstream struct hfi_cmd_ipebps_async */
++struct hfi_cmd_async {
++	struct hfi_pkt_hdr hdr;
++	u32 opcode;
++	u64 user_data0;
++	u64 user_data1;
++	u32 num_handles;
++	u32 handle[1];
++	u32 payload[];
++} __packed;
++
++#define HFI_MSG_ASYNC_MAX_MSG 32
++struct hfi_msg_async_ack {
++	struct hfi_pkt_hdr hdr;
++	u32 opcode;
++	u64 user_data0;
++	u64 user_data1;
++	u32 error;
++	u32 msg[HFI_MSG_ASYNC_MAX_MSG];
++} __packed;
++
++struct hfi_cmd_set_property {
++	struct hfi_pkt_hdr hdr;
++	u32 num_prop;
++	u32 prop_data[];
++} __packed;
++
++struct hfi_msg_debug {
++	struct hfi_pkt_hdr hdr;
++	u32 msg_type;
++	u32 msg_size;
++	u32 timestamp_hi;
++	u32 timestamp_lo;
++	u8  msg_data[];
++} __packed;
++
++struct hfi_debug_cfg {
++	u32 debug_config;
++	u32 debug_mode;
++} __packed;
++
++struct hfi_msg_debug_level {
++	struct hfi_cmd_set_property hdr;
++	u32 prop_id;
++	struct hfi_debug_cfg cfg;
++} __packed;
++
++struct hfi_sfr {
++	u32 size;
++	char msg[HFI_SFR_LOG_SIZE];
++};
++
++static inline u32 hfi_pkt_size(void *pkt)
++{
++	struct hfi_pkt_hdr *pkt_hdr = pkt;
++	return pkt_hdr->size;
++}
++
++static inline u32 hfi_pkt_type(void *pkt)
++{
++	struct hfi_pkt_hdr *pkt_hdr = pkt;
++	return pkt_hdr->type;
++}
++
++static inline bool hfi_queue_empty(struct hfi_q_hdr *q)
++{
++	return READ_ONCE(q->read_idx) == READ_ONCE(q->write_idx);
++}
++
++static inline u32 hfi_queue_free(struct hfi_q_hdr *q)
++{
++	u32 ri = READ_ONCE(q->read_idx);
++	u32 wi = READ_ONCE(q->write_idx);
++	u32 used = (wi >= ri) ? (wi - ri) : (q->q_size - ri + wi);
++
++	return q->q_size - used - 1;
++}
++
++/* Queue management */
++int icp_hfi_init_queues(struct icp_hfi *hfi);
++void icp_hfi_deinit_queues(struct icp_hfi *hfi);
++
++/* ISR support - called from threaded IRQ handler */
++void icp_hfi_flush_debug_queue(struct icp_hfi *hfi);
++bool icp_hfi_process_msg_queue(struct icp_hfi *hfi);
++
++/* Core operations */
++int icp_hfi_core_init(struct icp_hfi *hfi);
++void icp_hfi_dump_sfr(struct icp_hfi *hfi);
++
++/**
++ * icp_set_ubwc_config - Set UBWC configuration for device
++ * @icp: ICP device
++ * @dev_type: HFI_DEV_TYPE_IPE or HFI_DEV_TYPE_BPS
++ * @cfg: UBWC configuration
++ *
++ * Should be called during IPE/BPS probe, before any contexts
++ * are created. ICP will send config to firmware on boot.
++ */
++int icp_hfi_set_ubwc_config(struct icp_device *icp, u32 dev_type,
++			    struct icp_ubwc_cfg *cfg);
++
++/**
++ * icp_ctx_create - Create processing context
++ * @icp: ICP device
++ * @dev_type: HFI_DEV_TYPE_IPE or HFI_DEV_TYPE_BPS
++ * @callback: Completion callback (called from workqueue)
++ * @priv: Private data for callback
++ *
++ * Returns context or ERR_PTR on failure.
++ */
++int icp_hfi_create_handle(struct icp_hfi *hfi, u32 handle_type,
++			  u64 ctx, u32 *fw_handle, u32 timeout_ms);
++
++/**
++ * icp_ctx_destroy - Destroy processing context
++ * @ctx: Context to destroy
++ */
++int icp_hfi_destroy_handle(struct icp_hfi *hfi, u32 handle_type,
++			   u64 ctx, u32 fw_handle, u32 timeout_ms);
++int icp_hfi_config_io(struct icp_hfi *hfi, u32 handle_type, u64 ctx,
++		      u32 fw_handle, const void *cfg, size_t cfg_size,
++		      u32 *reply, u32 timeout_ms);
++int icp_hfi_set_debug(struct icp_hfi *hfi, u32 level);
++int icp_hfi_set_fw_dump(struct icp_hfi *hfi, u32 level);
++void *icp_hfi_shmem(struct icp_hfi *hfi, size_t offset, size_t size, u32 *iova);
++int icp_hfi_async_indirect(struct icp_hfi *hfi, u32 opcode, u64 ctx,
++			   u32 fw_handle, u32 iova, u32 *reply, u32 timeout_ms);
++#if 0
++/**
++ * icp_ctx_config_io - Configure IO buffers for context
++ * @ctx: Processing context
++ * @cfg_iova: IOVA of configuration buffer
++ * @cfg_size: Size of configuration buffer
++ */
++int icp_ctx_config_io(struct icp_context *ctx, dma_addr_t cfg_iova, u32 cfg_size);
++
++/**
++ * icp_ctx_submit_frame - Submit frame for processing
++ * @ctx: Processing context
++ * @req: Frame request descriptor
++ *
++ * Asynchronous - completion via callback.
++ */
++int icp_ctx_submit_frame(struct icp_context *ctx, struct icp_frame_request *req);
++
++/**
++ * icp_ctx_abort - Abort pending operations
++ * @ctx: Processing context
++ */
++int icp_ctx_abort(struct icp_context *ctx);
++
++/**
++ * icp_ctx_wait - Wait for operation completion
++ * @ctx: Processing context
++ * @timeout_ms: Timeout in milliseconds
++ *
++ * Returns 0 on success, -ETIMEDOUT on timeout.
++ */
++int icp_ctx_wait(struct icp_context *ctx, unsigned long timeout_ms);
++#endif
++
++#endif /* __CAMSS_ICP_HFI_H__ */
+diff --git a/drivers/media/platform/qcom/camss/camss-icp.c b/drivers/media/platform/qcom/camss/camss-icp.c
+new file mode 100644
+index 000000000..f61fad7b4
+--- /dev/null
++++ b/drivers/media/platform/qcom/camss/camss-icp.c
+@@ -0,0 +1,1390 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Qualcomm ICP (Image Control Processor) driver for X1E80100
++ *
++ */
++#define DEBUG
++#include <linux/clk.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/firmware.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/interconnect.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iommu.h>
++#include <linux/iopoll.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/slab.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_runtime.h>
++#include <linux/soc/qcom/mdt_loader.h>
++
++#include "camss-icp.h"
++#include "camss-icp-hfi.h"
++
++/* CSR register offsets */
++#define ICP_CSR_HW_VERSION		0x00
++#define ICP_CSR_TCM_SIZE		0x08
++#define ICP_CSR_DBG_STATUS		0x44
++#define ICP_CSR_DBG_CTRL		0x48
++
++/* CIRQ register offsets */
++#define CIRQ_OB_MASK			0x00
++#define CIRQ_HOST2ICPINT		0x124
++
++/* CIRQ bits */
++#define CIRQ_IRQ_CLEAR_CMD		BIT(1)
++
++#define ICP_CLK_MAX			32
++
++#define POLLING_SLEEP_US		1000
++#define POLLING_TIMEOUT_US		20000
++
++/* HFI polling - match CAMX: 100us interval, 2 second timeout */
++#define HFI_POLL_DELAY_US		100
++#define HFI_POLL_TIMEOUT_US		2000000
++
++/*
++ * Stop the boot early to find where a hardware fault happens:
++ *   1 power, clocks and HW version read
++ *   2 + firmware loaded in the carveout (TrustZone init_image)
++ *   3 + HFI memory allocated, before TrustZone starts the ICP
++ *   4 + TrustZone started the ICP and returned (the ICP is then stopped)
++ *   5 + HFI registers programmed, before the init request
++ *   0 (default): full boot and HFI handshake
++ */
++static int icp_stage;
++module_param(icp_stage, int, 0444);
++MODULE_PARM_DESC(icp_stage, "Stop the ICP boot after step 1 to 5 (0 = full boot)");
++
++static bool icp_selftest;
++module_param(icp_selftest, bool, 0444);
++MODULE_PARM_DESC(icp_selftest, "Create, configure and destroy a BPS and an IPE firmware session at probe");
++
++static bool icp_m2m = true;
++module_param(icp_m2m, bool, 0444);
++MODULE_PARM_DESC(icp_m2m, "Register the BPS V4L2 memory to memory device");
++
++static uint icp_selftest_engines = 3;
++module_param(icp_selftest_engines, uint, 0444);
++MODULE_PARM_DESC(icp_selftest_engines, "Engines of the selftest: 1 BPS, 2 IPE, 3 both");
++
++static uint icp_selftest_desc_size = 96;
++module_param(icp_selftest_desc_size, uint, 0444);
++MODULE_PARM_DESC(icp_selftest_desc_size, "Size in bytes of one image description");
++
++static uint icp_selftest_layout_off = 64;
++module_param(icp_selftest_layout_off, uint, 0444);
++MODULE_PARM_DESC(icp_selftest_layout_off, "Offset of the buffer layout in an image description");
++
++static uint icp_selftest_ipe_fmt = HFI_IMAGE_FORMAT_LINEAR_NV12;
++module_param(icp_selftest_ipe_fmt, uint, 0444);
++MODULE_PARM_DESC(icp_selftest_ipe_fmt, "HFI image format of the IPE input and output in the selftest");
++
++static bool icp_selftest_frame;
++module_param(icp_selftest_frame, bool, 0444);
++MODULE_PARM_DESC(icp_selftest_frame, "Also ask the BPS to process one test frame");
++
++static uint icp_selftest_iq_patch[64];
++static int icp_selftest_iq_patch_num;
++module_param_array(icp_selftest_iq_patch, uint, &icp_selftest_iq_patch_num, 0444);
++MODULE_PARM_DESC(icp_selftest_iq_patch, "Pairs of byte offset,value written in the BPS IQ settings");
++
++static uint icp_selftest_frame_patch[64];
++static int icp_selftest_frame_patch_num;
++module_param_array(icp_selftest_frame_patch, uint, &icp_selftest_frame_patch_num, 0444);
++MODULE_PARM_DESC(icp_selftest_frame_patch, "Pairs of byte offset,value written in the BPS frame data");
++
++static uint icp_fw_debug;
++module_param(icp_fw_debug, uint, 0444);
++MODULE_PARM_DESC(icp_fw_debug, "Firmware log levels: 1 low, 2 medium, 4 high, 8 error, 16 fatal, 32 perf (0 = firmware default)");
++
++static int icp_fw_dump = -1;
++module_param(icp_fw_dump, int, 0444);
++MODULE_PARM_DESC(icp_fw_dump, "Firmware dump after a failed job: 0 off, 1 on failure, 2 always (-1 = firmware default)");
++
++static uint icp_selftest_sl_patch[64];
++static int icp_selftest_sl_patch_num;
++module_param_array(icp_selftest_sl_patch, uint, &icp_selftest_sl_patch_num, 0444);
++MODULE_PARM_DESC(icp_selftest_sl_patch, "Pairs of byte offset,value written in the BPS striping output");
++
++static uint icp_selftest_sl_crops = 0xffff;
++module_param(icp_selftest_sl_crops, uint, 0444);
++MODULE_PARM_DESC(icp_selftest_sl_crops, "Mask of the 16 BPS crop instances enabled over the whole image");
++
++static uint icp_selftest_regs[256];
++static int icp_selftest_regs_num;
++module_param_array(icp_selftest_regs, uint, &icp_selftest_regs_num, 0444);
++MODULE_PARM_DESC(icp_selftest_regs, "Pairs of BPS register offset,value sent as a CDM program with the test frame");
++
++static uint icp_selftest_prog_type = 72;
++module_param(icp_selftest_prog_type, uint, 0444);
++MODULE_PARM_DESC(icp_selftest_prog_type, "Program type of the register program (72 = PROGRAM_TYPE_GENERIC)");
++
++static bool icp_selftest_prog_len_m1 = true;
++module_param(icp_selftest_prog_len_m1, bool, 0444);
++MODULE_PARM_DESC(icp_selftest_prog_len_m1, "Program length field is the size in bytes minus one");
++
++static char *icp_selftest_glut_file;
++module_param(icp_selftest_glut_file, charp, 0444);
++MODULE_PARM_DESC(icp_selftest_glut_file, "Firmware file holding the 3 gamma tables (3 x 256 32-bit entries), loaded by DMI");
++
++static uint icp_selftest_glut_type = 7;
++module_param(icp_selftest_glut_type, uint, 0444);
++MODULE_PARM_DESC(icp_selftest_glut_type, "Program type of the gamma tables (7 = BPS_GLUT_LUT_PROGRAM)");
++
++static char *icp_selftest_in_file;
++module_param(icp_selftest_in_file, charp, 0444);
++MODULE_PARM_DESC(icp_selftest_in_file, "Firmware file holding the BPS input: Bayer 10 bits in 16 bit words, WIDTH * 2 bytes per line");
++
++/*
++ * The last BPS output of the selftest, NV12 without padding, readable in
++ * debugfs as qcom-camss-icp/bps-out.nv12.
++ */
++static struct dentry *icp_debugfs;
++static struct debugfs_blob_wrapper icp_out_blob;
++
++static char *icp_selftest_sl_file;
++module_param(icp_selftest_sl_file, charp, 0444);
++MODULE_PARM_DESC(icp_selftest_sl_file, "Firmware file holding the BPS striping output (from tools/camera/bps-striping.py)");
++
++static uint icp_selftest_sl_stripes_off = 4736;
++module_param(icp_selftest_sl_stripes_off, uint, 0444);
++MODULE_PARM_DESC(icp_selftest_sl_stripes_off, "Offset of the stripe array in the BPS striping output");
++
++static uint icp_selftest_patch[64];
++static int icp_selftest_patch_num;
++module_param_array(icp_selftest_patch, uint, &icp_selftest_patch_num, 0444);
++MODULE_PARM_DESC(icp_selftest_patch, "Pairs of byte offset,value written in the CONFIG_IO payload");
++
++static uint icp_selftest_bps_in = HFI_IMAGE_FORMAT_BAYER_10;
++module_param(icp_selftest_bps_in, uint, 0444);
++MODULE_PARM_DESC(icp_selftest_bps_in, "HFI image format of the BPS input in the selftest");
++
++static uint icp_selftest_bps_out = HFI_IMAGE_FORMAT_LINEAR_NV12;
++module_param(icp_selftest_bps_out, uint, 0444);
++MODULE_PARM_DESC(icp_selftest_bps_out, "HFI image format of the BPS output in the selftest");
++
++#define ICP_STAGE_STOP(n, label, what) \
++	do { \
++		dev_info(icp->dev, "stage %d: %s\n", n, what); \
++		if (icp_stage == n) { \
++			ret = -ECANCELED; \
++			goto label; \
++		} \
++	} while (0)
++
++/* ICC paths */
++#define HFI_MAX_ICC_PATHS		4
++struct camss_icp_resources {
++	int pas_id;
++	const char ** const clk_names;
++	int clk_num;
++	const char ** const noc_names;
++	int noc_num;
++	struct hfi_resources hfi_res;
++	/* CIRQ outbound register layout, it differs between SoCs */
++	u32 cirq_ob_status;
++	u32 cirq_ob_clear;
++	u32 cirq_ob_irq_cmd;	/* 0 when there is no such register */
++	u32 cirq_icp2host;
++	u32 cirq_wdt_bite;
++};
++
++struct camss_icp {
++	struct device *dev;
++	void __iomem *csr_base;
++	void __iomem *cirq_base;
++	int irq;
++
++	struct dev_pm_domain_list *pd_list;
++
++	struct clk_bulk_data clks[ICP_CLK_MAX];
++	struct icc_path *icc_path[HFI_MAX_ICC_PATHS];
++
++	struct icp_hfi hfi;
++
++	phys_addr_t fw_phys;
++	size_t fw_size;
++
++	const struct camss_icp_resources *icp_res;
++
++	struct camss_bps *bps;
++};
++
++struct icp_hfi *icp_hfi_get(struct device *dev)
++{
++	struct camss_icp *icp = dev_get_drvdata(dev);
++
++	if (!icp)
++		return ERR_PTR(-ENODEV);
++
++	get_device(icp->dev);
++	return &icp->hfi;
++}
++EXPORT_SYMBOL(icp_hfi_get);
++
++void icp_hfi_put(struct icp_hfi *phfi)
++{
++	struct camss_icp *icp = container_of(phfi, struct camss_icp, hfi);
++
++	put_device(icp->dev);
++}
++EXPORT_SYMBOL(icp_hfi_put);
++
++/*
++ * Raise interrupt to firmware - called by HFI layer after CMD_Q write
++ */
++static void icp_raise_irq(void *priv)
++{
++	struct camss_icp *icp = priv;
++
++	dev_dbg(icp->dev, "Raising HOST2ICPINT (CIRQ STATUS before: 0x%x)\n",
++		readl(icp->cirq_base + icp->icp_res->cirq_ob_status));
++
++	writel(1, icp->cirq_base + CIRQ_HOST2ICPINT);
++
++	/* Small delay then check if anything changed */
++	udelay(100);
++	dev_dbg(icp->dev, "CIRQ STATUS after HOST2ICPINT: 0x%x\n",
++		readl(icp->cirq_base + icp->icp_res->cirq_ob_status));
++}
++
++/* Load firmware */
++static int icp_load_firmware(struct camss_icp *icp)
++{
++	const struct camss_icp_resources *icp_res = icp->icp_res;
++	const struct firmware *fw;
++	struct device_node *node;
++	struct resource res;
++	const char *fw_name;
++	char fw_path[64];
++	void *vaddr;
++	ssize_t fw_size;
++	int ret;
++
++	ret = of_property_read_string(icp->dev->of_node, "firmware-name", &fw_name);
++	if (ret)
++		return ret;
++
++	snprintf(fw_path, sizeof(fw_path), "%s.mdt", fw_name);
++
++	node = of_parse_phandle(icp->dev->of_node, "memory-region", 0);
++	if (!node)
++		return -ENODEV;
++
++	ret = of_address_to_resource(node, 0, &res);
++	of_node_put(node);
++	if (ret)
++		return ret;
++
++	dev_dbg(icp->dev, "FW memory: phys=0x%pa size=%llu\n",
++		&res.start, resource_size(&res));
++
++	ret = firmware_request_nowarn(&fw, fw_path, icp->dev);
++	if (ret)
++		return ret;
++
++	fw_size = qcom_mdt_get_size(fw);
++	if (fw_size < 0 || (size_t)fw_size > resource_size(&res)) {
++		release_firmware(fw);
++		return -EINVAL;
++	}
++
++	vaddr = ioremap_wc(res.start, resource_size(&res));
++	if (!vaddr) {
++		release_firmware(fw);
++		return -ENOMEM;
++	}
++
++	ret = qcom_mdt_load(icp->dev, fw, fw_path, icp_res->pas_id, vaddr,
++			    res.start, resource_size(&res), NULL);
++	iounmap(vaddr);
++	release_firmware(fw);
++
++	if (ret == 0) {
++		dev_dbg(icp->dev, "Firmware loaded: %s (%zd bytes)\n", fw_path, fw_size);
++		icp->fw_phys = res.start;
++		icp->fw_size = fw_size;
++	}
++
++	return ret;
++}
++
++static irqreturn_t camss_icp_isr_thread(int irq, void *data)
++{
++	struct camss_icp *icp = data;
++	u32 status;
++
++	/* Re-read status for logging */
++	status = readl(icp->cirq_base + icp->icp_res->cirq_ob_status);
++
++	dev_dbg(icp->dev, "IRQ thread: status=0x%x\n", status);
++
++	if (status & icp->icp_res->cirq_wdt_bite) {
++		dev_err(icp->dev, "ICP watchdog bite!\n");
++		icp_hfi_dump_sfr(&icp->hfi);
++	}
++
++	/* Process message queue - signals waiters if data present */
++	icp_hfi_process_msg_queue(&icp->hfi);
++
++	/* Flush debug queue - async debug messages */
++	icp_hfi_flush_debug_queue(&icp->hfi);
++
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t camss_icp_isr(int irq, void *data)
++{
++	struct camss_icp *icp = data;
++	u32 status;
++
++	dev_dbg(icp->dev, "IRQ ISR\n");
++
++	status = readl(icp->cirq_base + icp->icp_res->cirq_ob_status);
++	if (!status)
++		return IRQ_NONE;
++
++	writel(status, icp->cirq_base + icp->icp_res->cirq_ob_clear);
++	if (icp->icp_res->cirq_ob_irq_cmd)
++		writel(CIRQ_IRQ_CLEAR_CMD,
++		       icp->cirq_base + icp->icp_res->cirq_ob_irq_cmd);
++
++	return IRQ_WAKE_THREAD;
++}
++
++/* Dump GP registers for debugging */
++void icp_dump_gp_regs(struct camss_icp *icp, const char *label)
++{
++	u32 regs[20];
++	int i;
++
++	dev_info(icp->dev, "=== %s ===\n", label);
++	dev_info(icp->dev, "Raw CSR offsets 0x20-0x6C (GP registers):\n");
++
++	for (i = 0; i < 20; i++)
++		regs[i] = readl(icp->csr_base + 0x20 + i * 4);
++
++	for (i = 0; i < 20; i += 4)
++		dev_info(icp->dev, "  [0x%02x]: %08x %08x %08x %08x\n",
++			 0x20 + i * 4, regs[i], regs[i+1], regs[i+2], regs[i+3]);
++}
++
++void icp_hfi_latch_regs(struct camss_icp *icp)
++{
++	struct icp_hfi *hfi = &icp->hfi;
++	struct device *dev = hfi->dev;
++
++	/* Shared memory */
++	writel(hfi->hfi_mem.shmem.dma_addr, icp->csr_base + HFI_REG_SHARED_MEM_PTR);
++	writel(hfi->hfi_mem.shmem.size, icp->csr_base + HFI_REG_SHARED_MEM_SIZE);
++
++	/* QTBL - header describing HFI queues */
++	writel(hfi->hfi_mem.q_tbl.dma_addr, icp->csr_base + HFI_REG_QTBL_PTR);
++
++	/* QDSS */
++	writel(hfi->hfi_mem.qdss.dma_addr, icp->csr_base + HFI_REG_QDSS_IOVA);
++	writel(HFI_QDSS_SIZE, icp->csr_base + HFI_REG_QDSS_IOVA_SIZE);
++
++	/* FW Uncached */
++	writel(hfi->hfi_mem.fwuncached.dma_addr, icp->csr_base + HFI_REG_FWUNCACHED_IOVA);
++	writel(HFI_FWUNCACHED_SIZE, icp->csr_base + HFI_REG_FWUNCACHED_SIZE);
++
++	/* Sec heap */
++	writel(hfi->hfi_mem.secheap.dma_addr, icp->csr_base + HFI_REG_SECONDARY_HEAP_PTR);
++	writel(HFI_SECHEAP_SIZE, icp->csr_base + HFI_REG_SECONDARY_HEAP_SIZE);
++
++	/* SFR buffer */
++	writel(hfi->hfi_mem.sfr.dma_addr, icp->csr_base + HFI_REG_SFR_PTR);
++
++	/* IO regions - use standard CAMX values TODO: fix this */
++	writel(0x10c00000, icp->csr_base + HFI_REG_IO_REGION_1_IOVA);
++	writel(0xcf400000, icp->csr_base + HFI_REG_IO_REGION_1_SIZE);
++	writel(0xe0800000, icp->csr_base + HFI_REG_IO_REGION_2_IOVA);
++	writel(0x1e700000, icp->csr_base + HFI_REG_IO_REGION_2_SIZE);
++
++}
++
++/* HFI operations */
++static const struct icp_hfi_ops hfi_ops = {
++	.raise_irq = icp_raise_irq,
++};
++
++static int icp_boot(struct camss_icp *icp)
++{
++	const struct camss_icp_resources *icp_res = icp->icp_res;
++	u32 hw_version, data;
++	int i, ret;
++
++	/* Power on all domains via runtime PM */
++	dev_info(icp->dev, "powering on the domains\n");
++	ret = pm_runtime_resume_and_get(icp->dev);
++	if (ret) {
++		dev_err(icp->dev, "Failed to power on: %d\n", ret);
++		return ret;
++	}
++
++	/* Enable clocks */
++	dev_info(icp->dev, "enabling %d clocks\n", icp_res->clk_num);
++	ret = clk_bulk_prepare_enable(icp_res->clk_num, icp->clks);
++	if (ret) {
++		dev_err(icp->dev, "Failed to enable clocks: %d\n", ret);
++		return ret;
++	}
++
++	for (i = 0; i < icp_res->noc_num; i++) {
++		if (icp->icc_path[i]) {
++			dev_dbg(icp->dev, "Voting for BW now %s\n", icp_res->noc_names[i]);
++			ret = icc_set_bw(icp->icc_path[i], 100000000, 1000000000);
++			if (ret) {
++				dev_err(icp->dev, "Voting for %s failed\n", icp_res->noc_names[i]);
++				return ret;
++			}
++		}
++	}
++
++	/* Verify HW version */
++	dev_info(icp->dev, "reading the HW version\n");
++	hw_version = readl(icp->csr_base + ICP_CSR_HW_VERSION);
++	dev_info(icp->dev, "HW version: 0x%08x\n", hw_version);
++
++	if (hw_version == 0 || hw_version == 0xffffffff) {
++		dev_err(icp->dev, "Invalid HW version\n");
++		ret = -EIO;
++		goto err_clk;
++	}
++
++	ICP_STAGE_STOP(1, err_clk, "power, clocks and HW version OK");
++
++	/* Configure interrupts */
++	/*
++	 * Keep the outbound interrupts masked until the firmware has answered
++	 * the init request, as the downstream driver does.
++	 */
++	writel(0, icp->cirq_base + CIRQ_OB_MASK);
++	writel(0x7f, icp->cirq_base + icp_res->cirq_ob_clear);
++	if (icp_res->cirq_ob_irq_cmd)
++		writel(CIRQ_IRQ_CLEAR_CMD, icp->cirq_base + icp_res->cirq_ob_irq_cmd);
++
++	/* Load firmware */
++	ret = icp_load_firmware(icp);
++	if (ret)
++		goto err_clk;
++
++	ICP_STAGE_STOP(2, err_clk, "firmware loaded");
++
++	/* Allocate HFI queues */
++	ret = icp_hfi_init_queues(&icp->hfi);
++	if (ret)
++		goto err_clk;
++
++	ICP_STAGE_STOP(3, err_hfi, "HFI queues allocated, TrustZone not started");
++
++	/*
++	 * The handshake registers keep their values while the camera power
++	 * domain stays on: clear what a previous run left there, or the
++	 * firmware sees a stale init request as soon as it starts.
++	 */
++	writel(ICP_INIT_REQUEST_RESET, icp->csr_base + HFI_REG_HOST_ICP_INIT_REQ);
++	writel(ICP_INIT_RESP_RESET, icp->csr_base + HFI_REG_ICP_HOST_INIT_RESP);
++	writel(0, icp->csr_base + HFI_REG_FW_VERSION);
++
++	/* Start firmware via TrustZone */
++	dev_info(icp->dev, "starting the ICP through TrustZone (pas_id %d)\n",
++		 icp_res->pas_id);
++	/* let a log saver write the message out before a possible reset */
++	msleep(1000);
++	ret = qcom_scm_pas_auth_and_reset(icp_res->pas_id);
++	if (ret) {
++		dev_err(icp->dev, "TZ auth_and_reset failed: %d\n", ret);
++		goto err_hfi;
++	}
++
++	ICP_STAGE_STOP(4, err_running, "TrustZone returned, ICP started");
++
++	/* Wait for firmware to boot */
++	usleep_range(5000, 51000);
++
++	/* Program HFI pointers after bootup */
++	dev_info(icp->dev, "programming the HFI registers\n");
++	msleep(500);
++	icp_hfi_latch_regs(icp);
++
++	ICP_STAGE_STOP(5, err_running, "HFI registers programmed");
++
++	/*
++	 * Boot handshake with ICP firmware.
++	 *
++	 * After TZ starts the ICP, firmware waits for host to program
++	 * GP registers with memory addresses and signal readiness.
++	 *
++	 * Register assignments:
++	 *   GP1 (0x24) = FW_VERSION        - firmware writes its version
++	 *   GP2 (0x28) = HOST_ICP_INIT_REQ - host writes 1 ("addresses ready")
++	 *   GP3 (0x2C) = ICP_HOST_INIT_RESP - firmware writes 1 ("ready")
++	 *   GP4-GP18   = memory addresses   - host programs with IOVAs
++	 *
++	 * Sequence:
++	 *   1. Program GP4-GP18 with memory addresses  [done above]
++	 *   2. Write GP2 = 1 (HOST_ICP_INIT_REQUEST)
++	 *   3. Poll GP3 until ICP_INIT_RESP_SUCCESS (1)
++	 *   4. Read GP1 for firmware version
++	 *
++	 */
++
++	dev_info(icp->dev, "HFI IOVAs: qtbl %pad shmem %pad fwuncached %pad\n",
++		 &icp->hfi.hfi_mem.q_tbl.dma_addr,
++		 &icp->hfi.hfi_mem.shmem.dma_addr,
++		 &icp->hfi.hfi_mem.fwuncached.dma_addr);
++	dev_info(icp->dev, "sending the init request\n");
++	msleep(500);
++
++	/* Signal firmware */
++	writel(ICP_INIT_REQUEST_SET, icp->csr_base + HFI_REG_HOST_ICP_INIT_REQ);
++
++	wmb();
++
++	/* Wait for firmware to signal ready via GP3 */
++	ret = readl_poll_timeout(icp->csr_base + HFI_REG_ICP_HOST_INIT_RESP,
++				 data, data == ICP_INIT_RESP_SUCCESS,
++				 HFI_POLL_DELAY_US, HFI_POLL_TIMEOUT_US);
++
++	if (ret < 0) {
++		dev_err(icp->dev, "Firmware ready timeout (GP3=0x%08x)\n",
++			readl(icp->csr_base + HFI_REG_ICP_HOST_INIT_RESP));
++		dev_err(icp->dev, "  GP1 (FW_VERSION)=0x%08x GP2 (INIT_REQ)=0x%08x\n",
++			readl(icp->csr_base + HFI_REG_FW_VERSION),
++			readl(icp->csr_base + HFI_REG_HOST_ICP_INIT_REQ));
++		icp_dump_gp_regs(icp, "FW READY TIMEOUT");
++		icp_hfi_dump_sfr(&icp->hfi);
++		ret = -ETIMEDOUT;
++		goto err_running;
++	}
++
++	/* The firmware is up: enable its interrupt and the watchdog bite */
++	writel(icp_res->cirq_icp2host | icp_res->cirq_wdt_bite,
++	       icp->cirq_base + CIRQ_OB_MASK);
++
++	/* Read firmware version from GP1 */
++	icp->hfi.fw_version = readl(icp->csr_base + HFI_REG_FW_VERSION);
++	dev_dbg(icp->dev, "Firmware ready! version=0x%08x\n", icp->hfi.fw_version);
++
++	/* Dump CIRQ state after FW init */
++	dev_info(icp->dev, "CIRQ after FW init: MASK=0x%x STATUS=0x%x\n",
++		 readl(icp->cirq_base + CIRQ_OB_MASK),
++		 readl(icp->cirq_base + icp->icp_res->cirq_ob_status));
++
++	/* Dump GP registers to verify what firmware sees */
++	dev_info(icp->dev, "GP registers after FW init:\n");
++	dev_info(icp->dev, "  GP0 (unused):        0x%08x\n", readl(icp->csr_base + 0x20));
++	dev_info(icp->dev, "  GP1 (FW_VERSION):    0x%08x\n", readl(icp->csr_base + HFI_REG_FW_VERSION));
++	dev_info(icp->dev, "  GP2 (INIT_REQ):      0x%08x\n", readl(icp->csr_base + HFI_REG_HOST_ICP_INIT_REQ));
++	dev_info(icp->dev, "  GP3 (INIT_RESP):     0x%08x\n", readl(icp->csr_base + HFI_REG_ICP_HOST_INIT_RESP));
++	dev_info(icp->dev, "  GP4 (SHMEM_PTR):     0x%08x (we wrote: 0x%08x)\n",
++		 readl(icp->csr_base + HFI_REG_SHARED_MEM_PTR), (u32)icp->hfi.hfi_mem.shmem.dma_addr);
++	dev_info(icp->dev, "  GP5 (SHMEM_SIZE):    0x%08x (we wrote: 0x%08x)\n",
++		 readl(icp->csr_base + HFI_REG_SHARED_MEM_SIZE), (u32)icp->hfi.hfi_mem.shmem.size);
++	dev_info(icp->dev, "  GP6 (QTBL_PTR):      0x%08x (we wrote: 0x%08x)\n",
++		 readl(icp->csr_base + HFI_REG_QTBL_PTR), (u32)icp->hfi.hfi_mem.q_tbl.dma_addr);
++	dev_info(icp->dev, "  GP7 (SECHEAP_PTR):   0x%08x (we wrote: 0x%08x)\n",
++		 readl(icp->csr_base + HFI_REG_SECONDARY_HEAP_PTR), (u32)icp->hfi.hfi_mem.secheap.dma_addr);
++	dev_info(icp->dev, "  GP8 (SECHEAP_SIZE):  0x%08x (we wrote: 0x%08x)\n",
++		 readl(icp->csr_base + HFI_REG_SECONDARY_HEAP_SIZE), HFI_SECHEAP_SIZE);
++	dev_info(icp->dev, "  GP9 (STATUS):        0x%08x\n", readl(icp->csr_base + HFI_REG_RESERVED));
++	dev_info(icp->dev, "  GP10 (SFR_PTR):      0x%08x (we wrote: 0x%08x)\n",
++		 readl(icp->csr_base + HFI_REG_SFR_PTR), (u32)icp->hfi.hfi_mem.sfr.dma_addr);
++	dev_info(icp->dev, "  GP11 (QDSS_IOVA):    0x%08x (we wrote: 0x%08x)\n",
++		 readl(icp->csr_base + HFI_REG_QDSS_IOVA), (u32)icp->hfi.hfi_mem.qdss.dma_addr);
++	dev_info(icp->dev, "  GP12 (QDSS_SIZE):    0x%08x\n", readl(icp->csr_base + HFI_REG_QDSS_IOVA_SIZE));
++	dev_info(icp->dev, "  GP17 (FWUNCACHED):   0x%08x (we wrote: 0x%08x)\n",
++		 readl(icp->csr_base + HFI_REG_FWUNCACHED_IOVA), (u32)icp->hfi.hfi_mem.fwuncached.dma_addr);
++	dev_info(icp->dev, "  GP18 (FWUNC_SIZE):   0x%08x (we wrote: 0x%08x)\n",
++		 readl(icp->csr_base + HFI_REG_FWUNCACHED_SIZE), HFI_FWUNCACHED_SIZE);
++
++	return 0;
++err_running:
++	qcom_scm_pas_shutdown(icp_res->pas_id);
++err_hfi:
++	icp_hfi_deinit_queues(&icp->hfi);
++err_clk:
++	for (i = 0; i < icp_res->noc_num; i++) {
++		if (icp->icc_path[i])
++			icc_set_bw(icp->icc_path[i], 0, 0);
++	}
++	clk_bulk_disable_unprepare(icp_res->clk_num, icp->clks);
++	pm_runtime_put_sync(icp->dev);
++	return ret;
++}
++
++/*
++ * The selftest builds the CONFIG_IO payload from raw words so that any
++ * field can be overridden from the module parameters.
++ */
++#define ICP_SELFTEST_MAX_BYTES	sizeof(struct hfi_ipe_config_io)
++
++static void icp_selftest_image(u32 *cfg, u32 index, u32 format,
++			       u32 width, u32 height)
++{
++	u32 *img = cfg + index * icp_selftest_desc_size / 4;
++	u32 *layout = img + icp_selftest_layout_off / 4;
++
++	img[0] = format;
++	img[1] = width;
++	img[2] = height;
++
++	switch (format) {
++	case HFI_IMAGE_FORMAT_LINEAR_NV12:
++		layout[0] = width;
++		layout[1] = height;
++		layout[2] = width;
++		layout[3] = height / 2;
++		break;
++	case HFI_IMAGE_FORMAT_MIPI_10:
++		/* MIPI RAW10: 4 pixels in 5 bytes, as the IFE writes them */
++		layout[0] = width * 5 / 4;
++		layout[1] = height;
++		break;
++	default:
++		/* 10 bit Bayer in 16 bit words */
++		layout[0] = width * 2;
++		layout[1] = height;
++		break;
++	}
++}
++
++static void icp_selftest_apply(u32 *buf, size_t size, const uint *patch, int num)
++{
++	int j;
++
++	/* pairs of (byte offset, value) from the command line */
++	for (j = 0; j + 1 < num; j += 2) {
++		if (patch[j] % 4 || patch[j] + 4 > size)
++			continue;
++		buf[patch[j] / 4] = patch[j + 1];
++	}
++}
++
++/* Offsets of the indirect payloads in the shared memory region */
++#define ICP_SELFTEST_SHM_FRAME	0x4000
++#define ICP_SELFTEST_SHM_IQ	0x6000
++#define ICP_SELFTEST_SHM_CDM	0x7000
++#define ICP_SELFTEST_SHM_SL	0x8000
++#define ICP_SELFTEST_SL_SIZE	0x4000
++#define ICP_SELFTEST_SHM_REGS	0xc000
++#define ICP_SELFTEST_SHM_GLUT	0xd000
++#define ICP_SELFTEST_GLUT_SIZE	0xc00
++/* BPS_GLUT DMI: register and size of one table, as written by CamX (Titan 680) */
++#define ICP_BPS_GLUT_DMI_ADDR	0x5208
++#define ICP_BPS_GLUT_TABLE	0x400
++
++/* CdmProgram entries after the 8 byte CDMProgramArray header */
++static void icp_selftest_add_prog(void *array, u32 iova, u32 len, u32 type)
++{
++	u32 *n = array + 4;
++	u8 *p = array + 8 + *n * 24;
++	u64 base_len = iova | ((u64)(icp_selftest_prog_len_m1 ? len - 1 : len) << 44);
++
++	memset(p, 0, 24);
++	memcpy(p, &base_len, 8);
++	memcpy(p + 8, &type, 4);
++	(*n)++;
++}
++
++/*
++ * BpsStripingLibOutMultiFrame of the CICP.FW.5.0 firmware, filled field by
++ * field: offsets from its DWARF. One pass, one stripe over the whole image.
++ */
++#define SL_NUM_STRIPES_USED	0	/* u16 */
++#define SL_NUM_STRIPES_MAX	2	/* u16 */
++#define SL_NUM_PASSES_USED	4	/* u32 */
++#define SL_PASS0		8	/* BpsStripingLibOutPass[10], 444 bytes each */
++#define SL_PASS_LINE_RANGE	0	/* u16 pairs: first/last line per port */
++#define SL_PASS_NUM_STRIPES	400	/* u16 */
++#define SL_PASS_STRIPES_OFFSET	404	/* u32 */
++#define SL_STRIPE_PIXEL_RANGE	0	/* u16 pairs: first/last pixel per port */
++#define SL_STRIPE_FLAGS		28	/* u8[2] */
++#define SL_PAIR_FULL		2	/* 1 + BPS_OUTPUT_FULL_DS_4 */
++#define SL_CROPS		44	/* BpsCRCv10SLibParams[16], in a pass and in a stripe */
++#define SL_CROP_SIZE		12
++#define SL_NUM_CROPS		16
++#define SL_STRIPE_LCAC_W_M1	568	/* u32 */
++#define SL_STRIPE_LCAC_H_M1	572	/* u32 */
++#define SL_STRIPE_CADL_IN_W	752	/* s32 */
++
++static void sl_put16(u8 *b, size_t off, u16 v)
++{
++	memcpy(b + off, &v, sizeof(v));
++}
++
++static void sl_put32(u8 *b, size_t off, u32 v)
++{
++	memcpy(b + off, &v, sizeof(v));
++}
++
++/* A crop instance enabled over the whole image: the write clients need one */
++static void icp_selftest_crop(u8 *base, int index, u32 w, u32 h)
++{
++	u8 *crop = base + SL_CROPS + index * SL_CROP_SIZE;
++
++	sl_put32(crop, 0, 1);		/* enable */
++	sl_put16(crop, 4, 0);		/* firstOut */
++	sl_put16(crop, 6, w - 1);	/* lastOut */
++	sl_put16(crop, 8, 0);		/* firstLineOut */
++	sl_put16(crop, 10, h - 1);	/* lastLineOut */
++}
++
++static void icp_selftest_striping(u8 *sl, u32 w, u32 h)
++{
++	int i;
++
++	u8 *pass = sl + SL_PASS0;
++	u8 *stripe = sl + icp_selftest_sl_stripes_off;
++
++	memset(sl, 0, ICP_SELFTEST_SL_SIZE);
++	sl_put16(sl, SL_NUM_STRIPES_USED, 1);
++	sl_put16(sl, SL_NUM_STRIPES_MAX, 1);
++	sl_put32(sl, SL_NUM_PASSES_USED, 1);
++
++	/*
++	 * The ranges are (first, last) pairs: pair 0 is the input, pair n + 1
++	 * the pass output of type n (BpsPassOutputType), so the full size
++	 * output (BPS_OUTPUT_FULL_DS_4 = 1) is pair 2. The stripe array is
++	 * located from the start of its pass. Seen in the firmware code.
++	 */
++	sl_put16(pass, SL_PASS_LINE_RANGE + 0, 0);
++	sl_put16(pass, SL_PASS_LINE_RANGE + 2, h - 1);
++	sl_put16(pass, SL_PASS_LINE_RANGE + 4 * SL_PAIR_FULL, 0);
++	sl_put16(pass, SL_PASS_LINE_RANGE + 4 * SL_PAIR_FULL + 2, h - 1);
++	sl_put16(pass, SL_PASS_NUM_STRIPES, 1);
++	sl_put32(pass, SL_PASS_STRIPES_OFFSET, icp_selftest_sl_stripes_off - SL_PASS0);
++
++	sl_put16(stripe, SL_STRIPE_PIXEL_RANGE + 0, 0);
++	sl_put16(stripe, SL_STRIPE_PIXEL_RANGE + 2, w - 1);
++	sl_put16(stripe, SL_STRIPE_PIXEL_RANGE + 4 * SL_PAIR_FULL, 0);
++	sl_put16(stripe, SL_STRIPE_PIXEL_RANGE + 4 * SL_PAIR_FULL + 2, w - 1);
++
++	for (i = 0; i < SL_NUM_CROPS; i++) {
++		if (!(icp_selftest_sl_crops & BIT(i)))
++			continue;
++		icp_selftest_crop(pass, i, w, h);
++		icp_selftest_crop(stripe, i, w, h);
++	}
++
++	/* first and last stripe of the frame */
++	stripe[SL_STRIPE_FLAGS] = 1;
++	stripe[SL_STRIPE_FLAGS + 1] = 1;
++	sl_put32(stripe, SL_STRIPE_LCAC_W_M1, w - 1);
++	sl_put32(stripe, SL_STRIPE_LCAC_H_M1, h - 1);
++	sl_put32(stripe, SL_STRIPE_CADL_IN_W, w);
++
++	icp_selftest_apply((u32 *)sl, ICP_SELFTEST_SL_SIZE, icp_selftest_sl_patch,
++			   icp_selftest_sl_patch_num);
++}
++
++/*
++ * Where the hardware wrote in a plane: written bytes, lines touched, first
++ * and last written line, and the width written on the first line.
++ */
++static void icp_selftest_plane(struct camss_icp *icp, const char *name,
++			       const u8 *p, u32 stride, u32 lines)
++{
++	u32 y, x, n_lines = 0, first = U32_MAX, last = 0, w0 = 0;
++	size_t total = 0;
++
++	for (y = 0; y < lines; y++) {
++		u32 n = 0, end = 0;
++
++		for (x = 0; x < stride; x++)
++			if (p[y * stride + x] != 0xa5) {
++				n++;
++				end = x + 1;
++			}
++		if (!n)
++			continue;
++		if (first == U32_MAX) {
++			first = y;
++			w0 = end;
++		}
++		last = y;
++		n_lines++;
++		total += n;
++	}
++	if (first == U32_MAX)
++		dev_info(icp->dev, "selftest: plane %s: nothing written\n", name);
++	else
++		dev_info(icp->dev, "selftest: plane %s: %zu bytes on %u lines (%u to %u), first line %u bytes wide\n",
++			 name, total, n_lines, first, last, w0);
++}
++
++static uint icp_selftest_w = 1920;
++module_param(icp_selftest_w, uint, 0444);
++MODULE_PARM_DESC(icp_selftest_w, "Width of the BPS test image (multiple of 64)");
++
++static uint icp_selftest_h = 1080;
++module_param(icp_selftest_h, uint, 0444);
++MODULE_PARM_DESC(icp_selftest_h, "Height of the BPS test image (even)");
++
++#define ICP_SELFTEST_W		icp_selftest_w
++#define ICP_SELFTEST_H		icp_selftest_h
++#define ICP_SELFTEST_PAD	16
++
++/* Keep a copy of the NV12 output for debugfs */
++static void icp_selftest_keep(struct camss_icp *icp, const void *y, const void *uv)
++{
++	size_t ysz = (size_t)ICP_SELFTEST_W * ICP_SELFTEST_H;
++	u8 *buf = kvmalloc(ysz * 3 / 2, GFP_KERNEL);
++
++	if (!buf)
++		return;
++	memcpy(buf, y, ysz);
++	memcpy(buf + ysz, uv, ysz / 2);
++	kvfree(icp_out_blob.data);
++	icp_out_blob.data = buf;
++	icp_out_blob.size = ysz * 3 / 2;
++	if (!icp_debugfs) {
++		icp_debugfs = debugfs_create_dir("qcom-camss-icp", NULL);
++		debugfs_create_blob("bps-out.nv12", 0400, icp_debugfs, &icp_out_blob);
++	}
++	dev_info(icp->dev, "selftest: output kept in debugfs qcom-camss-icp/bps-out.nv12 (%ux%u NV12)\n",
++		 ICP_SELFTEST_W, ICP_SELFTEST_H);
++}
++
++/*
++ * Ask the BPS to process one synthetic Bayer frame with every IQ module
++ * left at zero. The point is to read what the firmware answers.
++ */
++static void icp_selftest_bps_frame(struct camss_icp *icp, u64 ctx, u32 handle,
++				   u32 cdm_size)
++{
++	/*
++	 * Spare lines after the input and after each output plane, so that
++	 * a line range larger than the image stays inside our buffers.
++	 */
++	size_t in_size = ICP_SELFTEST_W * 2 * (ICP_SELFTEST_H + ICP_SELFTEST_PAD);
++	size_t y_size = ICP_SELFTEST_W * (ICP_SELFTEST_H + ICP_SELFTEST_PAD);
++	size_t out_size = y_size + ICP_SELFTEST_W * (ICP_SELFTEST_H / 2 + ICP_SELFTEST_PAD);
++	struct hfi_bps_frame_process *frame;
++	struct hfi_cdm_program_array *prog;
++	dma_addr_t in_dma, out_dma, cdm_dma = 0;
++	u32 frame_iova, iq_iova, prog_iova, sl_iova, reply[3] = {};
++	void *in, *out, *cdm = NULL, *iq, *sl;
++	size_t i, changed = 0;
++	u16 *px;
++	int ret;
++
++	cdm_size = PAGE_ALIGN(cdm_size ?: SZ_512K);
++	in = dma_alloc_coherent(icp->dev, in_size, &in_dma, GFP_KERNEL);
++	out = dma_alloc_coherent(icp->dev, out_size, &out_dma, GFP_KERNEL);
++	cdm = dma_alloc_coherent(icp->dev, cdm_size, &cdm_dma, GFP_KERNEL);
++	frame = icp_hfi_shmem(&icp->hfi, ICP_SELFTEST_SHM_FRAME, sizeof(*frame), &frame_iova);
++	iq = icp_hfi_shmem(&icp->hfi, ICP_SELFTEST_SHM_IQ, HFI_BPS_IQ_SETTINGS_SIZE, &iq_iova);
++	prog = icp_hfi_shmem(&icp->hfi, ICP_SELFTEST_SHM_CDM, 8 + 4 * 24, &prog_iova);
++	sl = icp_hfi_shmem(&icp->hfi, ICP_SELFTEST_SHM_SL, ICP_SELFTEST_SL_SIZE, &sl_iova);
++	if (!in || !out || !cdm || !frame || !iq || !prog || !sl ||
++	    icp_selftest_sl_stripes_off + 832 > ICP_SELFTEST_SL_SIZE) {
++		dev_err(icp->dev, "selftest: frame buffers allocation failed\n");
++		goto out;
++	}
++
++	/* horizontal ramp on 10 bits, recognisable output marker */
++	px = in;
++	for (i = 0; i < in_size / 2; i++)
++		px[i] = (i % ICP_SELFTEST_W) * 1023 / ICP_SELFTEST_W;
++	if (icp_selftest_in_file && *icp_selftest_in_file) {
++		const struct firmware *fw;
++
++		ret = request_firmware(&fw, icp_selftest_in_file, icp->dev);
++		if (ret) {
++			dev_err(icp->dev, "selftest: input file %s: %d\n",
++				icp_selftest_in_file, ret);
++			goto out;
++		}
++		memcpy(in, fw->data, min(fw->size, in_size));
++		dev_info(icp->dev, "selftest: input from %s (%zu of %zu bytes)\n",
++			 icp_selftest_in_file, fw->size,
++			 (size_t)ICP_SELFTEST_W * 2 * ICP_SELFTEST_H);
++		release_firmware(fw);
++	}
++	memset(out, 0xa5, out_size);
++	memset(cdm, 0, cdm_size);
++
++	memset(iq, 0, HFI_BPS_IQ_SETTINGS_SIZE);
++	icp_selftest_apply(iq, HFI_BPS_IQ_SETTINGS_SIZE, icp_selftest_iq_patch,
++			   icp_selftest_iq_patch_num);
++	memset(prog, 0, 8 + 4 * 24);
++	if (icp_selftest_regs_num >= 2) {
++		u32 regs_iova, n = icp_selftest_regs_num / 2, len = 4 + 8 * n;
++		u32 *cmd = icp_hfi_shmem(&icp->hfi, ICP_SELFTEST_SHM_REGS, len, &regs_iova);
++
++		if (!cmd)
++			goto out;
++		/* CDM REG_RANDOM: header, then (offset, value) pairs */
++		cmd[0] = (4 << 24) | n;
++		for (i = 0; i < n; i++) {
++			cmd[1 + 2 * i] = icp_selftest_regs[2 * i];
++			cmd[2 + 2 * i] = icp_selftest_regs[2 * i + 1];
++		}
++		icp_selftest_add_prog(prog, regs_iova, len, icp_selftest_prog_type);
++		dev_info(icp->dev, "selftest: register program of %u writes, type %u, at %#x\n",
++			 n, icp_selftest_prog_type, regs_iova);
++	}
++	if (icp_selftest_glut_file && *icp_selftest_glut_file) {
++		const struct firmware *fw;
++		u32 lut_iova, cmd_iova, k;
++		void *lut;
++		u32 *cmd;
++
++		lut = icp_hfi_shmem(&icp->hfi, ICP_SELFTEST_SHM_GLUT, ICP_SELFTEST_GLUT_SIZE, &lut_iova);
++		cmd = icp_hfi_shmem(&icp->hfi, ICP_SELFTEST_SHM_GLUT + ICP_SELFTEST_GLUT_SIZE,
++				    3 * 12, &cmd_iova);
++		ret = request_firmware(&fw, icp_selftest_glut_file, icp->dev);
++		if (ret || !lut || !cmd || fw->size != ICP_SELFTEST_GLUT_SIZE) {
++			dev_err(icp->dev, "selftest: gamma file %s: %d\n",
++				icp_selftest_glut_file, ret ?: -EINVAL);
++			if (!ret)
++				release_firmware(fw);
++			goto out;
++		}
++		memcpy(lut, fw->data, fw->size);
++		release_firmware(fw);
++		/* CDM DMI: length - 1 and opcode, data address, selector and DMI register */
++		for (k = 0; k < 3; k++) {
++			cmd[3 * k] = (1 << 24) | (ICP_BPS_GLUT_TABLE - 1);
++			cmd[3 * k + 1] = lut_iova + k * ICP_BPS_GLUT_TABLE;
++			cmd[3 * k + 2] = ((k + 1) << 24) | ICP_BPS_GLUT_DMI_ADDR;
++		}
++		icp_selftest_add_prog(prog, cmd_iova, 3 * 12, icp_selftest_glut_type);
++		dev_info(icp->dev, "selftest: gamma tables from %s, program type %u\n",
++			 icp_selftest_glut_file, icp_selftest_glut_type);
++	}
++	icp_selftest_striping(sl, ICP_SELFTEST_W, ICP_SELFTEST_H);
++	if (icp_selftest_sl_file && *icp_selftest_sl_file) {
++		const struct firmware *fw;
++
++		ret = request_firmware(&fw, icp_selftest_sl_file, icp->dev);
++		if (ret || fw->size > ICP_SELFTEST_SL_SIZE) {
++			dev_err(icp->dev, "selftest: striping file %s: %d\n",
++				icp_selftest_sl_file, ret ?: -EFBIG);
++			if (!ret)
++				release_firmware(fw);
++			goto out;
++		}
++		memset(sl, 0, ICP_SELFTEST_SL_SIZE);
++		memcpy(sl, fw->data, fw->size);
++		dev_info(icp->dev, "selftest: striping from %s (%zu bytes, %u stripes)\n",
++			 icp_selftest_sl_file, fw->size, *(u16 *)sl);
++		release_firmware(fw);
++		icp_selftest_apply((u32 *)sl, ICP_SELFTEST_SL_SIZE, icp_selftest_sl_patch,
++				   icp_selftest_sl_patch_num);
++	}
++
++	memset(frame, 0, sizeof(*frame));
++	frame->max_num_cores = 1;
++	frame->cdm_buffer_addr = lower_32_bits(cdm_dma);
++	frame->cdm_buffer_size = cdm_size;
++	frame->iq_settings_addr = iq_iova;
++	frame->cdm_program_array_addr = prog_iova;
++	frame->striping_lib_out_addr = sl_iova;
++	frame->request_id = 1;
++	frame->num_frame_sets = 1;
++	frame->frame_sets[0][HFI_BPS_INPUT_IMAGE].buf_ptr[0] = lower_32_bits(in_dma);
++	frame->frame_sets[0][HFI_BPS_OUTPUT_IMAGE_FULL].buf_ptr[0] = lower_32_bits(out_dma);
++	frame->frame_sets[0][HFI_BPS_OUTPUT_IMAGE_FULL].buf_ptr[1] =
++		lower_32_bits(out_dma) + y_size;
++	icp_selftest_apply((u32 *)frame, sizeof(*frame), icp_selftest_frame_patch,
++			   icp_selftest_frame_patch_num);
++
++	dev_info(icp->dev, "selftest: BPS frame: in %pad out %pad cdm %pad (%u bytes)\n",
++		 &in_dma, &out_dma, &cdm_dma, cdm_size);
++
++	ret = icp_hfi_async_indirect(&icp->hfi, HFI_IPEBPS_CMD_OPCODE_BPS_FRAME_PROCESS,
++				     ctx, handle, frame_iova, reply, 5000);
++
++	/* let the debug queue drain before reading the buffers */
++	msleep(100);
++	icp_hfi_flush_debug_queue(&icp->hfi);
++
++	for (i = 0; i < cdm_size; i++)
++		if (((u8 *)cdm)[i])
++			changed++;
++	dev_info(icp->dev, "selftest: %zu of %u CDM buffer bytes written by the firmware\n",
++		 changed, cdm_size);
++	/* only the 16 byte lines holding something: the firmware spreads them */
++	for (i = 0; i < cdm_size; i += 16) {
++		u32 *w = cdm + i;
++
++		if (w[0] | w[1] | w[2] | w[3])
++			dev_info(icp->dev, "selftest: cdm %05zx: %08x %08x %08x %08x\n",
++				 i, w[0], w[1], w[2], w[3]);
++	}
++
++	changed = 0;
++	for (i = 0; i < out_size; i++)
++		if (((u8 *)out)[i] != 0xa5)
++			changed++;
++	dev_info(icp->dev, "selftest: BPS frame process: %d (fw rc 0x%x), %zu of %zu output bytes written\n",
++		 ret, reply[0], changed, out_size);
++	icp_selftest_plane(icp, "Y", out, ICP_SELFTEST_W, ICP_SELFTEST_H + ICP_SELFTEST_PAD);
++	icp_selftest_plane(icp, "UV", out + y_size, ICP_SELFTEST_W,
++			   ICP_SELFTEST_H / 2 + ICP_SELFTEST_PAD);
++	dev_info(icp->dev, "selftest: output Y %*ph, UV %*ph\n", 8, out,
++		 8, out + y_size);
++	icp_selftest_keep(icp, out, out + y_size);
++out:
++	if (cdm)
++		dma_free_coherent(icp->dev, cdm_size, cdm, cdm_dma);
++	if (out)
++		dma_free_coherent(icp->dev, out_size, out, out_dma);
++	if (in)
++		dma_free_coherent(icp->dev, in_size, in, in_dma);
++}
++
++/*
++ * Create a firmware session per engine, describe a 1920x1080 input and
++ * output to it, then destroy it. The results go to the log.
++ */
++static void icp_run_selftest(struct camss_icp *icp)
++{
++	static const struct {
++		u32 type;
++		const char *name;
++		u32 size;
++	} engines[] = {
++		{ HFI_DEV_TYPE_BPS, "BPS", sizeof(struct hfi_bps_config_io) },
++		{ HFI_DEV_TYPE_IPE, "IPE", sizeof(struct hfi_ipe_config_io) },
++	};
++	u64 ctx = (u64)(uintptr_t)icp;
++	u32 handle, reply[3], size;
++	u32 *cfg;
++	int i, ret;
++
++	cfg = kzalloc(ICP_SELFTEST_MAX_BYTES, GFP_KERNEL);
++	if (!cfg)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(engines); i++) {
++		bool is_bps = engines[i].type == HFI_DEV_TYPE_BPS;
++
++		if (!(icp_selftest_engines & BIT(i)))
++			continue;
++
++		size = engines[i].size;
++		if (icp_selftest_desc_size % 4 ||
++		    icp_selftest_layout_off + 16 > icp_selftest_desc_size) {
++			dev_err(icp->dev, "selftest: bad description size\n");
++			break;
++		}
++
++		memset(cfg, 0, ICP_SELFTEST_MAX_BYTES);
++		if (is_bps) {
++			icp_selftest_image(cfg, HFI_BPS_INPUT_IMAGE,
++					   icp_selftest_bps_in, icp_selftest_w, icp_selftest_h);
++			icp_selftest_image(cfg, HFI_BPS_OUTPUT_IMAGE_FULL,
++					   icp_selftest_bps_out, icp_selftest_w, icp_selftest_h);
++		} else {
++			icp_selftest_image(cfg, HFI_IPE_INPUT_IMAGE_FULL,
++					   icp_selftest_ipe_fmt, 1920, 1080);
++			icp_selftest_image(cfg, HFI_IPE_OUTPUT_IMAGE_DISPLAY,
++					   icp_selftest_ipe_fmt, 1920, 1080);
++		}
++
++		icp_selftest_apply(cfg, size, icp_selftest_patch,
++				   icp_selftest_patch_num);
++
++		handle = 0;
++		ret = icp_hfi_create_handle(&icp->hfi, engines[i].type, ctx,
++					    &handle, 1000);
++		dev_info(icp->dev, "selftest: %s create handle: %d (handle 0x%x)\n",
++			 engines[i].name, ret, handle);
++		if (ret)
++			continue;
++
++		memset(reply, 0, sizeof(reply));
++		ret = icp_hfi_config_io(&icp->hfi, engines[i].type, ctx, handle,
++					cfg, size, reply, 5000);
++		dev_info(icp->dev, "selftest: %s config io: %d (fw rc 0x%x, sizes %u and %u bytes)\n",
++			 engines[i].name, ret, reply[0], reply[1], reply[2]);
++
++		if (!ret && is_bps && icp_selftest_frame)
++			icp_selftest_bps_frame(icp, ctx, handle, reply[1]);
++
++		ret = icp_hfi_destroy_handle(&icp->hfi, engines[i].type, ctx,
++					     handle, 1000);
++		dev_info(icp->dev, "selftest: %s destroy handle: %d\n",
++			 engines[i].name, ret);
++	}
++
++	kfree(cfg);
++}
++
++static int camss_icp_probe(struct platform_device *pdev)
++{
++	struct dev_pm_domain_attach_data pd_data = { .pd_flags = PD_FLAG_DEV_LINK_ON };
++	const struct camss_icp_resources *icp_res;
++	struct camss_icp *icp;
++	int ret, i;
++
++	icp_res = of_device_get_match_data(&pdev->dev);
++	if (!icp_res)
++		return -EINVAL;
++
++	icp = devm_kzalloc(&pdev->dev, sizeof(*icp), GFP_KERNEL);
++	if (!icp)
++		return -ENOMEM;
++
++	icp->dev = &pdev->dev;
++	icp->icp_res = icp_res;
++	icp->hfi.res = &icp_res->hfi_res;
++	icp->hfi.ops = &hfi_ops;
++	icp->hfi.dev = icp->dev;
++	icp->hfi.priv = icp;
++
++	platform_set_drvdata(pdev, icp);
++
++	icp->csr_base = devm_platform_ioremap_resource_byname(pdev, "csr");
++	if (IS_ERR(icp->csr_base))
++		return PTR_ERR(icp->csr_base);
++
++	icp->cirq_base = devm_platform_ioremap_resource_byname(pdev, "cirq");
++	if (IS_ERR(icp->cirq_base))
++		return PTR_ERR(icp->cirq_base);
++
++	icp->irq = platform_get_irq(pdev, 0);
++	if (icp->irq < 0)
++		return icp->irq;
++
++	/* Reserved memory for HFI */
++	ret = of_reserved_mem_device_init_by_idx(&pdev->dev, pdev->dev.of_node, 1);
++	if (ret && ret != -ENODEV) {
++		dev_err(&pdev->dev, "Failed to init reserved memory: %d\n", ret);
++		return ret;
++	}
++
++	ret = dev_pm_domain_attach_list(&pdev->dev, &pd_data, &icp->pd_list);
++	if (ret < 0 && ret != -EEXIST) {
++		dev_err(&pdev->dev, "Failed to attach power domains: %d\n", ret);
++		return ret;
++	}
++
++	for (i = 0; i < icp_res->clk_num; i++) {
++		dev_info(&pdev->dev, "clk=%s\n", icp_res->clk_names[i]);
++		icp->clks[i].id = icp_res->clk_names[i];
++	}
++
++	ret = devm_clk_bulk_get(&pdev->dev, icp_res->clk_num, icp->clks);
++	if (ret) {
++		dev_err(&pdev->dev, "Failed to get clocks: %d\n", ret);
++		goto err_pd;
++	}
++
++	for (i = 0; i < icp_res->noc_num; i++) {
++		icp->icc_path[i] = devm_of_icc_get(&pdev->dev, icp_res->noc_names[i]);
++		if (IS_ERR(icp->icc_path[i])) {
++			if (PTR_ERR(icp->icc_path[i]) != -ENODATA) {
++				ret = PTR_ERR(icp->icc_path[i]);
++				goto err_pd;
++			}
++			icp->icc_path[i] = NULL;
++		}
++	};
++
++	ret = devm_request_threaded_irq(&pdev->dev, icp->irq, camss_icp_isr,
++					camss_icp_isr_thread,
++					IRQF_TRIGGER_RISING | IRQF_ONESHOT,
++					"camss-icp", icp);
++	if (ret) {
++		dev_err(&pdev->dev, "Failed to request IRQ: %d\n", ret);
++		goto err_pd;
++	}
++
++	pm_runtime_enable(&pdev->dev);
++
++	ret = icp_boot(icp);
++	if (ret)
++		goto err_rpm;
++
++	ret = icp_hfi_core_init(&icp->hfi);
++	if (ret)
++		goto err_rpm;
++
++	if (icp_fw_debug) {
++		ret = icp_hfi_set_debug(&icp->hfi, icp_fw_debug);
++		dev_info(icp->dev, "firmware log levels 0x%x: %d\n", icp_fw_debug, ret);
++		msleep(20);
++	}
++
++	if (icp_fw_dump >= 0) {
++		ret = icp_hfi_set_fw_dump(&icp->hfi, icp_fw_dump);
++		dev_info(icp->dev, "firmware dump level %d: %d\n", icp_fw_dump, ret);
++		msleep(20);
++	}
++
++	if (icp_selftest)
++		icp_run_selftest(icp);
++
++	if (icp_m2m) {
++		icp->bps = camss_bps_register(icp->dev, &icp->hfi);
++		if (IS_ERR(icp->bps)) {
++			dev_err(icp->dev, "BPS video device: %ld\n", PTR_ERR(icp->bps));
++			icp->bps = NULL;
++		}
++	}
++
++	return 0;
++
++err_rpm:
++	pm_runtime_disable(&pdev->dev);
++err_pd:
++	if (icp->pd_list)
++		dev_pm_domain_detach_list(icp->pd_list);
++
++	return ret;
++}
++
++static void camss_icp_remove(struct platform_device *pdev)
++{
++	struct camss_icp *icp = platform_get_drvdata(pdev);
++	const struct camss_icp_resources *icp_res;
++	int i;
++
++	camss_bps_unregister(icp->bps);
++
++	debugfs_remove_recursive(icp_debugfs);
++	icp_debugfs = NULL;
++	kvfree(icp_out_blob.data);
++	icp_out_blob.data = NULL;
++
++	icp_res = icp->icp_res;
++	icp->hfi.ready = false;
++	writel(0, icp->cirq_base + CIRQ_OB_MASK);
++	qcom_scm_pas_shutdown(icp_res->pas_id);
++	writel(ICP_INIT_REQUEST_RESET, icp->csr_base + HFI_REG_HOST_ICP_INIT_REQ);
++
++	icp_hfi_deinit_queues(&icp->hfi);
++
++	for (i = 0; i < icp_res->noc_num; i++) {
++		if (icp->icc_path[i])
++			icc_set_bw(icp->icc_path[i], 0, 0);
++	}
++	clk_bulk_disable_unprepare(icp_res->clk_num, icp->clks);
++
++	pm_runtime_put_sync(&pdev->dev);
++	pm_runtime_disable(&pdev->dev);
++
++	if (icp->pd_list)
++		dev_pm_domain_detach_list(icp->pd_list);
++}
++
++static const char * const x1e80100_clk_names [] = {
++	"ahb", "core", "debug_xo",
++	"gcc_hf_axi", "gcc_sf_axi",
++	"cpas_ahb", "core_ahb", "cpas_fast_ahb",
++	"camnoc_axi_rt", "camnoc_axi_nrt",
++	"bps_ahb", "bps_fast_ahb", "bps", "cpas_bps",
++	"ipe_ahb", "ipe_nps_fast_ahb", "ipe_pps_fast_ahb",
++	"ipe_nps", "ipe_pps", "cpas_ipe",
++};
++
++static const char * const x1e80100_noc_names [] = {
++	"ahb",
++	"hf_0",
++	"sf_0",
++	"sf_icp"
++};
++
++struct camss_icp_resources x1e80100_icp_res = {
++	.pas_id = 33,
++	.cirq_ob_status = 0x04,
++	.cirq_ob_clear = 0x08,
++	.cirq_icp2host = BIT(0),
++	.cirq_wdt_bite = BIT(6),
++	.clk_names = x1e80100_clk_names,
++	.clk_num = ARRAY_SIZE(x1e80100_clk_names),
++	.noc_names = x1e80100_noc_names,
++	.noc_num = ARRAY_SIZE(x1e80100_noc_names),
++	.hfi_res = {
++		.shmem_size = SZ_1M,	 // change to 0x0FC00000 per downstream ?
++		.qdss_size = SZ_1M,
++		.fwuncached_size = 7 * SZ_1M,
++		/*
++		 * Carve sub-regions from FwUncached:
++		 * Over-allocate as CamX does for now.
++		 *   +0x000000: SecHeap (1MB)
++		 *   +0x100000: QTBL (1MB)
++		 *   +0x200000: CMD_Q (1MB)
++		 *   +0x300000: MSG_Q (1MB)
++		 *   +0x400000: DBG_Q (1MB)
++		 *   +0x500000: SFR (1MB alloc 4KB used)
++		 */
++		.secheap_size = SZ_1M,
++		.q_tbl_size = SZ_1M,
++		.qdata_size[HFI_Q_CMD_TYPE] = SZ_1M,
++		.qdata_size[HFI_Q_MSG_TYPE] = SZ_1M,
++		.qdata_size[HFI_Q_DBG_TYPE] = SZ_1M,
++		.sfr_size = SZ_1M,
++	},
++};
++
++static const char * const sm8475_clk_names [] = {
++	"ahb", "core", "debug_xo",
++	"gcc_hf_axi", "gcc_sf_axi",
++	"cpas_ahb", "core_ahb", "cpas_fast_ahb",
++	"camnoc_axi",
++	"bps_ahb", "bps_fast_ahb", "bps", "cpas_bps",
++	"ipe_ahb", "ipe_nps_fast_ahb", "ipe_pps_fast_ahb",
++	"ipe_nps", "ipe_pps", "cpas_ipe",
++};
++
++struct camss_icp_resources sm8475_icp_res = {
++	.pas_id = 33,	/* CAM_FW_PAS_ID in the downstream camera-kernel */
++	/* lx7_reg.h of the downstream camera-kernel */
++	.cirq_ob_status = 0x0c,
++	.cirq_ob_clear = 0x04,
++	.cirq_ob_irq_cmd = 0x10,
++	.cirq_icp2host = BIT(2),
++	.cirq_wdt_bite = BIT(4),
++	.clk_names = sm8475_clk_names,
++	.clk_num = ARRAY_SIZE(sm8475_clk_names),
++	.noc_names = x1e80100_noc_names,
++	.noc_num = ARRAY_SIZE(x1e80100_noc_names),
++	.hfi_res = {
++		.shmem_size = SZ_1M,
++		.qdss_size = SZ_1M,
++		.fwuncached_size = 7 * SZ_1M,
++		.secheap_size = SZ_1M,
++		.q_tbl_size = SZ_1M,
++		.qdata_size[HFI_Q_CMD_TYPE] = SZ_1M,
++		.qdata_size[HFI_Q_MSG_TYPE] = SZ_1M,
++		.qdata_size[HFI_Q_DBG_TYPE] = SZ_1M,
++		.sfr_size = SZ_1M,
++	},
++};
++
++static const struct of_device_id camss_icp_of_match[] = {
++	{ .compatible = "qcom,x1e80100-camss-icp", .data = &x1e80100_icp_res},
++	{ .compatible = "qcom,sm8475-camss-icp", .data = &sm8475_icp_res},
++	{ }
++};
++MODULE_DEVICE_TABLE(of, camss_icp_of_match);
++
++static struct platform_driver camss_icp_driver = {
++	.probe = camss_icp_probe,
++	.remove = camss_icp_remove,
++	.driver = {
++		.name = "camss-icp",
++		.of_match_table = camss_icp_of_match,
++	},
++};
++
++module_platform_driver(camss_icp_driver);
++
++MODULE_DESCRIPTION("Qualcomm ICP driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/qcom/camss/camss-icp.h b/drivers/media/platform/qcom/camss/camss-icp.h
+new file mode 100644
+index 000000000..e33c6c61b
+--- /dev/null
++++ b/drivers/media/platform/qcom/camss/camss-icp.h
+@@ -0,0 +1,63 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * ICP provides HFI interface used by IPE and BPS V4L2 m2m drivers.
++ *
++ * Copyright (c) 2026 Bryan O'Donoghue.
++ */
++#ifndef __CAMSS_ICP_H__
++#define __CAMSS_ICP_H__
++
++#include <linux/completion.h>
++#include <linux/device.h>
++#include <linux/types.h>
++
++#include "camss-icp-hfi.h"
++
++struct icp_device;
++
++/*
++ * ICP Context
++ *
++ * Represents a processing session with firmware.
++ * Created per-stream in IPE/BPS V4L2 driver.
++ */
++struct icp_context {
++	u32 id;
++	u32 dev_type;
++	u32 fw_handle;
++	struct completion done;
++	int result;
++	void *priv;
++	void (*callback)(struct icp_context *ctx, int status);
++};
++
++/*
++ * UBWC Configuration
++ */
++struct icp_ubwc_cfg {
++	u32 fetch_cfg;
++	u32 write_cfg;
++};
++
++/*
++ * Frame Processing Descriptor
++ */
++struct icp_frame_request {
++	dma_addr_t input_iova;
++	u32 input_size;
++	dma_addr_t output_iova;
++	u32 output_size;
++	dma_addr_t cmdbufs_iova;
++	u32 cmdbufs_size;
++	void *priv;
++};
++
++struct icp_hfi *icp_hfi_get(struct device *dev);
++void icp_hfi_put(struct icp_hfi *hfi);
++
++/* BPS V4L2 memory to memory device, on top of the HFI session API */
++struct camss_bps;
++struct camss_bps *camss_bps_register(struct device *dev, struct icp_hfi *hfi);
++void camss_bps_unregister(struct camss_bps *bps);
++
++#endif /* __CAMSS_ICP_H__ */
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index a95d4b298..3b44d001c 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -16,6 +16,7 @@
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/of_graph.h>
++#include <linux/of_platform.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_clock.h>
+@@ -5742,6 +5743,16 @@ static int camss_init_pm_clks(struct camss *camss)
+ 	return 0;
+ }
+ 
++/*
++ * Match table for child nodes that camss.c registers as platform devices.
++ * This includes existing nodes (csiphy, csid, vfe) plus the new ICP node.
++ */
++static const struct of_device_id camss_child_match[] = {
++	{ .compatible = "qcom,x1e80100-camss-icp" },
++	{ .compatible = "qcom,sm8475-camss-icp" },
++	{ }
++};
++
+ /*
+  * camss_probe - Probe CAMSS platform device
+  * @pdev: Pointer to CAMSS platform device
+@@ -5836,6 +5847,23 @@ static int camss_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err_v4l2_device_unregister;
+ 
++	/*
++	 * Register child nodes as platform devices.
++	 *
++	 * This includes:
++	 * - Existing: csiphy, csid, vfe
++	 * - New: icp
++	 *
++	 * Note: IPE and BPS are NOT registered here. They are siblings
++	 * of ICP in the device tree, but are registered by the ICP
++	 * driver since ICP needs to probe first to provide HFI.
++	 */
++	ret = of_platform_populate(dev->of_node, camss_child_match, NULL, dev);
++	if (ret) {
++		dev_err(dev, "Failed to populate child devices: %d\n", ret);
++		goto err_of_platform_depopulate;
++	}
++
+ 	ret = camss_parse_ports(camss);
+ 	if (ret < 0)
+ 		goto err_v4l2_device_unregister;
+@@ -5872,6 +5900,8 @@ static int camss_probe(struct platform_device *pdev)
+ 	v4l2_device_unregister(&camss->v4l2_dev);
+ 	v4l2_async_nf_cleanup(&camss->notifier);
+ 	pm_runtime_disable(dev);
++err_of_platform_depopulate:
++	of_platform_depopulate(&pdev->dev);
+ err_media_device_cleanup:
+ 	media_device_cleanup(&camss->media_dev);
+ err_genpd_cleanup:

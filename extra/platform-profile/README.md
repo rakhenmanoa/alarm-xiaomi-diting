@@ -33,7 +33,7 @@ environ 40 mA (156 → 114 mA).
 
 Dans l'arbre de `docs/modules-sur-le-telephone.md`, avec les patches 0931 à 0933 appliqués :
 
-    cd ~/linux-7.2.10
+    cd ~/linux-7.4
     scripts/config --module ACPI_PLATFORM_PROFILE --module QCOM_DITING_PLATFORM_PROFILE
     make LOCALVERSION= olddefconfig
     make LOCALVERSION= KBUILD_MODPOST_WARN=1 drivers/acpi/platform_profile.ko drivers/soc/qcom/diting-platform-profile.ko

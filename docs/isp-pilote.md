@@ -92,7 +92,7 @@ v4l2-ctl -d /dev/videoN --set-fmt-video-out=width=1920,height=1080,pixelformat=p
 ```
 
 Sur le téléphone, le module se compile hors de l'arbre avec
-`make KDIR=~/linux-7.2.10 KBUILD_MODPOST_WARN=1` (pas de `Module.symvers` dans l'arbre) et
+`make KDIR=~/linux-7.4 KBUILD_MODPOST_WARN=1` (pas de `Module.symvers` dans l'arbre) et
 demande `modprobe -a v4l2-mem2mem videobuf2-dma-contig` avant `insmod`. Pour regarder la
 sortie : `ffmpeg -f rawvideo -pix_fmt nv12 -s 1920x1080 -i sortie.nv12 -frames:v 1 sortie.png`
 (le message sur un paquet trop court vient des 16 lignes de réserve, sans conséquence).

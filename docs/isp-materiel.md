@@ -95,9 +95,10 @@ version d'API `0x23200ba`). Aucune image n'est encore traitée : il n'y a ni BPS
 - `0934` : pilote ICP de la RFC complété par `camss-icp-hfi.c` (écrit à partir du `hfi.c`
   Android) et cas `qcom,sm8475-camss-icp`. Option `VIDEO_QCOM_CAMSS_HARD_ISP`, module
   `qcom-camss-icp`. Le paramètre `icp_stage=1..5` arrête le démarrage à une étape donnée.
-- `0935` : nœud `icp@ac01000` dans `sm8475.dtsi`, **désactivé** par défaut.
+- `0935` : nœud `icp@ac01000` dans `sm8475.dtsi`, désactivé par défaut ; `0939` l'active dans
+  le DTS du diting (`linux-diting` 7.4-8 et suivants).
 - `extra/camss-icp/` : compiler le module seul, et `faire-overlay.py` pour ajouter le nœud
-  au `.dtb` en cours sans recompiler le noyau.
+  au `.dtb` en cours sans recompiler le noyau (inutile depuis `0939`).
 
 Ce qui était faux dans la première version et faisait redémarrer le téléphone à la demande
 d'initialisation (les deux points ont été corrigés ensemble, on ne sait pas lequel suffit) :
@@ -560,10 +561,13 @@ Plus de réveil ni de variable à la main :
   en plus). `LIBCAMERA_QCOM_BPS=0` coupe le BPS.
 - `extra/camss-icp/camera-icp.service` : au démarrage, capture brute de 5 images du HP1 avec
   `cam` (réveil du sous-système caméra), puis `modprobe qcom-camss-icp`. Installation :
-  `sudo install -Dm644 extra/camss-icp/qcom-camss-icp.ko /usr/lib/modules/$(uname -r)/extra/qcom-camss-icp.ko`,
-  `sudo depmod -a`, `sudo install -Dm644 extra/camss-icp/camera-icp.service /etc/systemd/system/camera-icp.service`,
-  `sudo systemctl enable camera-icp.service`. Le module est à recompiler et réinstaller après
-  chaque mise à jour du noyau (`make extraire && make` dans `extra/camss-icp`).
+  `sudo install -Dm644 extra/camss-icp/camera-icp.service /etc/systemd/system/camera-icp.service`,
+  `sudo systemctl enable camera-icp.service`.
+- depuis `linux-diting` 7.4-8, le paquet fournit le module, active le nœud (`0939`) et bloque le
+  chargement automatique (`/usr/lib/modprobe.d/linux-diting-icp.conf`) : rien à refaire après une mise
+  à jour du noyau. Un ancien `qcom-camss-icp.ko` dans `extra/` ou `updates/` est à retirer.
+- essayé sur la 7.4 le 23 déc. 2026 (nœud activé à la main) : 5 images brutes, `HFI ready`, BPS sur
+  `/dev/video18`. Restent trois `i2c-qcom-cci … timeout` après la capture, cause inconnue.
 
 ### OIS de la caméra principale : autonome (28 nov. 2026)
 

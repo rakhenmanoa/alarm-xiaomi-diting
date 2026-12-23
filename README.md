@@ -4,7 +4,7 @@ Arch Linux ARM (aarch64) avec **Plasma Mobile** pour le Xiaomi 12T Pro / Redmi K
 (`diting`, Snapdragon 8+ Gen 1, SM8475).
 
 Tout le travail matériel vient de [royka1/diting-ubuntu](https://github.com/royka1/diting-ubuntu) :
-noyau mainline 7.2.10 et ses 96 patches, DTB, extraction du firmware, audio, appels, modem, capteurs.
+noyau mainline (7.4 ici, portage dans `pkgbuilds/linux-diting/ports/`) et ses 96 patches, DTB, extraction du firmware, audio, appels, modem, capteurs.
 Ce dépôt le réutilise tel quel, épinglé au commit `c68ff47`, et remplace la couche Ubuntu par :
 
 - des **PKGBUILD** ;
@@ -45,7 +45,7 @@ tr ' ' '\n' < /proc/cmdline | grep dsi_display
   paquet DSI** (`msm.dsc_slice_per_pkt=2`, patch `0902`, réglé par `diting-device`). Sans ce
   dernier réglage, la moitié gauche de l'écran est brouillée.
 - Le patch `0900` **remplace** le tactile ST par le Goodix dans le DTB. Sur une unité à tactile ST,
-  retirez ce patch du PKGBUILD de `linux-diting`.
+  ajoutez son nom à `pkgbuilds/linux-diting/ports/<version>/skip`.
 - Réglages DSC modifiables sans recompiler, pour une nouvelle variante :
   `options panel_xiaomi_l12_36_02_0b dsc_rc=… dsc_fl=…` dans `/etc/modprobe.d/` (voir le patch `0901`).
 
@@ -63,6 +63,8 @@ caméra, bureau) est dans **[docs/contenu.md](docs/contenu.md)**.
 
 - `sudo pacman -Syu` met à jour Arch.
 - Les paquets `*-diting` restent dans le dépôt local `/var/lib/diting-repo`.
+- Le noyau est compilé par GitHub Actions, et chaque lundi une nouvelle version stable est essayée :
+  voir [docs/noyau.md](docs/noyau.md) (installation, vérifications, retour en arrière).
 - Après une mise à jour du noyau ou de l'initramfs : `sudo mkinitcpio -P`, puis
   `sudo diting-install-bootimg`, qui écrit les images sur le slot actif après confirmation.
 - Si ALARM passe à libcamera 0.8+, pacman signalera un conflit avec `libcamera-diting`.

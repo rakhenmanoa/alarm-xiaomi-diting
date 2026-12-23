@@ -26,13 +26,7 @@ jobs:
       - name: Nouvelle version ?
         id: c
         run: |
-          # tant que le portage 7.4 n'est pas fusionné dans main, on part de sa branche
-          if [ -f pkgbuilds/linux-diting/apply-series.sh ]; then
-            ref=$GITHUB_REF_NAME
-          else
-            ref=linux-7.4
-            git checkout -q "origin/$ref"
-          fi
+          ref=$GITHUB_REF_NAME
           base=$(DITING_KVER= bash -c '. pkgbuilds/linux-diting/PKGBUILD; echo "$_kver"')
           last=$(curl -fsSL https://www.kernel.org/releases.json | jq -r '
             .releases[]

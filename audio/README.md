@@ -214,13 +214,13 @@ téléphone**, une commande à la fois.
 
 ### a. Préparer l'arbre noyau (une seule fois)
 
-Si `~/linux-7.2.10` existe déjà (préparé pour l'écran ou les caméras), passez directement à **b**.
+Si `~/linux-7.4` existe déjà (préparé pour l'écran ou les caméras), passez directement à **b**.
 
 ```sh
 sudo pacman -S --needed base-devel bc git
 ```
 ```sh
-git clone --depth 1 --branch v7.2.10 https://github.com/gregkh/linux ~/linux-7.2.10
+git clone --depth 1 --branch v7.4 https://github.com/gregkh/linux ~/linux-7.4
 ```
 ```sh
 git clone https://github.com/royka1/diting-ubuntu ~/diting-ubuntu
@@ -229,10 +229,10 @@ git clone https://github.com/royka1/diting-ubuntu ~/diting-ubuntu
 git -C ~/diting-ubuntu checkout c68ff47db94792fb5fd608e98d1ae489c2e592b1
 ```
 ```sh
-cd ~/linux-7.2.10
+cd ~/linux-7.4
 ```
 ```sh
-for p in ~/diting-ubuntu/kernel/patches/*.patch ~/alarm-xiaomi-diting/pkgbuilds/linux-diting/09*.patch; do patch -Np1 -s < "$p" || echo "ÉCHEC $p"; done
+~/alarm-xiaomi-diting/pkgbuilds/linux-diting/apply-series.sh . ~/diting-ubuntu/kernel/patches
 ```
 ```sh
 cp /usr/share/doc/linux-diting/config .config
@@ -251,11 +251,9 @@ make -s LOCALVERSION= kernelrelease; uname -r
 
 ### b. Modifier
 
-Fichiers dans `~/linux-7.2.10/sound/soc/qcom/` et `qdsp6/`. Après l'étape a, ils sont identiques à
-ceux de `audio/pilote/`. Pour partir d'une copie modifiée, recopiez-la au même chemin, par exemple :
-```sh
-cp ~/alarm-xiaomi-diting/audio/pilote/sound/soc/qcom/sc8280xp.c sound/soc/qcom/
-```
+Fichiers dans `~/linux-7.4/sound/soc/qcom/` et `qdsp6/`. Les copies de
+`audio/pilote/` datent de la 7.2.10 : ne les recopiez pas dans un arbre 7.4, dont les patches audio
+`0023`, `0046` et `0047` ont été portés.
 
 ### c. Compiler
 ```sh

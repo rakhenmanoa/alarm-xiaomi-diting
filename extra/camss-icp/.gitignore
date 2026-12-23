@@ -5,3 +5,4 @@ camss-icp*.[ch]
 .*.cmd
 Module.symvers
 modules.order
+camss-bps.c

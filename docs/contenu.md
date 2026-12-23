@@ -7,7 +7,7 @@ Retour au [README principal](../README.md).
 
 | Domaine | Composants |
 |---|---|
-| Noyau | `linux-diting` 7.2.10 + patches diting-ubuntu, Image non compressée, DTB avec ids ABL |
+| Noyau | `linux-diting` 7.4 + patches diting-ubuntu portés + patches `09xx`, Image non compressée, DTB avec ids ABL ; compilé par GitHub Actions, voir [noyau.md](noyau.md) |
 | Démarrage | mkinitcpio minimal ; hook `/usr/lib/initcpio/post/diting-bootimg` → `/boot/diting/{boot,vendor_boot}.img` |
 | Firmware | `firmware-xiaomi-diting` (le vôtre) + `linux-firmware-qcom`/`-atheros` |
 | GPU | Mesa freedreno / Turnip |

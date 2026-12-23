@@ -389,6 +389,12 @@ la configuration du noyau installé. Si vous avez déjà préparé l'arbre patch
 [screen/README.md](../screen/README.md) (section 6), il convient aussi : passez directement à l'étape b.
 Tout se fait **sur le téléphone**, une commande à la fois.
 
+> **Avec le noyau 7.4** : la copie de `pilote/` date de la 7.2.10 et n'a pas été essayée contre la 7.4.
+> Préparez plutôt l'arbre patché de [docs/modules-sur-le-telephone.md](../docs/modules-sur-le-telephone.md),
+> modifiez `drivers/net/ipa/` dedans, puis compilez avec
+> `make LOCALVERSION= KBUILD_MODPOST_WARN=1 drivers/net/ipa/ipa.ko`. Les étapes ci-dessous valent
+> pour la 7.2.10.
+
 Vérifié le 2026-10-31 en compilation croisée (GCC 13, configuration `defconfig` + `diting.config`) :
 `ipa.ko` avec `vermagic=7.2.10-diting`, alias `qcom,sm8450-ipa` et données v5.1.
 

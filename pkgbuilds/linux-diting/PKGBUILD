@@ -1,95 +1,28 @@
-# Noyau Linux stable + série de patches diting de royka1/diting-ubuntu
+# Noyau Linux stable + série de patches diting de royka1/diting-ubuntu (apply-series.sh)
 # Construit en croisé sur un hôte x86_64 (scripts/20-construire-paquets.sh)
 # ou nativement sur aarch64.
 
 pkgbase=linux-diting
 pkgname=linux-diting
-_kver=7.2.10
+# DITING_KVER : essayer un autre noyau (utilisé par la veille hebdomadaire)
+_kver="${DITING_KVER:-7.4}"
 _ditingcommit=c68ff47db94792fb5fd608e98d1ae489c2e592b1
 pkgver=${_kver}
-pkgrel=44
+pkgrel=8
 pkgdesc="Linux ${_kver} pour le Xiaomi 12T Pro / Redmi K50 Ultra (diting, SM8475)"
 arch=(aarch64)
 url="https://github.com/royka1/diting-ubuntu"
 license=(GPL-2.0-only)
 depends=(coreutils kmod mkinitcpio)
 optdepends=('diting-device: images boot/vendor_boot et intégration matérielle')
-makedepends=(bc flex bison git perl python cpio)
+# rust* et clang : Binder (Waydroid) n'existe plus qu'en Rust depuis Linux 7.4
+makedepends=(bc flex bison git perl python cpio rust rust-src rust-bindgen clang)
 options=(!strip !debug)
 backup=("etc/mkinitcpio.d/${pkgbase}.preset")
-source=("https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${_kver}.tar.xz"
-        "diting-ubuntu::git+https://github.com/royka1/diting-ubuntu.git#commit=${_ditingcommit}"
-        0900-arm64-dts-diting-Goodix-GT9916-touchscreen.patch
-        0901-drm-panel-xiaomi-l12-Add-the-42-02-0a-panel.patch
-        0902-drm-msm-dsi-DSC-slice-per-packet-option.patch
-        0903-arm64-dts-diting-separate-TX-SoundWire-mic-ports.patch
-        0904-Input-pm8350b-haptics-and-diting-vibrator.patch
-        0905-media-i2c-Add-Sony-IMX596-and-GalaxyCore-GC02M1-sens.patch
-        0906-arm64-dts-qcom-sm8475-xiaomi-diting-Add-the-front-an.patch
-        0907-media-i2c-s5khp1-Allow-64x-analogue-gain-in-the-binn.patch
-        0908-media-qcom-camss-Allow-16384-pixel-raw-frames-s5khp1.patch
-        0910-remoteproc-qcom_q6v5-Disable-the-handover-IRQ-once-h.patch
-        0911-media-i2c-s5khp1-Keep-the-exposure-across-mode-chang.patch
-        0912-arm64-dts-qcom-sm8475-xiaomi-diting-Enable-the-rear-.patch
-        0913-arm64-dts-qcom-sm8475-xiaomi-diting-Add-the-IR-blast.patch
-        0914-arm64-dts-qcom-sm8475-xiaomi-diting-Add-the-board-th.patch
-        0915-arm64-dts-qcom-sm8475-xiaomi-diting-Describe-the-USB.patch
-        0916-drm-panel-xiaomi-l12-Tunable-backlight-curve.patch
-        0917-drm-panel-xiaomi-l12-Optional-high-brightness-mode.patch
-        0918-tee-Add-the-Qualcomm-QSEECOM-TEE-driver-backport.patch
-        0919-tee-qcomtee-Allocate-large-shared-buffers-from-CMA.patch
-        0920-tee-qseecom-Give-the-request-back-on-INOUT.patch
-        0922-arm64-dts-qcom-sm8475-xiaomi-diting-Keep-L1C-L7C-and-L11C-on-for-the-fingerprint-sensor.patch
-        0923-drm-panel-xiaomi-l12-Local-high-brightness-mode.patch
-        0924-drm-panel-xiaomi-l12-Serialise-DSI-access.patch
-        0925-drm-panel-xiaomi-l12-ESD-recovery-dimming-first-frame.patch
-        0926-arm64-dts-qcom-sm8475-GPU-DDR-bandwidth-votes.patch
-        0927-arm64-dts-qcom-sm8475-Add-the-CPU-and-LLCC-bwmon.patch
-        0928-arm64-dts-qcom-sm8475-CPU-capacity-and-energy-model.patch
-        0929-arm64-dts-qcom-sm8475-CPU-DDR-LLCC-L3-bandwidth-votes.patch
-        0930-arm64-dts-qcom-sm8475-xiaomi-diting-Drop-the-MTE-carveout.patch
-        0931-ACPI-platform_profile-Make-the-class-selectable.patch
-        0932-ACPI-platform_profile-Work-with-ACPI-disabled.patch
-        0933-soc-qcom-Add-the-diting-platform-profile-driver.patch
-        0934-media-qcom-camss-Add-the-ICP-driver-and-its-HFI-layer.patch
-        0935-arm64-dts-qcom-sm8475-Add-the-camera-ICP-node.patch
-        0936-media-qcom-camss-csid-680-Virtual-channel-n-on-RDI-n.patch)
-sha256sums=('2feaa70453e91f541be6a5c9078d8168e081af45a3d9718054850538cff2ebf3'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
-            'SKIP'
+source=("https://cdn.kernel.org/pub/linux/kernel/v${_kver%%.*}.x/linux-${_kver}.tar.xz"
+        "diting-ubuntu::git+https://github.com/royka1/diting-ubuntu.git#commit=${_ditingcommit}")
+# empreinte de la 7.4 ; pour une autre version la CI la lit dans sha256sums.asc de kernel.org
+sha256sums=("${DITING_SHA256:-59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6}"
             'SKIP')
 
 _make() {
@@ -104,81 +37,8 @@ _make() {
 
 prepare() {
   cd "linux-${_kver}"
-  local p
-  for p in "$srcdir"/diting-ubuntu/kernel/patches/*.patch; do
-    echo "patch : ${p##*/}"
-    patch -Np1 --no-backup-if-mismatch -s < "$p"
-  done
-  # variante d'écran tactile Goodix GT9916 (au lieu du ST FTM5)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0900-arm64-dts-diting-Goodix-GT9916-touchscreen.patch"
-  # écran « 42 02 0a » (choisi d'après le panneau signalé par le bootloader)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0901-drm-panel-xiaomi-l12-Add-the-42-02-0a-panel.patch"
-  # option msm.dsc_slice_per_pkt (la 42 02 0a veut les 2 tranches DSC par paquet)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0902-drm-msm-dsi-DSC-slice-per-packet-option.patch"
-  # micros : ports SoundWire TX séparés (sinon ADC1 et ADC4 se brouillent)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0903-arm64-dts-diting-separate-TX-SoundWire-mic-ports.patch"
-  # vibreur : pilote minimal du bloc haptique du PM8350B (+ nœud DT)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0904-Input-pm8350b-haptics-and-diting-vibrator.patch"
-  # caméras frontale (IMX596) et macro (GC02M1) : pilotes + device tree
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0905-media-i2c-Add-Sony-IMX596-and-GalaxyCore-GC02M1-sens.patch"
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0906-arm64-dts-qcom-sm8475-xiaomi-diting-Add-the-front-an.patch"
-  # caméra principale : gain analogique 64x dans les modes regroupés
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0907-media-i2c-s5khp1-Allow-64x-analogue-gain-in-the-binn.patch"
-  # mode 50 MP du S5KHP1 (8192 de large, limite CAMSS 8191), sans le mode 200 MP
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0908-media-qcom-camss-Allow-16384-pixel-raw-frames-s5khp1.patch"
-  # SLPI : IRQ handover coupée une fois le handover fait (backport Linux 7.3) ;
-  # sinon chaque échantillon d'un capteur ouvert la redéclenche (~10/s)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0910-remoteproc-qcom_q6v5-Disable-the-handover-IRQ-once-h.patch"
-  # HP1 : exposition gardée d'un mode à l'autre (aperçu -> photo 50 MP)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0911-media-i2c-s5khp1-Keep-the-exposure-across-mode-chang.patch"
-  # flash arrière : LED unique sur le canal 0 du PM8350C (lampe torche Plasma)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0912-arm64-dts-qcom-sm8475-xiaomi-diting-Enable-the-rear-.patch"
-  # émetteur infrarouge : LED sur la ligne MOSI de SPI13 (ir-spi, /dev/lirc0)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0913-arm64-dts-qcom-sm8475-xiaomi-diting-Add-the-IR-blast.patch"
-  # thermistances de la carte (ADC7 / ADC-TM du PMK8350) et zones thermiques
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0914-arm64-dts-qcom-sm8475-xiaomi-diting-Add-the-board-th.patch"
-  # connecteur USB-C sous pmic-glink : rôle hôte (OTG) par UCSI
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0915-arm64-dts-qcom-sm8475-xiaomi-diting-Describe-the-USB.patch"
-  # luminosité : courbe réglable (plancher bl_min_dbv, courbure bl_courbe)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0916-drm-panel-xiaomi-l12-Tunable-backlight-curve.patch"
-  # HBM optionnel (bl_hbm=1 : haut du curseur jusqu'à DBV 4095)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0917-drm-panel-xiaomi-l12-Optional-high-brightness-mode.patch"
-  # QSEECOM : applis TrustZone « à l'ancienne » (appli d'empreintes Goodix),
-  # rétroportage de samcday/linux wip/sargo-fingerprint
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0918-tee-Add-the-Qualcomm-QSEECOM-TEE-driver-backport.patch"
-  # qcomtee : zones partagées de plus de 4 Mo prises dans la réserve CMA
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0919-tee-qcomtee-Allocate-large-shared-buffers-from-CMA.patch"
-  # qseecom : rendre la requête (statut de gfdit à l'octet 28)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0920-tee-qseecom-Give-the-request-back-on-INOUT.patch"
-  # empreintes : L1C, L7C et L11C (alimentations du capteur Goodix) toujours allumées
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0922-arm64-dts-qcom-sm8475-xiaomi-diting-Keep-L1C-L7C-and-L11C-on-for-the-fingerprint-sensor.patch"
-  # dalle 42 02 0a : HBM local sous le capteur d'empreintes (fichier local_hbm)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0923-drm-panel-xiaomi-l12-Local-high-brightness-mode.patch"
-  # dalle : verrou sur les accès DSI (luminosité pendant l'init), contrôle du power mode
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0924-drm-panel-xiaomi-l12-Serialise-DSI-access.patch"
-  # dalle : ligne ESD (TLMM 116) avec relance, dimming, luminosité après la 1re image
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0925-drm-panel-xiaomi-l12-ESD-recovery-dimming-first-frame.patch"
-  # GPU : chemin interconnect gfx-mem et opp-peak-kBps (le GPU vote la bande passante DDR)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0926-arm64-dts-qcom-sm8475-GPU-DDR-bandwidth-votes.patch"
-  # moniteurs de bande passante CPU→LLCC et LLCC→DDR (la DDR monte avec le trafic)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0927-arm64-dts-qcom-sm8475-Add-the-CPU-and-LLCC-bwmon.patch"
-  # capacité et modèle d'énergie des cœurs (ordonnanceur énergétique EAS)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0928-arm64-dts-qcom-sm8475-CPU-capacity-and-energy-model.patch"
-  # votes DDR/LLCC/L3 des CPU et fournisseur EPSS L3 (voir cpu/README.md)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0929-arm64-dts-qcom-sm8475-CPU-DDR-LLCC-L3-bandwidth-votes.patch"
-  # zone MTE de 512 Mio inutilisée rendue à Linux (voir ram/README.md)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0930-arm64-dts-qcom-sm8475-xiaomi-diting-Drop-the-MTE-carveout.patch"
-  # classe platform profile sélectionnable (module extra/platform-profile)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0931-ACPI-platform_profile-Make-the-class-selectable.patch"
-  # platform profile sans ACPI actif (démarrage par device tree)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0932-ACPI-platform_profile-Work-with-ACPI-disabled.patch"
-  # pilote des profils de consommation du diting (voir extra/platform-profile)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0933-soc-qcom-Add-the-diting-platform-profile-driver.patch"
-  # pilote ICP de l'ISP matériel et son nœud device tree, désactivé (voir docs/isp-materiel.md)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0934-media-qcom-camss-Add-the-ICP-driver-and-its-HFI-layer.patch"
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0935-arm64-dts-qcom-sm8475-Add-the-camera-ICP-node.patch"
-  # canal virtuel n sur la sortie RDI n du CSID (données de phase du S5KHP1 sur VC 1)
-  patch -Np1 --no-backup-if-mismatch < "$srcdir/0936-media-qcom-camss-csid-680-Virtual-channel-n-on-RDI-n.patch"
+  # série diting-ubuntu + patches 09xx (PATCHES.md), portées pour ${_kver%.*} : ports/
+  "$startdir/apply-series.sh" . "$srcdir/diting-ubuntu/kernel/patches"
 
   _make defconfig
   scripts/kconfig/merge_config.sh -m .config "$srcdir/diting-ubuntu/kernel/config/diting.config"
@@ -209,24 +69,30 @@ prepare() {
   scripts/config --module NTSYNC
   # séquenceur ALSA (snd-seq, MIDI logiciel) : snd-seq-device, snd-seq-midi et snd-seq-midi-event suivent par défaut
   scripts/config --module SND_SEQUENCER
-  # port « Midi Through » et cartes MIDI virtuelles
-  scripts/config --module SND_SEQ_DUMMY --module SND_VIRMIDI
+  # Binder pour Waydroid : le pilote C a disparu en 7.4
+  scripts/config --enable RUST --enable ANDROID_BINDER_IPC_RUST --set-str ANDROID_BINDER_DEVICES ""
   # manettes (DualShock 4, DualSense) et périphériques d'entrée virtuels
   scripts/config --module INPUT_UINPUT --module INPUT_JOYDEV \
     --module LEDS_CLASS_MULTICOLOR --module HID_PLAYSTATION --enable PLAYSTATION_FF
+  # port « Midi Through » et cartes MIDI virtuelles
+  scripts/config --module SND_SEQ_DUMMY --module SND_VIRMIDI
   _make olddefconfig
 
   # chaque option du fragment doit survivre à olddefconfig (comme diting-ubuntu)
+  # (sauf les deux options du Binder en C, remplacées ci-dessus)
   local line missing=0
   while IFS= read -r line; do
     case "$line" in
+      CONFIG_ANDROID_BINDER_IPC=y|CONFIG_ANDROID_BINDERFS=y) ;;
       CONFIG_*=*|"# CONFIG_"*" is not set")
         grep -qxF "$line" .config || { echo "option perdue : $line"; missing=1; } ;;
     esac
   done < "$srcdir/diting-ubuntu/kernel/config/diting.config"
+  grep -qxF CONFIG_ANDROID_BINDER_IPC_RUST=y .config ||
+    { echo "Binder absent : Rust indisponible (rustc, rust-src, bindgen ?)"; missing=1; }
   [ "$missing" = 0 ]
 
-  # sans syncconfig, kernelrelease peut ignorer CONFIG_LOCALVERSION (« -diting »)
+  # sans syncconfig, kernelrelease ignore CONFIG_LOCALVERSION (« -diting »)
   _make -s syncconfig
   _make -s kernelrelease > version
   grep -q -- '-diting$' version || { echo "version inattendue : $(<version)"; return 1; }
@@ -264,6 +130,11 @@ package() {
     "$pkgdir/boot/dtbs/qcom/sm8475-xiaomi-diting.dtb"
   install -Dm644 .config "$pkgdir/usr/share/doc/$pkgname/config"
   install -Dm644 System.map "$modulesdir/System.map"
+
+  # l'ICP ne répond que si la caméra a été réveillée avant lui : pas de chargement
+  # automatique, camera-icp.service s'en occupe (extra/camss-icp)
+  echo 'blacklist qcom-camss-icp' |
+    install -Dm644 /dev/stdin "$pkgdir/usr/lib/modprobe.d/${pkgname}-icp.conf"
 
   # une seule image (pas de « fallback » : vendor_boot ne fait que 96 Mio)
   install -Dm644 /dev/stdin "$pkgdir/etc/mkinitcpio.d/${pkgbase}.preset" <<EOF

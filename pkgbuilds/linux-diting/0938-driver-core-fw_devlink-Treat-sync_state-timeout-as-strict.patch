@@ -1,0 +1,30 @@
+From: Fanasina <noreply@example.invalid>
+Subject: [PATCH] driver core: fw_devlink: Treat sync_state=timeout as strict
+
+diting boot images carry fw_devlink.sync_state=timeout. Forcing sync_state
+about 20 s after boot makes the UFS link fail within seconds (7.2.10 and
+7.4), while no error was seen with strict. Which provider is at fault is
+not known yet. Stay strict whatever the boot image says, so that an image
+rebuilt with the old command line stays safe. The cost is some idle power.
+
+fw_devlink.sync_state=force-timeout gives the old behaviour, for tests.
+
+---
+--- a/drivers/base/core.c
++++ b/drivers/base/core.c
+@@ -1768,6 +1768,15 @@ static int __init fw_devlink_sync_state_
+ 		fw_devlink_sync_state = FW_DEVLINK_SYNC_STATE_STRICT;
+ 		return 0;
+ 	} else if (strcmp(arg, "timeout") == 0) {
++		/*
++		 * The boot images of this phone ask for "timeout", which
++		 * drops the votes the bootloader left on the clocks and
++		 * interconnects: the UFS link then fails within seconds.
++		 */
++		pr_info("fw_devlink: sync_state=timeout ignored, staying strict\n");
++		fw_devlink_sync_state = FW_DEVLINK_SYNC_STATE_STRICT;
++		return 0;
++	} else if (strcmp(arg, "force-timeout") == 0) {
+ 		fw_devlink_sync_state = FW_DEVLINK_SYNC_STATE_TIMEOUT;
+ 		return 0;
+ 	}

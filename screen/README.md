@@ -146,7 +146,7 @@ sudo pacman -S --needed base-devel bc git
 Sources à la version du paquet (`_kver` du PKGBUILD de `linux-diting`) et patches de diting-ubuntu
 au commit du paquet (`_ditingcommit`) :
 ```sh
-git clone --depth 1 --branch v7.2.10 https://github.com/gregkh/linux ~/linux-7.2.10
+git clone --depth 1 --branch v7.4 https://github.com/gregkh/linux ~/linux-7.4
 ```
 ```sh
 git clone https://github.com/royka1/diting-ubuntu ~/diting-ubuntu
@@ -155,12 +155,12 @@ git clone https://github.com/royka1/diting-ubuntu ~/diting-ubuntu
 git -C ~/diting-ubuntu checkout c68ff47db94792fb5fd608e98d1ae489c2e592b1
 ```
 
-Tous les patches, dans l'ordre du `prepare()` du PKGBUILD (aucune ligne `ÉCHEC` ne doit s'afficher) :
+Tous les patches, dans l'ordre du `prepare()` du PKGBUILD (aucune ligne `ÉCHEC` ne doit s'afficher ; le script prend les versions portées de `ports/7.4/`) :
 ```sh
-cd ~/linux-7.2.10
+cd ~/linux-7.4
 ```
 ```sh
-for p in ~/diting-ubuntu/kernel/patches/*.patch ~/alarm-xiaomi-diting/pkgbuilds/linux-diting/09*.patch; do patch -Np1 -s < "$p" || echo "ÉCHEC $p"; done
+~/alarm-xiaomi-diting/pkgbuilds/linux-diting/apply-series.sh . ~/diting-ubuntu/kernel/patches
 ```
 
 Configuration du noyau installé, puis préparation à la compilation de modules :
@@ -182,10 +182,10 @@ make -s LOCALVERSION= kernelrelease; uname -r
 
 ### b. Modifier le pilote
 
-Le fichier à modifier est `~/linux-7.2.10/drivers/gpu/drm/panel/panel-xiaomi-l12-36-02-0b.c`. Il est
-identique à `screen/pilote/` après l'étape a. Pour partir d'une copie déjà modifiée :
+Le fichier à modifier est `~/linux-7.4/drivers/gpu/drm/panel/panel-xiaomi-l12-36-02-0b.c`. La copie de
+`screen/pilote/` date de la 7.2.10 : comparez avant de repartir d'elle.
 ```sh
-cp ~/alarm-xiaomi-diting/screen/pilote/panel-xiaomi-l12-36-02-0b.c drivers/gpu/drm/panel/
+diff -u ~/alarm-xiaomi-diting/screen/pilote/panel-xiaomi-l12-36-02-0b.c drivers/gpu/drm/panel/panel-xiaomi-l12-36-02-0b.c
 ```
 
 ### c. Compiler le module seul
@@ -258,7 +258,7 @@ Démarrage de 14:17 à 17:05, terminé par un **gel sans arrêt propre**.
 | Message | Verdict |
 |---|---|
 | `adreno 3d00000.gpu: supply vdd / vddcx not found, using dummy regulator` (et PCIe, cs35l41, DSI `refgen`, UFS) | **Normal.** Alimentations historiques que le pilote cherche par défaut ; sur ce SoC, le GPU est alimenté par le GMU et les power domains du `gpucc`. Le GPU fonctionne (firmware `a730_sqe.fw` et GMU v4.0.7 chargés, aucune faute ni hang en 3 h). |
-| `sm8450-gpucc … Timed out. Forcing sync_state()` | **Normal**, effet de `fw_devlink.sync_state=timeout` sur la ligne de commande. |
+| `sm8450-gpucc … Timed out. Forcing sync_state()` | Effet de `fw_devlink.sync_state=timeout` sur la ligne de commande. Jugé normal à l'époque ; on sait depuis le 23 déc. 2026 que ce relâchement forcé fait décrocher l'UFS (voir [docs/noyau.md](../docs/noyau.md)). |
 | `disp_cc_mdss_mdp_clk_src: rcg didn't update its configuration` + WARNING `clk-rcg2.c:136` | Une fois, au chargement de `dispcc_sm8450` : le noyau gare l'horloge MDP sur XO alors que le splash du bootloader l'utilise encore. Sans conséquence observée (aucune erreur DSI, vblank ou underrun ensuite). Correction possible sur le modèle du patch `0055` (caméras) ; faible priorité. |
 | `kwin_wayland: Atomic commit failed: EBUSY` (18 fois) | Côté KWin, le noyau ne signale rien. **Coïncide avec les rafales de gestes** de `diting-lever-reveil` (16:56:33–:50 ; 17:04:36–17:05:18, jusqu'à 4 gestes par seconde). Le dernier EBUSY (17:05:53) est la dernière ligne avant le gel. Lien avec le gel non prouvé. Corrigé côté démon (0.2.2 puis 0.3.0). |
 

@@ -1,0 +1,78 @@
+Subject: [PATCH] arm64: dts: qcom: sm8475: Vote for the CX and MX levels UFS needs
+
+Not tested on the device yet.
+---
+diff --git a/arch/arm64/boot/dts/qcom/sm8475.dtsi b/arch/arm64/boot/dts/qcom/sm8475.dtsi
+index 2be0b5e..652094b 100644
+--- a/arch/arm64/boot/dts/qcom/sm8475.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8475.dtsi
+@@ -164,6 +164,12 @@
+ 
+ &gcc {
+ 	compatible = "qcom,sm8475-gcc";
++	/*
++	 * Parents of the GDSCs: both rails get the UFS performance votes
++	 * below, as with vdd_cx and vdd_mxa in the vendor gcc-waipio driver.
++	 */
++	power-domains = <&rpmhpd RPMHPD_CX>,
++			<&rpmhpd RPMHPD_MX>;
+ };
+ 
+ &gpu {
+@@ -801,3 +807,56 @@
+ 			 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ACTIVE_ONLY>,
+ 			<&epss_l3 0 &epss_l3 1>;
+ };
++
++/*
++ * Nothing voted for the CX and MX levels the UFS clocks need. The link only worked
++ * while other consumers (display) kept them up; without them, it fails with
++ * PA/DL errors on both lanes once the rpmhpd sync_state drops the rails.
++ * Same levels as the vendor gcc-waipio driver: 75 MHz lower, 150 MHz low,
++ * 300 MHz nominal.
++ */
++&ufs_mem_hc {
++	/delete-property/ freq-table-hz;
++	operating-points-v2 = <&ufs_opp_table>;
++	required-opps = <&rpmhpd_opp_nom>;
++
++	ufs_opp_table: opp-table {
++		compatible = "operating-points-v2";
++
++		opp-75000000 {
++			opp-hz = /bits/ 64 <75000000>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <75000000>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <0>;
++			required-opps = <&rpmhpd_opp_low_svs>;
++		};
++
++		opp-150000000 {
++			opp-hz = /bits/ 64 <150000000>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <150000000>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <0>;
++			required-opps = <&rpmhpd_opp_svs>;
++		};
++
++		opp-300000000 {
++			opp-hz = /bits/ 64 <300000000>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <300000000>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <0>,
++				 /bits/ 64 <0>;
++			required-opps = <&rpmhpd_opp_nom>;
++		};
++	};
++};

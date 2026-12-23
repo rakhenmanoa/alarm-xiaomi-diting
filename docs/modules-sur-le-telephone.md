@@ -24,7 +24,7 @@ Sources du noyau, à la version du paquet (`_kver` dans `pkgbuilds/linux-diting/
 
 ```sh
 cd ~
-git clone --depth 1 --branch v7.2.10 https://github.com/gregkh/linux linux-7.2.10
+git clone --depth 1 --branch v7.4 https://github.com/gregkh/linux linux-7.4
 ```
 
 Patches de diting-ubuntu, au commit du paquet (`_ditingcommit`) :
@@ -35,16 +35,15 @@ git -C ~/diting-ubuntu checkout c68ff47db94792fb5fd608e98d1ae489c2e592b1
 ```
 
 Appliquer tous les patches (ceux de diting-ubuntu, puis les `09xx` de ce dépôt,
-à jour avec `git pull`), dans l'ordre du `prepare()` du PKGBUILD :
+à jour avec `git pull`), avec le script du paquet, qui prend les versions portées
+de `ports/7.4/` :
 
 ```sh
-cd ~/linux-7.2.10
-for p in ~/diting-ubuntu/kernel/patches/*.patch ~/alarm-xiaomi-diting/pkgbuilds/linux-diting/09*.patch; do
-	patch -Np1 -s < "$p" || echo "ÉCHEC $p"
-done
+cd ~/linux-7.4
+~/alarm-xiaomi-diting/pkgbuilds/linux-diting/apply-series.sh . ~/diting-ubuntu/kernel/patches
 ```
 
-Aucune ligne `ÉCHEC` ne doit s'afficher.
+Le script s'arrête au premier patch qui ne s'applique pas (`ÉCHEC : …`).
 
 Configuration du noyau installé (le paquet l'installe), plus les nouveaux pilotes :
 

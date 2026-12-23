@@ -7,8 +7,7 @@
 # /lib/firmware/bps-params-LxH.bin (patch libcamera 0026), sans variable d'environnement.
 #
 # Installation : voir docs/isp-materiel.md, « Démarrage automatique ». Le module
-# qcom-camss-icp.ko doit être dans /usr/lib/modules/$(uname -r)/extra/ (à refaire après
-# chaque mise à jour du noyau).
+# qcom-camss-icp et le nœud du device tree viennent du paquet linux-diting (7.4-8 et suivants).
 # Ne jamais décharger le module (rmmod) après une erreur « create handle: -110 » :
 # le téléphone se fige ; redémarrer.
 

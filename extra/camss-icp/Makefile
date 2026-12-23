@@ -1,7 +1,10 @@
 # Compile le seul module qcom-camss-icp contre les en-têtes du noyau en cours.
 # Usage : make extraire && make
 KDIR ?= /usr/lib/modules/$(shell uname -r)/build
-PATCH ?= $(CURDIR)/../../pkgbuilds/linux-diting/0934-media-qcom-camss-Add-the-ICP-driver-and-its-HFI-layer.patch
+# version portée sur 7.4, plus ses corrections (fixups.patch)
+PORT ?= $(CURDIR)/../../pkgbuilds/linux-diting/ports/7.4
+PATCH ?= $(PORT)/0934-media-qcom-camss-Add-the-ICP-driver-and-its-HFI-layer.patch
+FIXUPS ?= $(PORT)/fixups.patch
 
 obj-m += qcom-camss-icp.o
 qcom-camss-icp-objs := camss-icp.o camss-icp-hfi.o camss-bps.o
@@ -13,7 +16,8 @@ all:
 # Makefile échouent ici (fichiers absents), c'est normal.
 extraire:
 	rm -rf .tmp && mkdir .tmp
-	-patch -Np1 -d .tmp --no-backup-if-mismatch < $(PATCH) >/dev/null
+	-patch -f -Np1 -d .tmp --no-backup-if-mismatch < $(PATCH) >/dev/null
+	-patch -f -Np1 -d .tmp --no-backup-if-mismatch < $(FIXUPS) >/dev/null
 	cp .tmp/drivers/media/platform/qcom/camss/camss-icp*.[ch] .tmp/drivers/media/platform/qcom/camss/camss-bps.c .
 	rm -rf .tmp
 

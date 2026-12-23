@@ -1,0 +1,12 @@
+# déjà intégrés à Linux 7.4, ou regroupés dans le portage d'un autre patch (0023, 0078)
+0017-dt-bindings-phy-qcom-sc8280xp-qmp-pcie-phy-Add-SM847.patch
+0018-phy-qcom-qmp-pcie-Add-SM8475-gen3x1-PCIe-PHY.patch
+0027-drm-msm-a6xx-Give-the-GMU-100-ms-to-come-out-of-rese.patch
+0051-ASoC-qcom-sc8280xp-Keep-both-microphone-channels-on-.patch
+0065-remoteproc-qcom_q6v5-ratelimit-the-repeated-handover.patch
+0080-media-iris-Fix-decoding-with-the-Gen2-firmware-of-SM.patch
+0081-media-iris-Do-not-register-the-encoder-on-SM8450-for.patch
+0082-thermal-drivers-qcom-spmi-temp-alarm-Fix-temperature.patch
+0086-ASoC-qcom-sc8280xp-Give-a-stereo-amplifier-pair-both.patch
+0910-remoteproc-qcom_q6v5-Disable-the-handover-IRQ-once-h.patch
+0930-arm64-dts-qcom-sm8475-xiaomi-diting-Drop-the-MTE-carveout.patch

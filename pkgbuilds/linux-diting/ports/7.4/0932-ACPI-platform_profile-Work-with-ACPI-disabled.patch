@@ -1,0 +1,125 @@
+diff --git a/drivers/acpi/platform_profile.c b/drivers/acpi/platform_profile.c
+index b4c91d57f..5fdd499b8 100644
+--- a/drivers/acpi/platform_profile.c
++++ b/drivers/acpi/platform_profile.c
+@@ -25,6 +25,15 @@ static DEFINE_MUTEX(profile_lock);
+ static DEFINE_MUTEX(profile_registration_lock);
+ static LIST_HEAD(profile_handlers);
+ 
++/*
++ * /sys/firmware/acpi existe seulement si ACPI est actif. Sur un appareil
++ * démarré avec un device tree (ACPI désactivé), on crée ce dossier nous-mêmes
++ * pour garder le fichier historique platform_profile (lu par
++ * power-profiles-daemon).
++ */
++static struct kobject *pp_kobj;
++static bool pp_kobj_owned;
++
+ struct platform_profile_handler {
+ 	struct list_head node;
+ 	const char *name;
+@@ -243,7 +252,7 @@ static ssize_t profile_store(struct device *dev,
+ 			return ret;
+ 	}
+ 
+-	sysfs_notify(acpi_kobj, NULL, "platform_profile");
++	sysfs_notify(pp_kobj, NULL, "platform_profile");
+ 
+ 	return count;
+ }
+@@ -458,7 +467,7 @@ static ssize_t platform_profile_store(struct kobject *kobj,
+ 			return ret;
+ 	}
+ 
+-	sysfs_notify(acpi_kobj, NULL, "platform_profile");
++	sysfs_notify(pp_kobj, NULL, "platform_profile");
+ 
+ 	return count;
+ }
+@@ -493,7 +502,7 @@ void platform_profile_notify(struct device *dev)
+ 	scoped_cond_guard(mutex_intr, return, &profile_lock) {
+ 		_notify_class_profile(dev, NULL);
+ 	}
+-	sysfs_notify(acpi_kobj, NULL, "platform_profile");
++	sysfs_notify(pp_kobj, NULL, "platform_profile");
+ }
+ EXPORT_SYMBOL_GPL(platform_profile_notify);
+ 
+@@ -540,7 +549,7 @@ int platform_profile_cycle(void)
+ 			return err;
+ 	}
+ 
+-	sysfs_notify(acpi_kobj, NULL, "platform_profile");
++	sysfs_notify(pp_kobj, NULL, "platform_profile");
+ 
+ 	return 0;
+ }
+@@ -615,9 +624,9 @@ struct device *platform_profile_register(struct device *dev, const char *name,
+ 	scoped_guard(mutex, &profile_lock)
+ 		list_add_tail(&to_pprof_handler(ppdev)->node, &profile_handlers);
+ 
+-	sysfs_notify(acpi_kobj, NULL, "platform_profile");
++	sysfs_notify(pp_kobj, NULL, "platform_profile");
+ 
+-	err = sysfs_update_group(acpi_kobj, &platform_profile_group);
++	err = sysfs_update_group(pp_kobj, &platform_profile_group);
+ 	if (err)
+ 		goto cleanup_cur;
+ 
+@@ -657,8 +666,8 @@ void platform_profile_remove(struct device *dev)
+ 	ida_free(&platform_profile_ida, pprof->minor);
+ 	device_unregister(&pprof->dev);
+ 
+-	sysfs_notify(acpi_kobj, NULL, "platform_profile");
+-	sysfs_update_group(acpi_kobj, &platform_profile_group);
++	sysfs_notify(pp_kobj, NULL, "platform_profile");
++	sysfs_update_group(pp_kobj, &platform_profile_group);
+ }
+ EXPORT_SYMBOL_GPL(platform_profile_remove);
+ 
+@@ -706,24 +715,39 @@ static int __init platform_profile_init(void)
+ {
+ 	int err;
+ 
+-	if (acpi_disabled)
+-		return -EOPNOTSUPP;
++	if (acpi_disabled) {
++		pp_kobj = kobject_create_and_add("acpi", firmware_kobj);
++		if (!pp_kobj)
++			return -ENOMEM;
++		pp_kobj_owned = true;
++	} else {
++		pp_kobj = acpi_kobj;
++	}
+ 
+ 	err = class_register(&platform_profile_class);
+ 	if (err)
+-		return err;
++		goto err_kobj;
+ 
+-	err = sysfs_create_group(acpi_kobj, &platform_profile_group);
++	err = sysfs_create_group(pp_kobj, &platform_profile_group);
+ 	if (err)
+-		class_unregister(&platform_profile_class);
++		goto err_class;
++
++	return 0;
+ 
++err_class:
++	class_unregister(&platform_profile_class);
++err_kobj:
++	if (pp_kobj_owned)
++		kobject_put(pp_kobj);
+ 	return err;
+ }
+ 
+ static void __exit platform_profile_exit(void)
+ {
+-	sysfs_remove_group(acpi_kobj, &platform_profile_group);
++	sysfs_remove_group(pp_kobj, &platform_profile_group);
+ 	class_unregister(&platform_profile_class);
++	if (pp_kobj_owned)
++		kobject_put(pp_kobj);
+ }
+ module_init(platform_profile_init);
+ module_exit(platform_profile_exit);
