@@ -22,6 +22,7 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 - `patches/0001` : horloges et broches du SM8450/SM8475, d'après les pilotes Linux.
 - `patches/0002` : trace à l'écran et en mémoire (`DITING_FBTRACE`), essais par étape (`DITING_STOP_AT`), redémarrage à chaud, zones `no-map` interdites d'accès.
 - `patches/0003` : bouton volume haut (GPIO 6 du PM8350, que U-Boot ne connaissait pas).
+- `patches/0004` : le menu boucle, du dernier choix au premier et inversement.
 - `diting.config`, `diting.env` : options et menu de l'étape 1.
 
 Le device tree n'est pas dans l'image : ABL transmet celui de `vendor_boot`, le même que pour Linux.
