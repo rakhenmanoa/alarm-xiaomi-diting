@@ -8,7 +8,7 @@ pkgname=linux-diting
 _kver="${DITING_KVER:-7.4}"
 _ditingcommit=c68ff47db94792fb5fd608e98d1ae489c2e592b1
 pkgver=${_kver}
-pkgrel=1
+pkgrel=2
 pkgdesc="Linux ${_kver} pour le Xiaomi 12T Pro / Redmi K50 Ultra (diting, SM8475)"
 arch=(aarch64)
 url="https://github.com/royka1/diting-ubuntu"
@@ -71,6 +71,9 @@ prepare() {
   scripts/config --module SND_SEQUENCER
   # Binder pour Waydroid : le pilote C a disparu en 7.4
   scripts/config --enable RUST --enable ANDROID_BINDER_IPC_RUST --set-str ANDROID_BINDER_DEVICES ""
+  # manettes (DualShock 4, DualSense) et périphériques d'entrée virtuels
+  scripts/config --module INPUT_UINPUT --module INPUT_JOYDEV \
+    --module LEDS_CLASS_MULTICOLOR --module HID_PLAYSTATION --enable PLAYSTATION_FF
   _make olddefconfig
 
   # chaque option du fragment doit survivre à olddefconfig (comme diting-ubuntu)
@@ -87,7 +90,10 @@ prepare() {
     { echo "Binder absent : Rust indisponible (rustc, rust-src, bindgen ?)"; missing=1; }
   [ "$missing" = 0 ]
 
+  # sans syncconfig, kernelrelease ignore CONFIG_LOCALVERSION (« -diting »)
+  _make -s syncconfig
   _make -s kernelrelease > version
+  grep -q -- '-diting$' version || { echo "version inattendue : $(<version)"; return 1; }
   echo "version du noyau : $(<version)"
 }
 
@@ -109,6 +115,14 @@ package() {
 
   _make INSTALL_MOD_PATH="$pkgdir/usr" INSTALL_MOD_STRIP=1 DEPMOD=/doesnt/exist modules_install
   rm -f "$modulesdir"/{build,source}
+  # l'image et les modules doivent être dans le même dossier
+  [ -d "$modulesdir/kernel" ] || { echo "modules absents de $modulesdir"; return 1; }
+  local m
+  for m in uinput joydev hid-playstation ntsync zram snd-seq diting-platform-profile \
+           platform_profile qcom-camss-icp qcom-pm8350b-haptics; do
+    [ -n "$(find "$modulesdir/kernel" -name "$m.ko*" -print -quit)" ] ||
+      { echo "module manquant : $m"; return 1; }
+  done
 
   install -Dm644 arch/arm64/boot/dts/qcom/sm8475-xiaomi-diting.dtb \
     "$pkgdir/boot/dtbs/qcom/sm8475-xiaomi-diting.dtb"
