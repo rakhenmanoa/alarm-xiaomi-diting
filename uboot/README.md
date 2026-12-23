@@ -11,7 +11,7 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 
 | Étape | Contenu | État |
 |---|---|---|
-| 1 | Menu à l'écran, boutons, **sans aucun accès au stockage** | menu vu dans QEMU avec le vrai device tree ; **2 essais sur le téléphone : écran noir** (dalle en mode commande : l'écran peut rester noir même si U-Boot tourne) ; 3e image avec journal en mémoire |
+| 1 | Menu à l'écran, boutons, **sans aucun accès au stockage** | 🟡 **tourne sur le téléphone et affiche à l'écran** (23 déc. 2026, essais 1 à 4 réussis) ; menu, boutons et journal en mémoire à confirmer |
 | 2 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
 | 3 | Lecture de l'UFS | à faire (PHY SM8475, tensions CX et MX : voir le patch noyau 0937) |
 | 4 | Démarrer un noyau depuis `/boot` | à faire |
@@ -25,6 +25,15 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 
 Le device tree n'est pas dans l'image : ABL transmet celui de `vendor_boot`, le même que pour Linux.
 
+## Passer en fastboot depuis Linux
+
+```sh
+sudo systemctl reboot --reboot-argument=bootloader
+```
+
+Le noyau connaît les modes `bootloader` et `recovery` (`/sys/class/reboot-mode/`). Ne pas utiliser
+`recovery`, qui n'est pas préparé pour cette installation.
+
 ## Jusqu'où va U-Boot ? (essais sans écran ni journal)
 
 `construire.sh N` produit `out/boot-uboot-essaiN.img`, qui redémarre le téléphone dès que l'étape N est
@@ -37,6 +46,13 @@ U-Boot s'est bloqué avant.
 | 2 | device tree d'ABL et mémoire lus |
 | 3 | tables de pages et caches actifs |
 | 4 | tout est initialisé, juste avant le menu |
+
+Résultat du 23 déc. 2026 sur le diting : les quatre étapes sont atteintes et l'image complète affiche à
+l'écran. Avant cela, écran noir. Deux changements ont été faits en même temps, on ne sait pas lequel était
+nécessaire :
+
+- l'en-tête de l'image a un décalage de chargement de 0, comme Linux (il valait −2 Gio par défaut) ;
+- les essais redémarrent par PSCI SYSTEM_RESET, et non plus « à chaud ».
 
 Témoin à faire d'abord : `fastboot boot` avec l'image `boot` de Linux qui marche. Si Linux ne démarre pas
 ainsi, c'est `fastboot boot` qui ne convient pas, pas U-Boot.
