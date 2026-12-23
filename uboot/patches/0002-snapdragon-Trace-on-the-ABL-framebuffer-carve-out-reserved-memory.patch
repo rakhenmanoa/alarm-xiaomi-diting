@@ -5,21 +5,16 @@ ABL, and only inside the memory banks. The trace (display and ramoops),
 the panel refresh and the reset on hang are debugging aids.
 ---
 diff --git a/arch/arm/cpu/armv8/start.S b/arch/arm/cpu/armv8/start.S
-index 40c342e9..b035427c 100644
+index 40c342e9..7f9e8299 100644
 --- a/arch/arm/cpu/armv8/start.S
 +++ b/arch/arm/cpu/armv8/start.S
-@@ -53,6 +53,17 @@ _bss_end_ofs:
+@@ -53,6 +53,12 @@ _bss_end_ofs:
  	.quad	__bss_end - _start
  
  reset:
 +#if defined(CONFIG_DITING_STOP_AT) && CONFIG_DITING_STOP_AT == 1
-+	/* diting test 1: warm reset from the very first instruction */
-+	movz	x0, #0x0012
-+	movk	x0, #0xc400, lsl #16	/* PSCI SYSTEM_RESET2, 64 bit */
-+	mov	x1, xzr			/* architectural warm reset */
-+	mov	x2, xzr
-+	smc	#0
-+	movz	x0, #0x0009		/* not supported: SYSTEM_RESET */
++	/* diting test 1: PSCI SYSTEM_RESET, as Linux does, from the first instruction */
++	movz	x0, #0x0009
 +	movk	x0, #0x8400, lsl #16
 +	smc	#0
 +#endif
@@ -104,10 +99,10 @@ index d1003153..44b1476b 100644
  	if (ret < 0)
 diff --git a/arch/arm/mach-snapdragon/fbtrace.c b/arch/arm/mach-snapdragon/fbtrace.c
 new file mode 100644
-index 00000000..ff3f4279
+index 00000000..496d9151
 --- /dev/null
 +++ b/arch/arm/mach-snapdragon/fbtrace.c
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,158 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Early trace on the framebuffer left on by ABL, before any driver runs.
@@ -224,10 +219,12 @@ index 00000000..ff3f4279
 +
 +void fbtrace_stage(int n)
 +{
++	struct arm_smccc_res res;
++
 +	if (n != CONFIG_DITING_STOP_AT)
 +		return;
-+	fbtrace_puts("essai : etape atteinte, redemarrage\n");
-+	diting_warm_reset();
++	/* ordinary reset: the only one known to work on this phone */
++	arm_smccc_smc(ARM_PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &res);
 +}
 +
 +void fbtrace_off(void)
