@@ -8,7 +8,7 @@ pkgname=linux-diting
 _kver="${DITING_KVER:-7.4}"
 _ditingcommit=c68ff47db94792fb5fd608e98d1ae489c2e592b1
 pkgver=${_kver}
-pkgrel=7
+pkgrel=8
 pkgdesc="Linux ${_kver} pour le Xiaomi 12T Pro / Redmi K50 Ultra (diting, SM8475)"
 arch=(aarch64)
 url="https://github.com/royka1/diting-ubuntu"
@@ -130,6 +130,11 @@ package() {
     "$pkgdir/boot/dtbs/qcom/sm8475-xiaomi-diting.dtb"
   install -Dm644 .config "$pkgdir/usr/share/doc/$pkgname/config"
   install -Dm644 System.map "$modulesdir/System.map"
+
+  # l'ICP ne répond que si la caméra a été réveillée avant lui : pas de chargement
+  # automatique, camera-icp.service s'en occupe (extra/camss-icp)
+  echo 'blacklist qcom-camss-icp' |
+    install -Dm644 /dev/stdin "$pkgdir/usr/lib/modprobe.d/${pkgname}-icp.conf"
 
   # une seule image (pas de « fallback » : vendor_boot ne fait que 96 Mio)
   install -Dm644 /dev/stdin "$pkgdir/etc/mkinitcpio.d/${pkgbase}.preset" <<EOF

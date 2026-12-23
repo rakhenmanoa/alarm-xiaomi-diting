@@ -1,0 +1,22 @@
+From: Fanasina <noreply@example.invalid>
+Subject: [PATCH] arm64: dts: qcom: sm8475-xiaomi-diting: Enable the camera ICP
+
+Until now the node was enabled by hand in the installed DTB, and lost at
+every kernel update. Tested on Linux 7.4: the firmware answers and the BPS
+registers as a V4L2 device.
+
+---
+--- a/arch/arm64/boot/dts/qcom/sm8475-xiaomi-diting.dts
++++ b/arch/arm64/boot/dts/qcom/sm8475-xiaomi-diting.dts
+@@ -824,6 +824,11 @@
+ 	};
+ };
+ 
++/* camera ISP; the module is loaded by camera-icp.service, once the camera woke up */
++&icp {
++	status = "okay";
++};
++
+ &ipa {
+ 	qcom,gsi-loader = "self";
+ 	/* vendor: ipa_fws (PAS 15) is loaded into ipa_gsi_region@8b910000 */
