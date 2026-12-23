@@ -10,11 +10,12 @@ Retour au [README principal](../README.md).
 | Démarrage, Plasma Mobile, Wi-Fi | ✅ 7.4-5 |
 | Stockage UFS en `strict` | ✅ 16 Go lus à 1,5 Go/s, tous les compteurs d'erreur à 0 |
 | Caméra principale (capture brute), ICP et BPS | ✅ 7.4-5, nœud activé à la main ; aperçu et photo à confirmer |
-| Stabilité | ❌ jusqu'à la 7.4-8 : redémarrages au bout de quelques minutes (`synchronous external abort`) ; cause très probable corrigée en 7.4-9 (`0940`, voir plus bas), à confirmer sur le téléphone |
+| Stabilité | ❌ redémarrages au bout de quelques minutes, parfois juste après l'extinction de l'écran (`synchronous external abort`) ; **cause inconnue** au 23 déc. 2026 |
 | Son, appels, Waydroid, autonomie | à vérifier |
 
-**Ne pas utiliser les versions 7.4-1 à 7.4-8.** La 7.4-9 réunit les corrections ci-dessous ; elle n'a pas encore
-tourné sur le téléphone.
+**Ne pas utiliser la 7.4 au quotidien tant que ces plantages ne sont pas expliqués** : l'un d'eux a coupé une
+mise à jour de pacman et tronqué des fichiers. Garder la 7.2.10 (étiquette `noyau-7.2.10`) avec
+`fw_devlink.sync_state=strict`. La 7.4-9 réunit les corrections ci-dessous et n'a pas encore tourné sur le téléphone.
 
 ## Contenu du paquet
 
@@ -89,9 +90,10 @@ Reste à trouver quel fournisseur est en cause : `gcc`, `gpucc`, `mc_virt` ou `a
 ## Mémoire de TrustZone
 
 Linux 7.4 a retiré de `sm8450.dtsi` les nœuds `trusted_apps_mem` (`0xea000000`, 57 Mio) et
-`trusted_apps_ext_mem` (`0xed900000`, 59 Mio). La 7.2.10 les gardait réservées. Si TrustZone
-les utilise, Linux plante dès qu'il y touche, avec exactement l'erreur observée. Le patch `0940` les
-réserve de nouveau ; l'effet reste à confirmer sur le téléphone. Voir aussi [ram/README.md](../ram/README.md).
+`trusted_apps_ext_mem` (`0xed900000`, 59 Mio). Le patch `0940` les
+réserve de nouveau, par prudence. Ce n'est **pas** la cause des plantages : `/proc/iomem` montre que le
+bootloader ne donne déjà pas cette plage à Linux (`System RAM` s'arrête à `0xe9ffffff` et reprend à `0xf4600000`).
+Voir aussi [ram/README.md](../ram/README.md).
 
 À chaque nouvelle version, comparer les `reserved-memory` du DTB avec la version précédente :
 
