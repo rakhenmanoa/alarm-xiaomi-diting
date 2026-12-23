@@ -9,9 +9,10 @@ Retour au [README principal](../README.md).
 |---|---|
 | Démarrage, Plasma Mobile, Wi-Fi | ✅ 7.4-5 |
 | Stockage UFS en `strict` | ✅ 16 Go lus à 1,5 Go/s, tous les compteurs d'erreur à 0 |
-| Caméra principale (capture brute), ICP et BPS | ✅ 7.4-5, nœud activé à la main ; aperçu et photo à confirmer |
+| Caméra, ICP et BPS | ✅ 7.4-5 (nœud ICP activé à la main), essayée le 23 déc. 2026 |
 | Stabilité | 🟡 plantages de la 7.4-1 à la 7.4-9 expliqués (tas audio de l'ADSP, voir plus bas). Avec le correctif appliqué au DTB de la 7.4-5 : 16 Go de mémoire remplis en 5 passages, 16 Go lus, 0 plantage. Reste une journée d'usage normal |
-| Bureau, son, appels, écran éteint, Waydroid, autonomie | à vérifier avec le correctif (le son surtout, il touche la mémoire de l'ADSP) |
+| Bureau, son, extinction de l'écran | ✅ 7.4-5 avec le correctif du tas audio, essai court le 23 déc. 2026 |
+| Appels, Waydroid, autonomie, longue durée écran éteint | à vérifier |
 
 **Ne pas utiliser les versions 7.4-1 à 7.4-9** : un plantage a coupé une mise à jour de pacman et tronqué des
 fichiers. La 7.4-10 réunit les corrections ci-dessous et n'a pas encore tourné sur le téléphone.
