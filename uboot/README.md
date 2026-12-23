@@ -11,7 +11,7 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 
 | Étape | Contenu | État |
 |---|---|---|
-| 1 | Menu à l'écran, boutons, **sans aucun accès au stockage** | 🟡 **tourne sur le téléphone** (23 déc. 2026, essais 1 à 4 réussis) ; l'écran affiche les premières lignes puis reste figé sur `[root_driver]` : rafraîchissement de la dalle à régler (`ECRAN=0`, `1` ou `2`). Menu, boutons et journal en mémoire pas encore vus |
+| 1 | Menu à l'écran, boutons, **sans aucun accès au stockage** | 🟡 **menu affiché sur le téléphone** (23 déc. 2026, `ECRAN=2`) ; volume haut ajouté par le patch `0003`, à essayer ; journal en mémoire pas encore vu |
 | 2 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
 | 3 | Lecture de l'UFS | à faire (PHY SM8475, tensions CX et MX : voir le patch noyau 0937) |
 | 4 | Démarrer un noyau depuis `/boot` | à faire |
@@ -21,6 +21,7 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 - `construire.sh` : télécharge U-Boot (commit figé), applique `patches/`, produit `out/boot-uboot.img`. Ne flashe rien, et s'arrête si un accès au stockage est activé.
 - `patches/0001` : horloges et broches du SM8450/SM8475, d'après les pilotes Linux.
 - `patches/0002` : trace à l'écran et en mémoire (`DITING_FBTRACE`), essais par étape (`DITING_STOP_AT`), redémarrage à chaud, zones `no-map` interdites d'accès.
+- `patches/0003` : bouton volume haut (GPIO 6 du PM8350, que U-Boot ne connaissait pas).
 - `diting.config`, `diting.env` : options et menu de l'étape 1.
 
 Le device tree n'est pas dans l'image : ABL transmet celui de `vendor_boot`, le même que pour Linux.
@@ -61,7 +62,8 @@ ainsi, c'est `fastboot boot` qui ne convient pas, pas U-Boot.
 
 La dalle est en mode commande : elle garde sa dernière image tant que le moteur d'affichage n'en envoie pas une
 autre. `ECRAN=N construire.sh` choisit la méthode : `0` ne touche à rien (réglages d'ABL), `1` rafraîchissement
-automatique (l'image se fige sur le téléphone), `2` une image envoyée après chaque mise à jour (par défaut).
+automatique (l'image se fige sur le téléphone), `2` une image envoyée après chaque mise à jour (par défaut,
+le menu s'affiche).
 
 ## Essayer l'image complète
 

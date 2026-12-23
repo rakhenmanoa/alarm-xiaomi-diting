@@ -1,0 +1,93 @@
+Subject: [PATCH] gpio: qcom_pmic: Support the volume up button of the PM8350
+
+Add the PM8350, handle the bias and input properties of the pin states, and
+stop removing the pull-up when a pin becomes an input. Also keep the LV/MV
+layout for the VIN2/VIN3 subtypes, overwritten right after being detected.
+---
+diff --git a/drivers/gpio/qcom_pmic_gpio.c b/drivers/gpio/qcom_pmic_gpio.c
+index ad4a70dd..7e5a5f0d 100644
+--- a/drivers/gpio/qcom_pmic_gpio.c
++++ b/drivers/gpio/qcom_pmic_gpio.c
+@@ -56,6 +56,8 @@
+ #define REG_DIG_VIN_VIN0       0
+ 
+ #define REG_DIG_PULL_CTL       0x42
++#define REG_DIG_PULL_UP_30     0x0
++#define REG_DIG_PULL_DOWN      0x4
+ #define REG_DIG_PULL_NO_PU     0x5
+ 
+ #define REG_LV_MV_OUTPUT_CTL	0x44
+@@ -127,11 +129,16 @@ static int qcom_gpio_set_direction(struct udevice *dev, unsigned int offset,
+ 
+ 	_qcom_gpio_set_direction(dev, offset, input, value);
+ 
+-	/* Set the right pull (no pull) */
+-	ret = pmic_reg_write(plat->pmic, gpio_base + REG_DIG_PULL_CTL,
+-			     REG_DIG_PULL_NO_PU);
+-	if (ret < 0)
+-		return ret;
++	/*
++	 * Set the right pull (no pull). Leave it alone for inputs: a button
++	 * needs the pull-up set by its pinctrl state.
++	 */
++	if (!input) {
++		ret = pmic_reg_write(plat->pmic, gpio_base + REG_DIG_PULL_CTL,
++				     REG_DIG_PULL_NO_PU);
++		if (ret < 0)
++			return ret;
++	}
+ 
+ 	/* Configure output pin drivers if needed */
+ 	if (!input) {
+@@ -321,9 +328,6 @@ static int qcom_gpio_probe(struct udevice *dev)
+ 		return log_msg_ret("bad subtype", -ENXIO);
+ 	}
+ 
+-	plat->lv_mv_type = val == REG_SUBTYPE_GPIO_LV ||
+-			   val == REG_SUBTYPE_GPIO_MV;
+-
+ 	/*
+ 	 * Parse basic GPIO count specified via the gpio-ranges property
+ 	 * as specified in upstream devicetrees
+@@ -347,6 +351,7 @@ static const struct udevice_id qcom_gpio_ids[] = {
+ 	{ .compatible = "qcom,pms405-gpio" },
+ 	{ .compatible = "qcom,pm6125-gpio" },
+ 	{ .compatible = "qcom,pm8150-gpio" },
++	{ .compatible = "qcom,pm8350-gpio" },	/* volume up on diting */
+ 	{ }
+ };
+ 
+@@ -364,6 +369,10 @@ U_BOOT_DRIVER(qcom_pmic_gpio) = {
+ static const struct pinconf_param qcom_pmic_pinctrl_conf_params[] = {
+ 	{ "output-high", PIN_CONFIG_OUTPUT_ENABLE, 1 },
+ 	{ "output-low", PIN_CONFIG_OUTPUT, 0 },
++	{ "bias-pull-up", PIN_CONFIG_BIAS_PULL_UP, 1 },
++	{ "bias-pull-down", PIN_CONFIG_BIAS_PULL_DOWN, 1 },
++	{ "bias-disable", PIN_CONFIG_BIAS_DISABLE, 0 },
++	{ "input-enable", PIN_CONFIG_INPUT_ENABLE, 1 },
+ };
+ 
+ static int qcom_pmic_pinctrl_get_pins_count(struct udevice *dev)
+@@ -386,7 +395,21 @@ static const char *qcom_pmic_pinctrl_get_pin_name(struct udevice *dev, unsigned
+ static int qcom_pmic_pinctrl_pinconf_set(struct udevice *dev, unsigned int selector,
+ 					 unsigned int param, unsigned int arg)
+ {
+-	/* We only support configuring the pin as an output, either low or high */
++	struct qcom_pmic_gpio_data *plat = dev_get_plat(dev);
++	u32 pull = plat->pid + REG_OFFSET(selector) + REG_DIG_PULL_CTL;
++
++	switch (param) {
++	case PIN_CONFIG_BIAS_PULL_UP:
++		return pmic_reg_write(plat->pmic, pull, REG_DIG_PULL_UP_30);
++	case PIN_CONFIG_BIAS_PULL_DOWN:
++		return pmic_reg_write(plat->pmic, pull, REG_DIG_PULL_DOWN);
++	case PIN_CONFIG_BIAS_DISABLE:
++		return pmic_reg_write(plat->pmic, pull, REG_DIG_PULL_NO_PU);
++	case PIN_CONFIG_INPUT_ENABLE:
++		return _qcom_gpio_set_direction(dev, selector, true, 0);
++	}
++
++	/* Otherwise an output, either low or high */
+ 	return _qcom_gpio_set_direction(dev, selector, false,
+ 					param == PIN_CONFIG_OUTPUT_ENABLE);
+ }
