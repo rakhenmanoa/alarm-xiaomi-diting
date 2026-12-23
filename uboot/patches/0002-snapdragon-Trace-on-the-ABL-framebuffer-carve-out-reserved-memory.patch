@@ -1,13 +1,14 @@
-Subject: [PATCH] snapdragon: Trace on the ABL framebuffer, carve out reserved memory
+Subject: [PATCH] snapdragon: Early trace for diting, carve out reserved memory
 
 SM8475: mark the no-map regions as faulting even with the memory map from
-ABL, and only inside the memory banks. The trace is a debugging aid.
+ABL, and only inside the memory banks. The trace (display and ramoops),
+the panel refresh and the reset on hang are debugging aids.
 ---
 diff --git a/arch/arm/mach-snapdragon/Kconfig b/arch/arm/mach-snapdragon/Kconfig
-index 2c182c7b..43e495e2 100644
+index 2c182c7b..bbae4544 100644
 --- a/arch/arm/mach-snapdragon/Kconfig
 +++ b/arch/arm/mach-snapdragon/Kconfig
-@@ -90,4 +90,14 @@ config QCOM_EL2_GUNYAH_EXIT_SUPPORT
+@@ -90,4 +90,19 @@ config QCOM_EL2_GUNYAH_EXIT_SUPPORT
  
  endchoice
  
@@ -16,6 +17,11 @@ index 2c182c7b..43e495e2 100644
 +	help
 +	  Print the console and each probed device on the display before any
 +	  video driver runs. Debugging aid for the Xiaomi 12T Pro.
++
++config DITING_FBTRACE_REFRESH
++	bool "Make the display engine refresh the command mode panel"
++	depends on DITING_FBTRACE
++	default y
 +
 +config DITING_FBTRACE_BASE
 +	hex "Framebuffer address for the early trace"
@@ -66,19 +72,27 @@ index d1003153..c59db047 100644
  	if (ret < 0)
 diff --git a/arch/arm/mach-snapdragon/fbtrace.c b/arch/arm/mach-snapdragon/fbtrace.c
 new file mode 100644
-index 00000000..81798b08
+index 00000000..86571aca
 --- /dev/null
 +++ b/arch/arm/mach-snapdragon/fbtrace.c
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,135 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Early trace on the framebuffer left on by ABL, before any driver runs.
 + * Works before relocation: state lives in .data, no allocation.
++ *
++ * The same text goes to the ramoops console zone: after a reset, Linux shows it
++ * in /sys/fs/pstore. The panel is a command mode one: it keeps its last image
++ * until a frame is sent, so the display engine is asked to refresh by itself.
 + */
 +#include <asm/armv8/mmu.h>
++#include <asm/io.h>
 +#include <asm/system.h>
 +#include <cpu_func.h>
++#include <fbtrace.h>
++#include <linux/bitops.h>
 +#include <linux/kernel.h>
++#include <linux/sizes.h>
 +#include <video_font_data.h>
 +#include <video_font_ter16x32.h>
 +
@@ -95,6 +109,52 @@ index 00000000..81798b08
 +static int row __section(".data") = TOP;
 +static int on __section(".data") = 1;
 +static int mapped __section(".data") = 0;
++
++/* ramoops node of the device tree: console zone first, 2 MiB */
++struct ram_zone {
++	u32 sig;
++	u32 start;
++	u32 size;
++	u8 data[];
++};
++
++#define ZONE		((struct ram_zone *)0xa7000000UL)
++#define ZONE_SIG	0x43474244
++#define ZONE_MAX	(SZ_64K)
++
++static u32 logged __section(".data") = 0;
++
++static void ram_log(const char *s)
++{
++	struct ram_zone *z = ZONE;
++	u32 from = logged;
++
++	for (; *s && logged < ZONE_MAX; s++)
++		z->data[logged++] = *s;
++	z->sig = ZONE_SIG;
++	z->start = logged;
++	z->size = logged;
++	flush_dcache_range((ulong)z, (ulong)z + 64);
++	flush_dcache_range(((ulong)z->data + from) & ~63UL,
++			   ALIGN((ulong)z->data + logged, 64));
++}
++
++/* DPU 8.1 (SM8450): INTF_1 refreshes the panel by itself, then start CTL_0 */
++void fbtrace_refresh(void)
++{
++#ifdef CONFIG_DITING_FBTRACE_REFRESH
++	ulong mdp = 0x0ae01000;
++	u32 cfg;
++
++	fbtrace_puts("ecran : lecture du moteur\n");
++	cfg = readl(mdp + 0x35000 + 0x2b4);
++	fbtrace_puts(cfg & BIT(31) ? "ecran : rafraichi par ABL\n" :
++				     "ecran : pas de rafraichissement, je l'active\n");
++	writel(BIT(31) | 1, mdp + 0x35000 + 0x2b4);
++	writel(1, mdp + 0x15000 + 0x1c);
++	fbtrace_puts("ecran : relance\n");
++#endif
++}
 +
 +static void clear_row(int y)
 +{
@@ -126,6 +186,7 @@ index 00000000..81798b08
 +{
 +	int x, y;
 +
++	ram_log(s);
 +	if (!on)
 +		return;
 +	if (dcache_status() && !mapped) {
@@ -151,7 +212,7 @@ index 00000000..81798b08
 +	flush_dcache_range((ulong)FB + row * STRIDE, (ulong)FB + (row + CH) * STRIDE);
 +}
 diff --git a/arch/arm/mach-snapdragon/mem_map.c b/arch/arm/mach-snapdragon/mem_map.c
-index f3d2308b..cc63edb2 100644
+index f3d2308b..8d19629e 100644
 --- a/arch/arm/mach-snapdragon/mem_map.c
 +++ b/arch/arm/mach-snapdragon/mem_map.c
 @@ -14,6 +14,7 @@
@@ -204,7 +265,7 @@ index f3d2308b..cc63edb2 100644
  	setup_pgtables();
  
  	pt_size = (uintptr_t)gd->arch.tlb_fillptr -
-@@ -220,11 +240,14 @@ void enable_caches(void)
+@@ -220,11 +240,15 @@ void enable_caches(void)
  	 * reserved regions as inacessible (PTE_TYPE_FAULT)
  	 */
  	if (qcom_memmap_source == QCOM_MEMMAP_SOURCE_SMEM ||
@@ -219,6 +280,7 @@ index f3d2308b..cc63edb2 100644
 +	fbtrace_puts("caches\n");
  	dcache_enable();
 +	fbtrace_puts("caches actives\n");
++	fbtrace_refresh();
  }
 diff --git a/common/console.c b/common/console.c
 index 54d12494..e7e5a3ab 100644
@@ -293,18 +355,50 @@ index 6646358a..b28830a2 100644
  		goto fail;
 diff --git a/include/fbtrace.h b/include/fbtrace.h
 new file mode 100644
-index 00000000..642f038c
+index 00000000..729b6e74
 --- /dev/null
 +++ b/include/fbtrace.h
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,13 @@
 +/* SPDX-License-Identifier: GPL-2.0+ */
 +#ifndef __FBTRACE_H
 +#define __FBTRACE_H
 +#ifdef CONFIG_DITING_FBTRACE
 +void fbtrace_puts(const char *s);
 +void fbtrace_off(void);
++void fbtrace_refresh(void);
 +#else
 +static inline void fbtrace_puts(const char *s) {}
 +static inline void fbtrace_off(void) {}
++static inline void fbtrace_refresh(void) {}
 +#endif
 +#endif
+diff --git a/lib/hang.c b/lib/hang.c
+index f3c3c896..f04aeebe 100644
+--- a/lib/hang.c
++++ b/lib/hang.c
+@@ -7,6 +7,10 @@
+  * u-boot.
+  */
+ 
++#include <fbtrace.h>
++#include <linux/arm-smccc.h>
++#include <linux/delay.h>
++#include <asm/psci.h>
+ #include <bootstage.h>
+ #include <hang.h>
+ #include <stdio.h>
+@@ -30,6 +34,14 @@ void hang(void)
+ 	bootstage_error(BOOTSTAGE_ID_NEED_RESET);
+ 	if (IS_ENABLED(CONFIG_SANDBOX))
+ 		os_exit(1);
++	if (IS_ENABLED(CONFIG_DITING_FBTRACE)) {
++		struct arm_smccc_res res;
++
++		/* The log is in RAM: back to Linux to read it */
++		fbtrace_puts("arret : redemarrage dans 5 s\n");
++		mdelay(5000);
++		arm_smccc_smc(ARM_PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &res);
++	}
+ 	for (;;)
+ 		;
+ }
