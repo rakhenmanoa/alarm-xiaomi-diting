@@ -11,7 +11,7 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 
 | Étape | Contenu | État |
 |---|---|---|
-| 1 | Menu à l'écran, boutons, **sans aucun accès au stockage** | 🟡 **menu affiché sur le téléphone** (23 déc. 2026, `ECRAN=2`) ; volume haut ajouté par le patch `0003`, à essayer ; journal en mémoire pas encore vu |
+| 1 | Menu à l'écran, boutons, **sans aucun accès au stockage** | ✅ menu et boutons (volume haut et bas, power) essayés sur le téléphone le 23 déc. 2026 ; journal en mémoire pas encore vu |
 | 2 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
 | 3 | Lecture de l'UFS | à faire (PHY SM8475, tensions CX et MX : voir le patch noyau 0937) |
 | 4 | Démarrer un noyau depuis `/boot` | à faire |
@@ -87,7 +87,8 @@ Pas encore vérifié : que ce redémarrage garde vraiment la mémoire sur le dit
 Si rien ne se passe après 3 minutes, power maintenu. `fastboot boot` n'écrit pas l'image, mais ABL peut
 toucher aux indicateurs du slot dans la GPT : vérifier ensuite `diting-boot-successful`.
 
-Boutons : volume haut/bas pour se déplacer, power pour valider (à confirmer).
+Boutons : volume haut/bas pour se déplacer (le menu boucle), power pour valider. Éviter « Exit » : il mène à
+une ligne de commande, inutilisable sans clavier.
 Pour sortir : « Redemarrer » dans le menu, ou power maintenu.
 
 Limite de l'essai QEMU : il vérifie le démarrage, l'affichage et le menu, pas
