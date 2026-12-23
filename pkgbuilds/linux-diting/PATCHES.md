@@ -37,3 +37,4 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0934** : pilote ICP de l'ISP matériel et son nœud device tree, désactivé (voir docs/isp-materiel.md)
 - **0935** : nœud device tree de l'ICP (voir 0934)
 - **0936** : canal virtuel n sur la sortie RDI n du CSID (données de phase du S5KHP1 sur VC 1)
+- **0937** : l'UFS demande lui-même les tensions CX et MX (niveaux du pilote Android gcc-waipio) ; sans l'écran pour les maintenir, la liaison décrochait à pleine vitesse
