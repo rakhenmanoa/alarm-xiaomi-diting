@@ -22,10 +22,20 @@ index 40c342e9..7f9e8299 100644
  	b	save_boot_params
  .globl	save_boot_params_ret
 diff --git a/arch/arm/mach-snapdragon/Kconfig b/arch/arm/mach-snapdragon/Kconfig
-index 2c182c7b..c1a9a2bb 100644
+index 2c182c7b..deaf8d11 100644
 --- a/arch/arm/mach-snapdragon/Kconfig
 +++ b/arch/arm/mach-snapdragon/Kconfig
-@@ -90,4 +90,28 @@ config QCOM_EL2_GUNYAH_EXIT_SUPPORT
+@@ -24,7 +24,8 @@ config SYS_MALLOC_LEN
+ 	default 0x800000
+ 
+ config LNX_KRNL_IMG_TEXT_OFFSET_BASE
+-	default 0x80000000
++	# offset 0 in the header, as Linux: TEXT_BASE is 0 here
++	default TEXT_BASE
+ 
+ config SPL_SHARES_INIT_SP_ADDR
+ 	# override the default from common/spl/Kconfig
+@@ -90,4 +91,28 @@ config QCOM_EL2_GUNYAH_EXIT_SUPPORT
  
  endchoice
  
