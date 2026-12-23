@@ -22,7 +22,7 @@ index 40c342e9..7f9e8299 100644
  	b	save_boot_params
  .globl	save_boot_params_ret
 diff --git a/arch/arm/mach-snapdragon/Kconfig b/arch/arm/mach-snapdragon/Kconfig
-index 2c182c7b..deaf8d11 100644
+index 2c182c7b..984b36cb 100644
 --- a/arch/arm/mach-snapdragon/Kconfig
 +++ b/arch/arm/mach-snapdragon/Kconfig
 @@ -24,7 +24,8 @@ config SYS_MALLOC_LEN
@@ -35,7 +35,7 @@ index 2c182c7b..deaf8d11 100644
  
  config SPL_SHARES_INIT_SP_ADDR
  	# override the default from common/spl/Kconfig
-@@ -90,4 +91,28 @@ config QCOM_EL2_GUNYAH_EXIT_SUPPORT
+@@ -90,4 +91,31 @@ config QCOM_EL2_GUNYAH_EXIT_SUPPORT
  
  endchoice
  
@@ -55,9 +55,12 @@ index 2c182c7b..deaf8d11 100644
 +	  4: main loop.
 +
 +config DITING_FBTRACE_REFRESH
-+	bool "Make the display engine refresh the command mode panel"
++	int "Refresh of the command mode panel"
 +	depends on DITING_FBTRACE
-+	default y
++	default 2
++	help
++	  0: leave the display engine as ABL set it, 1: let it refresh by
++	  itself (autorefresh), 2: send one frame after each update.
 +
 +config DITING_FBTRACE_BASE
 +	hex "Framebuffer address for the early trace"
@@ -109,10 +112,10 @@ index d1003153..44b1476b 100644
  	if (ret < 0)
 diff --git a/arch/arm/mach-snapdragon/fbtrace.c b/arch/arm/mach-snapdragon/fbtrace.c
 new file mode 100644
-index 00000000..496d9151
+index 00000000..5f074c8d
 --- /dev/null
 +++ b/arch/arm/mach-snapdragon/fbtrace.c
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,212 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Early trace on the framebuffer left on by ABL, before any driver runs.
@@ -130,8 +133,11 @@ index 00000000..496d9151
 +#include <fbtrace.h>
 +#include <linux/arm-smccc.h>
 +#include <linux/bitops.h>
++#include <linux/delay.h>
 +#include <linux/kernel.h>
 +#include <linux/sizes.h>
++#include <linux/string.h>
++#include <time.h>
 +#include <video_font_data.h>
 +#include <video_font_ter16x32.h>
 +
@@ -178,21 +184,69 @@ index 00000000..496d9151
 +			   ALIGN((ulong)z->data + logged, 64));
 +}
 +
-+/* DPU 8.1 (SM8450): INTF_1 refreshes the panel by itself, then start CTL_0 */
++/* DPU 8.1 (SM8450): CTL_0 drives INTF_1 */
++#define CTL0		(0x0ae01000UL + 0x15000)
++#define CTL_TOP		(CTL0 + 0x14)
++#define CTL_FLUSH	(CTL0 + 0x18)
++#define CTL_START	(CTL0 + 0x1c)
++#define CTL_INTF_ACTIVE	(CTL0 + 0xf4)
++#define INTF1		(0x0ae01000UL + 0x35000)
++#define TEAR_EN		(INTF1 + 0x284)
++#define TEAR_LINE	(INTF1 + 0x2b0)
++#define AUTOREFRESH	(INTF1 + 0x2b4)
++
++static int manual __section(".data") = 0;
++static ulong last_kick __section(".data") = 0;
++
++static void put_reg(const char *name, ulong addr)
++{
++	u32 v = readl(addr);
++	char s[12];
++	int i;
++
++	for (i = 0; i < 8; i++)
++		s[i] = "0123456789abcdef"[(v >> (28 - 4 * i)) & 15];
++	s[8] = ' ';
++	s[9] = 0;
++	fbtrace_puts(name);
++	fbtrace_puts(s);
++}
++
++/* Send one frame to the panel, at most every 20 ms */
++void fbtrace_kick(void)
++{
++	ulong now;
++
++	if (!manual)
++		return;
++	now = timer_get_us();
++	if (now - last_kick < 20000)
++		udelay(20000 - (now - last_kick));
++	writel(BIT(17), CTL_FLUSH);
++	writel(1, CTL_START);
++	last_kick = timer_get_us();
++}
++
 +void fbtrace_refresh(void)
 +{
-+#ifdef CONFIG_DITING_FBTRACE_REFRESH
-+	ulong mdp = 0x0ae01000;
-+	u32 cfg;
-+
-+	fbtrace_puts("ecran : lecture du moteur\n");
-+	cfg = readl(mdp + 0x35000 + 0x2b4);
-+	fbtrace_puts(cfg & BIT(31) ? "ecran : rafraichi par ABL\n" :
-+				     "ecran : pas de rafraichissement, je l'active\n");
-+	writel(BIT(31) | 1, mdp + 0x35000 + 0x2b4);
-+	writel(1, mdp + 0x15000 + 0x1c);
++	fbtrace_puts("ecran : ");
++	put_reg("auto=", AUTOREFRESH);
++	put_reg("te=", TEAR_EN);
++	put_reg("ligne=", TEAR_LINE);
++	put_reg("top=", CTL_TOP);
++	put_reg("flush=", CTL_FLUSH);
++	put_reg("intf=", CTL_INTF_ACTIVE);
++	fbtrace_puts("\n");
++	if (CONFIG_DITING_FBTRACE_REFRESH == 1) {
++		writel(BIT(31) | 1, AUTOREFRESH);
++		writel(1, CTL_START);
++	} else if (CONFIG_DITING_FBTRACE_REFRESH == 2) {
++		writel(0, AUTOREFRESH);
++		udelay(40000);
++		manual = 1;
++		fbtrace_kick();
++	}
 +	fbtrace_puts("ecran : relance\n");
-+#endif
 +}
 +
 +static void clear_row(int y)
@@ -244,6 +298,7 @@ index 00000000..496d9151
 +
 +void fbtrace_puts(const char *s)
 +{
++	const char *text = s;
 +	int x, y;
 +
 +	ram_log(s);
@@ -270,6 +325,8 @@ index 00000000..496d9151
 +		col++;
 +	}
 +	flush_dcache_range((ulong)FB + row * STRIDE, (ulong)FB + (row + CH) * STRIDE);
++	if (strchr(text, '\n'))
++		fbtrace_kick();
 +}
 diff --git a/arch/arm/mach-snapdragon/mem_map.c b/arch/arm/mach-snapdragon/mem_map.c
 index f3d2308b..631bf631 100644
@@ -430,12 +487,33 @@ index 2e3223e1..549fcc86 100644
  		/*
  		 * reset_type[31] = 0 (architectural)
  		 * reset_type[30:0] = 0 (SYSTEM_WARM_RESET)
+diff --git a/drivers/video/video-uclass.c b/drivers/video/video-uclass.c
+index 22183d00..745e553c 100644
+--- a/drivers/video/video-uclass.c
++++ b/drivers/video/video-uclass.c
+@@ -10,6 +10,7 @@
+ #include <cpu_func.h>
+ #include <cyclic.h>
+ #include <dm.h>
++#include <fbtrace.h>
+ #include <log.h>
+ #include <malloc.h>
+ #include <mapmem.h>
+@@ -528,6 +529,8 @@ int video_sync(struct udevice *vid, bool force)
+ 		priv->damage.yend = 0;
+ 	}
+ 
++	fbtrace_kick();
++
+ 	return 0;
+ }
+ 
 diff --git a/include/fbtrace.h b/include/fbtrace.h
 new file mode 100644
-index 00000000..c4d3887d
+index 00000000..887bbfe3
 --- /dev/null
 +++ b/include/fbtrace.h
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,19 @@
 +/* SPDX-License-Identifier: GPL-2.0+ */
 +#ifndef __FBTRACE_H
 +#define __FBTRACE_H
@@ -444,12 +522,14 @@ index 00000000..c4d3887d
 +void fbtrace_puts(const char *s);
 +void fbtrace_off(void);
 +void fbtrace_refresh(void);
++void fbtrace_kick(void);
 +void fbtrace_stage(int n);
 +void __noreturn diting_warm_reset(void);
 +#else
 +static inline void fbtrace_puts(const char *s) {}
 +static inline void fbtrace_off(void) {}
 +static inline void fbtrace_refresh(void) {}
++static inline void fbtrace_kick(void) {}
 +static inline void fbtrace_stage(int n) {}
 +#endif
 +#endif

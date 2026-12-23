@@ -1,6 +1,7 @@
 #!/bin/bash
 # Construit U-Boot pour le Xiaomi 12T Pro (diting) : uboot/out/boot-uboot.img
 #   construire.sh [N]   N=1..4 : image d'essai qui redémarre à l'étape N (out/boot-uboot-essaiN.img)
+#   ECRAN=0|1|2     rafraîchissement de la dalle : ABL seul, automatique, image par image
 # Ne flashe rien. Outils : aarch64-linux-gnu-gcc, bc, bison, flex, git, openssl,
 # gnutls, python, swig, xxd, mkbootimg.
 set -euo pipefail
@@ -21,7 +22,7 @@ git -C "$src" reset -q --hard "$commit"
 git -C "$src" clean -qfd
 for p in "$ici"/patches/*.patch; do git -C "$src" apply "$p"; done
 cp "$ici/diting.config" "$ici/diting.env" "$src/board/qualcomm/"
-echo "CONFIG_DITING_STOP_AT=$essai" >> "$src/board/qualcomm/diting.config"
+printf '%s\n' "CONFIG_DITING_STOP_AT=$essai" "CONFIG_DITING_FBTRACE_REFRESH=${ECRAN:-2}" >> "$src/board/qualcomm/diting.config"
 
 mkdir -p "$out"
 make -s -C "$src" O="$out/build" qcom_defconfig qcom-phone.config diting.config >/dev/null

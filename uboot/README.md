@@ -11,7 +11,7 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 
 | Étape | Contenu | État |
 |---|---|---|
-| 1 | Menu à l'écran, boutons, **sans aucun accès au stockage** | 🟡 **tourne sur le téléphone et affiche à l'écran** (23 déc. 2026, essais 1 à 4 réussis) ; menu, boutons et journal en mémoire à confirmer |
+| 1 | Menu à l'écran, boutons, **sans aucun accès au stockage** | 🟡 **tourne sur le téléphone** (23 déc. 2026, essais 1 à 4 réussis) ; l'écran affiche les premières lignes puis reste figé sur `[root_driver]` : rafraîchissement de la dalle à régler (`ECRAN=0`, `1` ou `2`). Menu, boutons et journal en mémoire pas encore vus |
 | 2 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
 | 3 | Lecture de l'UFS | à faire (PHY SM8475, tensions CX et MX : voir le patch noyau 0937) |
 | 4 | Démarrer un noyau depuis `/boot` | à faire |
@@ -47,8 +47,8 @@ U-Boot s'est bloqué avant.
 | 3 | tables de pages et caches actifs |
 | 4 | tout est initialisé, juste avant le menu |
 
-Résultat du 23 déc. 2026 sur le diting : les quatre étapes sont atteintes et l'image complète affiche à
-l'écran. Avant cela, écran noir. Deux changements ont été faits en même temps, on ne sait pas lequel était
+Résultat du 23 déc. 2026 sur le diting : les quatre étapes sont atteintes et l'image complète affiche ses
+premières lignes à l'écran. Avant cela, écran noir. Deux changements ont été faits en même temps, on ne sait pas lequel était
 nécessaire :
 
 - l'en-tête de l'image a un décalage de chargement de 0, comme Linux (il valait −2 Gio par défaut) ;
@@ -56,6 +56,12 @@ nécessaire :
 
 Témoin à faire d'abord : `fastboot boot` avec l'image `boot` de Linux qui marche. Si Linux ne démarre pas
 ainsi, c'est `fastboot boot` qui ne convient pas, pas U-Boot.
+
+## Rafraîchissement de la dalle
+
+La dalle est en mode commande : elle garde sa dernière image tant que le moteur d'affichage n'en envoie pas une
+autre. `ECRAN=N construire.sh` choisit la méthode : `0` ne touche à rien (réglages d'ABL), `1` rafraîchissement
+automatique (l'image se fige sur le téléphone), `2` une image envoyée après chaque mise à jour (par défaut).
 
 ## Essayer l'image complète
 
