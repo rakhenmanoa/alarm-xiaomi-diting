@@ -68,7 +68,7 @@ diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2.c b/drivers/media/pl
 index 753de5b2e..132141a4d 100644
 --- a/drivers/media/platform/qcom/iris/iris_hfi_gen2.c
 +++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2.c
-@@ -161,6 +161,23 @@ static const struct platform_inst_fw_cap inst_fw_cap_milos_dec[] = {
+@@ -1080,6 +1080,23 @@ static const struct platform_inst_fw_cap inst_fw_cap_sm8550_dec[] = {
  		.value = 1,
  		.hfi_id = HFI_PROP_PIC_ORDER_CNT_TYPE,
  	},
