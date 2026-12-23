@@ -4,11 +4,33 @@ SM8475: mark the no-map regions as faulting even with the memory map from
 ABL, and only inside the memory banks. The trace (display and ramoops),
 the panel refresh and the reset on hang are debugging aids.
 ---
+diff --git a/arch/arm/cpu/armv8/start.S b/arch/arm/cpu/armv8/start.S
+index 40c342e9..b035427c 100644
+--- a/arch/arm/cpu/armv8/start.S
++++ b/arch/arm/cpu/armv8/start.S
+@@ -53,6 +53,17 @@ _bss_end_ofs:
+ 	.quad	__bss_end - _start
+ 
+ reset:
++#if defined(CONFIG_DITING_STOP_AT) && CONFIG_DITING_STOP_AT == 1
++	/* diting test 1: warm reset from the very first instruction */
++	movz	x0, #0x0012
++	movk	x0, #0xc400, lsl #16	/* PSCI SYSTEM_RESET2, 64 bit */
++	mov	x1, xzr			/* architectural warm reset */
++	mov	x2, xzr
++	smc	#0
++	movz	x0, #0x0009		/* not supported: SYSTEM_RESET */
++	movk	x0, #0x8400, lsl #16
++	smc	#0
++#endif
+ 	/* Allow the board to save important registers */
+ 	b	save_boot_params
+ .globl	save_boot_params_ret
 diff --git a/arch/arm/mach-snapdragon/Kconfig b/arch/arm/mach-snapdragon/Kconfig
-index 2c182c7b..bbae4544 100644
+index 2c182c7b..c1a9a2bb 100644
 --- a/arch/arm/mach-snapdragon/Kconfig
 +++ b/arch/arm/mach-snapdragon/Kconfig
-@@ -90,4 +90,19 @@ config QCOM_EL2_GUNYAH_EXIT_SUPPORT
+@@ -90,4 +90,28 @@ config QCOM_EL2_GUNYAH_EXIT_SUPPORT
  
  endchoice
  
@@ -17,6 +39,15 @@ index 2c182c7b..bbae4544 100644
 +	help
 +	  Print the console and each probed device on the display before any
 +	  video driver runs. Debugging aid for the Xiaomi 12T Pro.
++
++config DITING_STOP_AT
++	int "Test: reset the phone at this stage (0: never)"
++	default 0
++	help
++	  Tells how far U-Boot goes without a display or a log: the phone comes
++	  back at once if the stage is reached, after the watchdog otherwise.
++	  1: first instruction, 2: device tree and memory read, 3: caches on,
++	  4: main loop.
 +
 +config DITING_FBTRACE_REFRESH
 +	bool "Make the display engine refresh the command mode panel"
@@ -41,7 +72,7 @@ index 2360b7c6..9c111551 100644
  ifeq ($(CONFIG_SPL_BUILD),y)
  obj-y += board_spl.o
 diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
-index d1003153..c59db047 100644
+index d1003153..44b1476b 100644
 --- a/arch/arm/mach-snapdragon/board.c
 +++ b/arch/arm/mach-snapdragon/board.c
 @@ -13,6 +13,7 @@
@@ -62,20 +93,21 @@ index d1003153..c59db047 100644
  	internal_valid = !fdt_check_header(internal_fdt);
  
  	/*
-@@ -110,6 +113,7 @@ int board_fdt_blob_setup(void **fdtp)
+@@ -110,6 +113,8 @@ int board_fdt_blob_setup(void **fdtp)
  			debug("No memory info in internal FDT, falling back to external\n");
  
  		ret = qcom_parse_memory(external_fdt, false);
 +		fbtrace_puts(ret < 0 ? "memoire : ERREUR\n" : "memoire : ok\n");
++		fbtrace_stage(2);
  	}
  
  	if (ret < 0)
 diff --git a/arch/arm/mach-snapdragon/fbtrace.c b/arch/arm/mach-snapdragon/fbtrace.c
 new file mode 100644
-index 00000000..86571aca
+index 00000000..ff3f4279
 --- /dev/null
 +++ b/arch/arm/mach-snapdragon/fbtrace.c
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,156 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * Early trace on the framebuffer left on by ABL, before any driver runs.
@@ -87,9 +119,11 @@ index 00000000..86571aca
 + */
 +#include <asm/armv8/mmu.h>
 +#include <asm/io.h>
++#include <asm/psci.h>
 +#include <asm/system.h>
 +#include <cpu_func.h>
 +#include <fbtrace.h>
++#include <linux/arm-smccc.h>
 +#include <linux/bitops.h>
 +#include <linux/kernel.h>
 +#include <linux/sizes.h>
@@ -177,6 +211,25 @@ index 00000000..86571aca
 +	flush_dcache_range((ulong)FB + row * STRIDE, (ulong)FB + (row + 2 * CH) * STRIDE);
 +}
 +
++/* A cold reset clears the RAM, and the log with it: ask for a warm one first */
++void __noreturn diting_warm_reset(void)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(ARM_PSCI_1_1_FN64_SYSTEM_RESET2, 0, 0, 0, 0, 0, 0, 0, &res);
++	arm_smccc_smc(ARM_PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &res);
++	for (;;)
++		;
++}
++
++void fbtrace_stage(int n)
++{
++	if (n != CONFIG_DITING_STOP_AT)
++		return;
++	fbtrace_puts("essai : etape atteinte, redemarrage\n");
++	diting_warm_reset();
++}
++
 +void fbtrace_off(void)
 +{
 +	on = 0;
@@ -212,7 +265,7 @@ index 00000000..86571aca
 +	flush_dcache_range((ulong)FB + row * STRIDE, (ulong)FB + (row + CH) * STRIDE);
 +}
 diff --git a/arch/arm/mach-snapdragon/mem_map.c b/arch/arm/mach-snapdragon/mem_map.c
-index f3d2308b..8d19629e 100644
+index f3d2308b..631bf631 100644
 --- a/arch/arm/mach-snapdragon/mem_map.c
 +++ b/arch/arm/mach-snapdragon/mem_map.c
 @@ -14,6 +14,7 @@
@@ -265,7 +318,7 @@ index f3d2308b..8d19629e 100644
  	setup_pgtables();
  
  	pt_size = (uintptr_t)gd->arch.tlb_fillptr -
-@@ -220,11 +240,15 @@ void enable_caches(void)
+@@ -220,11 +240,16 @@ void enable_caches(void)
  	 * reserved regions as inacessible (PTE_TYPE_FAULT)
  	 */
  	if (qcom_memmap_source == QCOM_MEMMAP_SOURCE_SMEM ||
@@ -280,6 +333,7 @@ index f3d2308b..8d19629e 100644
 +	fbtrace_puts("caches\n");
  	dcache_enable();
 +	fbtrace_puts("caches actives\n");
++	fbtrace_stage(3);
 +	fbtrace_refresh();
  }
 diff --git a/common/console.c b/common/console.c
@@ -311,7 +365,7 @@ index 54d12494..e7e5a3ab 100644
  	/* sandbox can send characters to stdout before it has a console */
  	if (IS_ENABLED(CONFIG_SANDBOX) && !(gd->flags & GD_FLG_SERIAL_READY)) {
 diff --git a/common/main.c b/common/main.c
-index 4b450455..81819ebc 100644
+index 4b450455..c0a5bc9f 100644
 --- a/common/main.c
 +++ b/common/main.c
 @@ -13,6 +13,7 @@
@@ -322,10 +376,11 @@ index 4b450455..81819ebc 100644
  #include <env.h>
  #include <fdtdec.h>
  #include <init.h>
-@@ -45,6 +46,7 @@ void main_loop(void)
+@@ -45,6 +46,8 @@ void main_loop(void)
  	const char *s;
  
  	bootstage_mark_name(BOOTSTAGE_ID_MAIN_LOOP, "main_loop");
++	fbtrace_stage(4);
 +	fbtrace_off();
  
  	if (IS_ENABLED(CONFIG_VERSION_VARIABLE))
@@ -353,51 +408,68 @@ index 6646358a..b28830a2 100644
  	ret = device_of_to_plat(dev);
  	if (ret)
  		goto fail;
+diff --git a/drivers/firmware/psci.c b/drivers/firmware/psci.c
+index 2e3223e1..549fcc86 100644
+--- a/drivers/firmware/psci.c
++++ b/drivers/firmware/psci.c
+@@ -284,7 +284,9 @@ void psci_sys_reset(u32 type)
+ 
+ 	reset2_supported = psci_is_system_reset2_supported();
+ 
+-	if (type == SYSRESET_WARM && reset2_supported) {
++	/* diting: a cold reset loses the log kept in RAM */
++	if ((type == SYSRESET_WARM || IS_ENABLED(CONFIG_DITING_FBTRACE)) &&
++	    reset2_supported) {
+ 		/*
+ 		 * reset_type[31] = 0 (architectural)
+ 		 * reset_type[30:0] = 0 (SYSTEM_WARM_RESET)
 diff --git a/include/fbtrace.h b/include/fbtrace.h
 new file mode 100644
-index 00000000..729b6e74
+index 00000000..c4d3887d
 --- /dev/null
 +++ b/include/fbtrace.h
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,17 @@
 +/* SPDX-License-Identifier: GPL-2.0+ */
 +#ifndef __FBTRACE_H
 +#define __FBTRACE_H
++#include <linux/compiler.h>
 +#ifdef CONFIG_DITING_FBTRACE
 +void fbtrace_puts(const char *s);
 +void fbtrace_off(void);
 +void fbtrace_refresh(void);
++void fbtrace_stage(int n);
++void __noreturn diting_warm_reset(void);
 +#else
 +static inline void fbtrace_puts(const char *s) {}
 +static inline void fbtrace_off(void) {}
 +static inline void fbtrace_refresh(void) {}
++static inline void fbtrace_stage(int n) {}
 +#endif
 +#endif
 diff --git a/lib/hang.c b/lib/hang.c
-index f3c3c896..f04aeebe 100644
+index f3c3c896..9c44a49f 100644
 --- a/lib/hang.c
 +++ b/lib/hang.c
-@@ -7,6 +7,10 @@
+@@ -7,6 +7,8 @@
   * u-boot.
   */
  
 +#include <fbtrace.h>
-+#include <linux/arm-smccc.h>
 +#include <linux/delay.h>
-+#include <asm/psci.h>
  #include <bootstage.h>
  #include <hang.h>
  #include <stdio.h>
-@@ -30,6 +34,14 @@ void hang(void)
+@@ -30,6 +32,14 @@ void hang(void)
  	bootstage_error(BOOTSTAGE_ID_NEED_RESET);
  	if (IS_ENABLED(CONFIG_SANDBOX))
  		os_exit(1);
 +	if (IS_ENABLED(CONFIG_DITING_FBTRACE)) {
-+		struct arm_smccc_res res;
-+
 +		/* The log is in RAM: back to Linux to read it */
 +		fbtrace_puts("arret : redemarrage dans 5 s\n");
 +		mdelay(5000);
-+		arm_smccc_smc(ARM_PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &res);
++#ifdef CONFIG_DITING_FBTRACE
++		diting_warm_reset();
++#endif
 +	}
  	for (;;)
  		;

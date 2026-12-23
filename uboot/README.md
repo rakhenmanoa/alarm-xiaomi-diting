@@ -20,12 +20,28 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 
 - `construire.sh` : télécharge U-Boot (commit figé), applique `patches/`, produit `out/boot-uboot.img`. Ne flashe rien, et s'arrête si un accès au stockage est activé.
 - `patches/0001` : horloges et broches du SM8450/SM8475, d'après les pilotes Linux.
-- `patches/0002` : trace à l'écran dès la première instruction (`DITING_FBTRACE`) et zones `no-map` interdites d'accès.
+- `patches/0002` : trace à l'écran et en mémoire (`DITING_FBTRACE`), essais par étape (`DITING_STOP_AT`), redémarrage à chaud, zones `no-map` interdites d'accès.
 - `diting.config`, `diting.env` : options et menu de l'étape 1.
 
 Le device tree n'est pas dans l'image : ABL transmet celui de `vendor_boot`, le même que pour Linux.
 
-## Essayer
+## Jusqu'où va U-Boot ? (essais sans écran ni journal)
+
+`construire.sh N` produit `out/boot-uboot-essaiN.img`, qui redémarre le téléphone dès que l'étape N est
+atteinte. Retour immédiat au logo : étape atteinte. Écran noir puis redémarrage au bout d'environ 2 min :
+U-Boot s'est bloqué avant.
+
+| Essai | Étape atteinte |
+|---|---|
+| 1 | première instruction : ABL lance bien U-Boot |
+| 2 | device tree d'ABL et mémoire lus |
+| 3 | tables de pages et caches actifs |
+| 4 | tout est initialisé, juste avant le menu |
+
+Témoin à faire d'abord : `fastboot boot` avec l'image `boot` de Linux qui marche. Si Linux ne démarre pas
+ainsi, c'est `fastboot boot` qui ne convient pas, pas U-Boot.
+
+## Essayer l'image complète
 
 Sans flasher, depuis fastboot :
 
@@ -33,16 +49,18 @@ Sans flasher, depuis fastboot :
 fastboot boot out/boot-uboot.img
 ```
 
-L'image écrit son journal dans la zone ramoops et redémarre seule : 30 s après le
-menu sans appui, ou 5 s après une erreur. Sous Linux ensuite :
+L'image écrit son journal dans la zone ramoops et redémarre seule : 30 s après le menu sans appui, ou 5 s
+après une erreur. Elle demande un redémarrage « à chaud » (PSCI SYSTEM_RESET2), car un redémarrage ordinaire
+laisse `pstore` vide. Sous Linux ensuite :
 
 ```sh
-sudo cat /sys/fs/pstore/console-ramoops*
+sudo sh -c 'cat /sys/fs/pstore/console-ramoops* /var/lib/systemd/pstore/*/console-ramoops*'
 ```
 
-Si rien ne se passe au bout d'une minute, power maintenu (le journal est alors
-souvent perdu). `fastboot boot` peut toucher aux indicateurs du slot dans la GPT
-(ABL efface « unbootable ») : vérifier ensuite `diting-boot-successful`.
+Pas encore vérifié : que ce redémarrage garde vraiment la mémoire sur le diting.
+
+Si rien ne se passe après 3 minutes, power maintenu. `fastboot boot` n'écrit pas l'image, mais ABL peut
+toucher aux indicateurs du slot dans la GPT : vérifier ensuite `diting-boot-successful`.
 
 Boutons : volume haut/bas pour se déplacer, power pour valider (à confirmer).
 Pour sortir : « Redemarrer » dans le menu, ou power maintenu.
