@@ -3,9 +3,16 @@
 Arch Linux ARM (aarch64) avec **Plasma Mobile** pour le Xiaomi 12T Pro / Redmi K50 Ultra
 (`diting`, Snapdragon 8+ Gen 1, SM8475).
 
-Tout le travail matériel vient de [royka1/diting-ubuntu](https://github.com/royka1/diting-ubuntu) :
-noyau mainline (7.4 ici, portage dans `pkgbuilds/linux-diting/ports/`) et ses 96 patches, DTB, extraction du firmware, audio, appels, modem, capteurs.
-Ce dépôt le réutilise tel quel, épinglé au commit `c68ff47`, et remplace la couche Ubuntu par :
+La **base matérielle** vient de [royka1/diting-ubuntu](https://github.com/royka1/diting-ubuntu)
+(commit `c68ff47`) : 96 patches noyau, DTB, extraction du firmware, audio, appels, modem, capteurs. Sans ce
+travail, ce dépôt n'existerait pas.
+
+Ce dépôt y **ajoute ses propres pilotes et corrections** (40 patches noyau `09xx` : dalle « 42 02 0a », tactile
+Goodix, vibreur, caméras frontale et macro, flash, infrarouge, USB hôte, profils d'énergie, ISP matériel…) et
+**porte l'ensemble sur Linux 7.4**. Le détail de qui a fait quoi est dans
+**[docs/origine.md](docs/origine.md)**.
+
+Il remplace aussi la couche Ubuntu par :
 
 - des **PKGBUILD** ;
 - **mkinitcpio** ;
@@ -81,11 +88,14 @@ caméra, bureau) est dans **[docs/contenu.md](docs/contenu.md)**.
 
 ## Limites connues
 
-Les mêmes que diting-ubuntu :
+Communes avec diting-ubuntu :
 
 - pas de VoLTE (les appels passent en 3G) ;
-- ne fonctionnent pas : lecteur d'empreintes, NFC, IR, encodeur vidéo (le vibreur, lui, marche ici avec le patch `0904`) ;
+- ne fonctionnent pas : NFC, encodeur vidéo ;
 - la caméra principale ne marche pas si votre unité a le capteur Samsung HM6 au lieu du HP1.
+
+Ajoutés ici : le vibreur (`0904`) et l'émetteur infrarouge (`0913`) marchent ; le lecteur d'empreintes capture
+des images du doigt, mais l'enrôlement est bloqué.
 
 Spécifique à cette version Arch :
 
