@@ -72,6 +72,13 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+  # à lire avant d'installer : ce qu'un build réussi ne montre pas (ne bloque rien)
+  rapport:
+    uses: ./.github/workflows/rapport-noyau.yml
+    with:
+      kver: ${{ inputs.kver }}
+      ref: ${{ inputs.ref }}
+
   tag:
     needs: paquet
     runs-on: ubuntu-latest

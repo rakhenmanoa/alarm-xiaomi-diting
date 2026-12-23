@@ -38,7 +38,13 @@ ont le même contexte. Le portage de `0092` avait ainsi réglé l'A702 au lieu d
   applique la série et compile. Une étiquette `noyau-<version>` marque les versions construites ; un
   patch qui ne s'applique plus fait échouer le run.
 
+- `rapport-noyau.yml` : avec chaque build, un rapport compare la nouvelle version à celle du PKGBUILD :
+  correctifs tombés dans une autre fonction ou à un endroit douteux, mémoire réservée du DTB, pilotes
+  sensibles modifiés (UFS, son, affichage, alimentation, modem, caméra). Il est dans le résumé du run et dans
+  l'artefact `rapport-<version>`. Il n'arrête jamais le build ; le lire **avant** d'installer.
+
 Un build réussi ne prouve pas que le noyau marche sur le téléphone.
+Le rapport ne le prouve pas non plus : il dit où regarder.
 
 ## Installation
 

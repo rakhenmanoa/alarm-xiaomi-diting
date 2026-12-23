@@ -1,0 +1,62 @@
+name: Rapport noyau
+
+# Ce qu'un build réussi ne montre pas : correctifs tombés ailleurs, mémoire
+# réservée et pilotes sensibles modifiés (.github/scripts/rapport-noyau.py).
+# Lancé avec chaque build de noyau.yml ; un échec ici ne bloque pas le paquet.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kver: {description: 'Version du noyau (vide : celle du PKGBUILD)', type: string}
+      base: {description: 'Version de référence (vide : celle du PKGBUILD)', type: string}
+  workflow_call:
+    inputs:
+      kver: {type: string}
+      ref: {type: string}
+
+permissions:
+  contents: read
+
+jobs:
+  rapport:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Outils
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq gcc-aarch64-linux-gnu device-tree-compiler flex bison bc libssl-dev
+      - name: Sources
+        id: s
+        env:
+          KVER: ${{ inputs.kver }}
+          BASE: ${{ inputs.base }}
+        run: |
+          eval "$(DITING_KVER= bash -c '. pkgbuilds/linux-diting/PKGBUILD; echo "ref=$_kver commit=$_ditingcommit"')"
+          KVER=${KVER:-$ref} BASE=${BASE:-$ref}
+          for v in "$KVER" "$BASE"; do
+            [[ $v =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || { echo "version invalide : $v"; exit 1; }
+            [ -f "/tmp/linux-$v.tar.xz" ] || curl -fsSL -o "/tmp/linux-$v.tar.xz" \
+              "https://cdn.kernel.org/pub/linux/kernel/v${v%%.*}.x/linux-$v.tar.xz"
+          done
+          mkdir /tmp/neuf /tmp/base
+          tar xf "/tmp/linux-$KVER.tar.xz" -C /tmp/neuf --strip-components=1
+          tar xf "/tmp/linux-$BASE.tar.xz" -C /tmp/base --strip-components=1
+          git clone -q https://github.com/royka1/diting-ubuntu /tmp/diting-ubuntu
+          git -C /tmp/diting-ubuntu checkout -q "$commit"
+          echo "kver=$KVER" >> "$GITHUB_OUTPUT"
+      - name: Rapport
+        run: |
+          python3 .github/scripts/rapport-noyau.py --base /tmp/base --neuf /tmp/neuf \
+            --paquet pkgbuilds/linux-diting --amont /tmp/diting-ubuntu/kernel/patches \
+            --cross aarch64-linux-gnu- --sortie "/tmp/rapport-${{ steps.s.outputs.kver }}.md"
+          cat /tmp/rapport-*.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rapport-${{ steps.s.outputs.kver }}
+          path: /tmp/rapport-*.md
+          retention-days: 90
