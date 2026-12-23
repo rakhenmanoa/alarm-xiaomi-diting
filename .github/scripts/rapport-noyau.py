@@ -298,7 +298,12 @@ def main():
               for c, x in doute]
         o.append("")
     if not (en or bouge or doute):
-        o += [f"✅ {len({c[0] for c in pn})} correctifs, {len(pn)} morceaux, tous au même endroit qu'avant.", ""]
+        total = f"{len({c[0] for c in pn})} correctifs, {len(pn)} morceaux"
+        if eb:
+            points += 1
+            o += [f"⚠️ {total} appliqués, mais **emplacements non comparés** : la série ne passe pas sur la référence.", ""]
+        else:
+            o += [f"✅ {total}, tous au même endroit qu'avant.", ""]
 
     o += ["## 2. Mémoire réservée", ""]
     mb, xb = memoire(a.base, a.cross) if not eb else (None, "série incomplète")
@@ -307,7 +312,8 @@ def main():
         points += 1
         o += ["❌ DTB non compilé :", "", "```", xn, "```", ""]
     elif mb is None:
-        o += [f"Pas de comparaison, DTB de référence non compilé ({xb.strip()[-200:]}).", ""]
+        points += 1
+        o += [f"⚠️ Pas de comparaison, DTB de référence non compilé ({xb.strip()[-200:]}).", ""]
     else:
         lignes = []
         for z in sorted(set(mb) | set(mn)):
