@@ -1,0 +1,18 @@
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+index 4ef2bd6e7..9f3e51e42 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+@@ -1194,7 +1194,12 @@ static const struct adreno_info a6xx_gpus[] = {
+ 			[ADRENO_FW_SQE] = "a702_sqe.fw",
+ 		},
+ 		.gmem = SZ_128K,
+-		.inactive_period = DRM_MSM_INACTIVE_PERIOD,
++		/*
++		 * The GMU sometimes stops answering the GPU_SET OOB request
++		 * when the GPU powers up, and then never initialises again.
++		 * Power the GPU down less often.
++		 */
++		.inactive_period = 1000,
+ 		.quirks = ADRENO_QUIRK_HAS_HW_APRIV,
+ 		.funcs = &a6xx_gmuwrapper_funcs,
+ 		.zapfw = "a702_zap.mbn",

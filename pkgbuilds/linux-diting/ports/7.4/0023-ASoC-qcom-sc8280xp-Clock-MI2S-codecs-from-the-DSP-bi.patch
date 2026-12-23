@@ -1,0 +1,240 @@
+diff --git a/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml b/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
+index dadefd41a..f53c3b3ab 100644
+--- a/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
++++ b/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
+@@ -79,6 +79,24 @@ properties:
+     $ref: /schemas/types.yaml#/definitions/string
+     description: User visible long sound card name
+ 
++  clocks:
++    minItems: 1
++    maxItems: 5
++    description:
++      DSP bit clocks of MI2S ports whose codecs need the clock running before
++      they are powered up (e.g. amplifiers locking a PLL to it).
++
++  clock-names:
++    minItems: 1
++    maxItems: 5
++    items:
++      enum:
++        - primary-mi2s
++        - secondary-mi2s
++        - tertiary-mi2s
++        - quaternary-mi2s
++        - quinary-mi2s
++
+ patternProperties:
+   ".*-dai-link$":
+     description:
+diff --git a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
+index 874b4a19c..92fe3f09a 100644
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
+@@ -2,6 +2,7 @@
+ // Copyright (c) 2022, Linaro Limited
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
++#include <linux/clk.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -108,8 +109,91 @@ struct sc8280xp_snd_data {
+ 	struct snd_soc_jack dp_jack[8];
+ 	const struct qcom_snd_soc_common *priv;
+ 	bool jack_setup;
++	/* optional DSP bit clocks of the I2S ports, enabled before the codecs */
++	struct clk *mi2s_clk[5];
++	unsigned int mi2s_bclk[5];
++	bool mi2s_clk_on[5];
+ };
+ 
++static const char * const sc8280xp_mi2s_clk_names[] = {
++	"primary-mi2s", "secondary-mi2s", "tertiary-mi2s",
++	"quaternary-mi2s", "quinary-mi2s",
++};
++
++/* Index of a port whose bit clock the board votes early, or -1 */
++static int sc8280xp_mi2s_index(struct sc8280xp_snd_data *data, unsigned int dai_id)
++{
++	int idx;
++
++	switch (dai_id) {
++	case PRIMARY_MI2S_RX ... QUATERNARY_MI2S_TX:
++		idx = (dai_id - PRIMARY_MI2S_RX) / 2;
++		break;
++	case QUINARY_MI2S_RX ... QUINARY_MI2S_TX:
++		idx = 4;
++		break;
++	/* TDM on the same serial interface uses the same bit clock and codecs */
++	case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
++		idx = (dai_id - PRIMARY_TDM_RX_0) / 16;
++		break;
++	default:
++		return -1;
++	}
++
++	return data->mi2s_clk[idx] ? idx : -1;
++}
++
++/*
++ * I2S codecs clocked by the DSP (e.g. a CS35L41 speaker pair). A stereo pair
++ * gets its own channel on RX1 and the other one on RX2, which the speaker
++ * protection firmware expects.
++ */
++static void sc8280xp_i2s_codecs_init(struct snd_soc_pcm_runtime *rtd)
++{
++	struct snd_soc_dai *codec_dai;
++	int i;
++
++	snd_soc_dai_set_fmt(snd_soc_rtd_to_cpu(rtd, 0), SND_SOC_DAIFMT_BP_FP);
++
++	for_each_rtd_codec_dais(rtd, i, codec_dai) {
++		unsigned int slots[2] = { i, !i };
++
++		snd_soc_dai_set_fmt(codec_dai, SND_SOC_DAIFMT_CBC_CFC |
++				    SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF);
++		if (rtd->dai_link->num_codecs == 2)
++			snd_soc_dai_set_channel_map(codec_dai, 0, NULL, 2, slots);
++		else if (rtd->dai_link->num_codecs > 2)
++			snd_soc_dai_set_channel_map(codec_dai, 0, NULL, 1, slots);
++	}
++}
++
++static int sc8280xp_i2s_codecs_hw_params(struct snd_pcm_substream *substream,
++					 struct snd_pcm_hw_params *params, int idx)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	struct snd_soc_dai *codec_dai;
++	unsigned int bclk;
++	int i, ret;
++
++	bclk = params_rate(params) * params_channels(params) *
++	       params_physical_width(params);
++	data->mi2s_bclk[idx] = bclk;
++
++	for_each_rtd_codec_dais(rtd, i, codec_dai) {
++		ret = snd_soc_component_set_sysclk(codec_dai->component, 0, 0,
++						   bclk, SND_SOC_CLOCK_IN);
++		if (ret && ret != -ENOTSUPP)
++			return ret;
++
++		ret = snd_soc_dai_set_sysclk(codec_dai, 0, bclk, SND_SOC_CLOCK_IN);
++		if (ret && ret != -ENOTSUPP)
++			return ret;
++	}
++
++	return 0;
++}
++
+ static const struct sc8280xp_dai_data *
+ sc8280xp_get_dai_data(const struct qcom_snd_soc_common *common,
+ 		      unsigned int id)
+@@ -240,6 +324,9 @@ static int sc8280xp_snd_init(struct snd_soc_pcm_runtime *rtd)
+ 			return ret;
+ 	}
+ 
++	if (sc8280xp_mi2s_index(data, cpu_dai->id) >= 0)
++		sc8280xp_i2s_codecs_init(rtd);
++
+ 	switch (cpu_dai->id) {
+ 	case WSA_CODEC_DMA_RX_0:
+ 	case WSA_CODEC_DMA_RX_1:
+@@ -307,7 +394,15 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 	case TX_CODEC_DMA_TX_0:
+ 	case TX_CODEC_DMA_TX_1:
+ 	case TX_CODEC_DMA_TX_2:
++		channels->min = 1;
++		break;
++	/*
++	 * Two microphones (Xiaomi Diting AMIC1 + AMIC5): keep both channels,
++	 * the voice call's dual-mic noise suppression needs them.
++	 */
+ 	case TX_CODEC_DMA_TX_3:
++		if (of_machine_is_compatible("xiaomi,diting"))
++			break;
+ 		channels->min = 1;
+ 		break;
+ 	default:
+@@ -372,6 +467,10 @@ static int sc8280xp_snd_hw_params(struct snd_pcm_substream *substream,
+ 			mclk_freq = dai_data->mclk_rate;
+ 	}
+ 
++	if (sc8280xp_mi2s_index(data, cpu_dai->id) >= 0)
++		return sc8280xp_i2s_codecs_hw_params(substream, params,
++						     sc8280xp_mi2s_index(data, cpu_dai->id));
++
+ 	switch (cpu_dai->id) {
+ 	case PRIMARY_MI2S_RX ... QUATERNARY_MI2S_TX:
+ 	case QUINARY_MI2S_RX ... QUINARY_MI2S_TX:
+@@ -466,15 +565,31 @@ static int sc8280xp_snd_prepare(struct snd_pcm_substream *substream)
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	int idx, ret;
+ 
+ 	if (data->priv->snd_prepare) {
+-		int ret;
+ 
+ 		ret = data->priv->snd_prepare(substream);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
++	/*
++	 * The DSP starts the I2S clocks only when the graph starts, after DAPM
++	 * has powered up the codecs. Codecs that lock a PLL to the bit clock
++	 * need it earlier: vote for it here.
++	 */
++	idx = sc8280xp_mi2s_index(data, cpu_dai->id);
++	if (idx >= 0 && !data->mi2s_clk_on[idx]) {
++		ret = clk_set_rate(data->mi2s_clk[idx], data->mi2s_bclk[idx]);
++		if (ret)
++			return ret;
++		ret = clk_prepare_enable(data->mi2s_clk[idx]);
++		if (ret)
++			return ret;
++		data->mi2s_clk_on[idx] = true;
++	}
++
+ 	return qcom_snd_sdw_prepare(substream, &data->stream_prepared[cpu_dai->id]);
+ }
+ 
+@@ -483,6 +598,12 @@ static int sc8280xp_snd_hw_free(struct snd_pcm_substream *substream)
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	int idx = sc8280xp_mi2s_index(data, cpu_dai->id);
++
++	if (idx >= 0 && data->mi2s_clk_on[idx]) {
++		clk_disable_unprepare(data->mi2s_clk[idx]);
++		data->mi2s_clk_on[idx] = false;
++	}
+ 
+ 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
+ }
+@@ -531,7 +652,7 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
+ 	struct snd_soc_card *card;
+ 	struct sc8280xp_snd_data *data;
+ 	struct device *dev = &pdev->dev;
+-	int ret;
++	int i, ret;
+ 
+ 	card = devm_kzalloc_obj(dev, *card);
+ 	if (!card)
+@@ -555,6 +676,14 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
+ 	    of_machine_is_compatible("arduino,monza"))
+ 		data->priv = &monza_priv_data;
+ 
++	for (i = 0; i < ARRAY_SIZE(sc8280xp_mi2s_clk_names); i++) {
++		data->mi2s_clk[i] = devm_clk_get_optional(dev, sc8280xp_mi2s_clk_names[i]);
++		if (IS_ERR(data->mi2s_clk[i]))
++			return dev_err_probe(dev, PTR_ERR(data->mi2s_clk[i]),
++					     "failed to get %s clock\n",
++					     sc8280xp_mi2s_clk_names[i]);
++	}
++
+ 	card->owner = THIS_MODULE;
+ 	card->dev = dev;
+ 	dev_set_drvdata(dev, card);

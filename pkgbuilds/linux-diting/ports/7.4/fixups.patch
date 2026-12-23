@@ -1,0 +1,189 @@
+diff --git a/drivers/media/i2c/gc02m1.c b/drivers/media/i2c/gc02m1.c
+index f00fd6496..572dd9f9c 100644
+--- a/drivers/media/i2c/gc02m1.c
++++ b/drivers/media/i2c/gc02m1.c
+@@ -408,6 +408,7 @@ static void gc02m1_update_pad_format(const struct gc02m1_mode *mode,
+ }
+ 
+ static int gc02m1_set_pad_format(struct v4l2_subdev *sd,
++				 const struct v4l2_subdev_client_info *ci,
+ 				 struct v4l2_subdev_state *state,
+ 				 struct v4l2_subdev_format *fmt)
+ {
+@@ -486,6 +487,7 @@ static int gc02m1_enum_frame_size(struct v4l2_subdev *sd,
+ }
+ 
+ static int gc02m1_get_selection(struct v4l2_subdev *sd,
++				const struct v4l2_subdev_client_info *ci,
+ 				struct v4l2_subdev_state *sd_state,
+ 				struct v4l2_subdev_selection *sel)
+ {
+@@ -517,7 +519,7 @@ static int gc02m1_init_state(struct v4l2_subdev *sd,
+ 		},
+ 	};
+ 
+-	gc02m1_set_pad_format(sd, state, &fmt);
++	gc02m1_set_pad_format(sd, NULL, state, &fmt);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/media/i2c/imx596.c b/drivers/media/i2c/imx596.c
+index 46b5460f9..4f7ac30ff 100644
+--- a/drivers/media/i2c/imx596.c
++++ b/drivers/media/i2c/imx596.c
+@@ -425,6 +425,7 @@ static void imx596_update_pad_format(const struct imx596_mode *mode,
+ }
+ 
+ static int imx596_set_pad_format(struct v4l2_subdev *sd,
++				 const struct v4l2_subdev_client_info *ci,
+ 				 struct v4l2_subdev_state *state,
+ 				 struct v4l2_subdev_format *fmt)
+ {
+@@ -503,6 +504,7 @@ static int imx596_enum_frame_size(struct v4l2_subdev *sd,
+ }
+ 
+ static int imx596_get_selection(struct v4l2_subdev *sd,
++				const struct v4l2_subdev_client_info *ci,
+ 				struct v4l2_subdev_state *sd_state,
+ 				struct v4l2_subdev_selection *sel)
+ {
+@@ -535,7 +537,7 @@ static int imx596_init_state(struct v4l2_subdev *sd,
+ 		},
+ 	};
+ 
+-	imx596_set_pad_format(sd, state, &fmt);
++	imx596_set_pad_format(sd, NULL, state, &fmt);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/media/i2c/s5k4h7.c b/drivers/media/i2c/s5k4h7.c
+index 8f863998b..308524624 100644
+--- a/drivers/media/i2c/s5k4h7.c
++++ b/drivers/media/i2c/s5k4h7.c
+@@ -414,6 +414,7 @@ static void s5k4h7_update_pad_format(struct s5k4h7 *s5k4h7,
+ }
+ 
+ static int s5k4h7_set_pad_format(struct v4l2_subdev *sd,
++				 const struct v4l2_subdev_client_info *ci,
+ 				 struct v4l2_subdev_state *state,
+ 				 struct v4l2_subdev_format *fmt)
+ {
+@@ -494,6 +495,7 @@ static int s5k4h7_enum_frame_size(struct v4l2_subdev *sd,
+ }
+ 
+ static int s5k4h7_get_selection(struct v4l2_subdev *sd,
++				const struct v4l2_subdev_client_info *ci,
+ 				struct v4l2_subdev_state *sd_state,
+ 				struct v4l2_subdev_selection *sel)
+ {
+@@ -533,7 +535,7 @@ static int s5k4h7_init_state(struct v4l2_subdev *sd,
+ 		},
+ 	};
+ 
+-	s5k4h7_set_pad_format(sd, state, &fmt);
++	s5k4h7_set_pad_format(sd, NULL, state, &fmt);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/media/i2c/s5khp1.c b/drivers/media/i2c/s5khp1.c
+index 93735d75a..f1823bf2e 100644
+--- a/drivers/media/i2c/s5khp1.c
++++ b/drivers/media/i2c/s5khp1.c
+@@ -542,6 +542,7 @@ static void s5khp1_update_pad_format(struct s5khp1 *s5khp1,
+ }
+ 
+ static int s5khp1_set_pad_format(struct v4l2_subdev *sd,
++				 const struct v4l2_subdev_client_info *ci,
+ 				 struct v4l2_subdev_state *state,
+ 				 struct v4l2_subdev_format *fmt)
+ {
+@@ -611,6 +612,7 @@ static int s5khp1_enum_frame_size(struct v4l2_subdev *sd,
+ }
+ 
+ static int s5khp1_get_selection(struct v4l2_subdev *sd,
++				const struct v4l2_subdev_client_info *ci,
+ 				struct v4l2_subdev_state *sd_state,
+ 				struct v4l2_subdev_selection *sel)
+ {
+@@ -647,7 +649,7 @@ static int s5khp1_init_state(struct v4l2_subdev *sd,
+ 		},
+ 	};
+ 
+-	s5khp1_set_pad_format(sd, state, &fmt);
++	s5khp1_set_pad_format(sd, NULL, state, &fmt);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/media/platform/qcom/camss/Kconfig b/drivers/media/platform/qcom/camss/Kconfig
+index a5be7ed12..f6b886cad 100644
+--- a/drivers/media/platform/qcom/camss/Kconfig
++++ b/drivers/media/platform/qcom/camss/Kconfig
+@@ -14,6 +14,7 @@ config VIDEO_QCOM_CAMSS_HARD_ISP
+ 	depends on QCOM_MDT_LOADER
+ 	depends on QCOM_SCM
+ 	depends on VIDEO_DEV
++	select QCOM_PAS
+ 	select V4L2_MEM2MEM_DEV
+ 	select VIDEOBUF2_DMA_CONTIG
+ 	help
+diff --git a/drivers/media/platform/qcom/camss/camss-icp.c b/drivers/media/platform/qcom/camss/camss-icp.c
+index f61fad7b4..b3d4a3cc7 100644
+--- a/drivers/media/platform/qcom/camss/camss-icp.c
++++ b/drivers/media/platform/qcom/camss/camss-icp.c
+@@ -9,6 +9,7 @@
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware.h>
++#include <linux/firmware/qcom/qcom_pas.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/interconnect.h>
+ #include <linux/interrupt.h>
+@@ -502,7 +503,7 @@ static int icp_boot(struct camss_icp *icp)
+ 		 icp_res->pas_id);
+ 	/* let a log saver write the message out before a possible reset */
+ 	msleep(1000);
+-	ret = qcom_scm_pas_auth_and_reset(icp_res->pas_id);
++	ret = qcom_pas_auth_and_reset(icp_res->pas_id);
+ 	if (ret) {
+ 		dev_err(icp->dev, "TZ auth_and_reset failed: %d\n", ret);
+ 		goto err_hfi;
+@@ -611,7 +612,7 @@ static int icp_boot(struct camss_icp *icp)
+ 
+ 	return 0;
+ err_running:
+-	qcom_scm_pas_shutdown(icp_res->pas_id);
++	qcom_pas_shutdown(icp_res->pas_id);
+ err_hfi:
+ 	icp_hfi_deinit_queues(&icp->hfi);
+ err_clk:
+@@ -1265,7 +1266,7 @@ static void camss_icp_remove(struct platform_device *pdev)
+ 	icp_res = icp->icp_res;
+ 	icp->hfi.ready = false;
+ 	writel(0, icp->cirq_base + CIRQ_OB_MASK);
+-	qcom_scm_pas_shutdown(icp_res->pas_id);
++	qcom_pas_shutdown(icp_res->pas_id);
+ 	writel(ICP_INIT_REQUEST_RESET, icp->csr_base + HFI_REG_HOST_ICP_INIT_REQ);
+ 
+ 	icp_hfi_deinit_queues(&icp->hfi);
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index 0c380e78c..da3debbbc 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -1563,6 +1563,8 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ 			apm->result.status = result->status;
+ 			if (result->status)
+ 				dev_err(dev, "Error (%d) Processing 0x%08x cmd\n", result->status,
++					result->opcode);
++
+ 			if (hdr->token == APM_MMAP_TOKEN_OOB) {
+ 				apm->oob_handle = 0;
+ 				apm->result.opcode = result->opcode;
+@@ -1579,8 +1581,6 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ 				break;
+ 			}
+ 
+-					result->opcode);
+-
+ 			graph_id = hdr->token & APM_MMAP_TOKEN_GID_MASK;
+ 			is_pos_buf = hdr->token & APM_MMAP_TOKEN_MAP_TYPE_POS_BUF;
+ 

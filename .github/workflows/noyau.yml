@@ -1,0 +1,89 @@
+name: Noyau linux-diting
+
+# Construit le paquet linux-diting en croisé (x86_64 -> aarch64), comme
+# scripts/20-construire-paquets.sh. Le paquet est dans les artefacts du run ;
+# un build réussi pose le tag noyau-<version>.
+
+on:
+  push:
+    branches: [main, linux-7.4]
+    paths: ['pkgbuilds/linux-diting/**', 'files/**']
+  workflow_dispatch:
+    inputs:
+      kver: {description: 'Version du noyau (vide : celle du PKGBUILD)', type: string}
+      ref: {description: 'Branche à construire (vide : la branche courante)', type: string}
+  workflow_call:
+    inputs:
+      kver: {type: string}
+      ref: {type: string}
+
+permissions:
+  contents: read
+
+jobs:
+  paquet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    container: archlinux:latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      commit: ${{ steps.v.outputs.commit }}
+    steps:
+      - name: Outils
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git aarch64-linux-gnu-gcc \
+            bc cpio perl python python-yaml dtc kmod zstd libarchive curl \
+            rust rust-src rust-bindgen clang
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Version et empreinte
+        id: v
+        env:
+          KVER: ${{ inputs.kver }}
+        run: |
+          git config --global --add safe.directory "$PWD"
+          if [ -z "$KVER" ]; then
+            KVER=$(DITING_KVER= bash -c '. pkgbuilds/linux-diting/PKGBUILD; echo "$_kver"')
+          fi
+          [[ $KVER =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || { echo "version invalide : $KVER"; exit 1; }
+          sha=$(curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v${KVER%%.*}.x/sha256sums.asc" |
+            awk -v f="linux-$KVER.tar.xz" '$2==f{print $1}')
+          [ -n "$sha" ] || { echo "linux-$KVER absent de sha256sums.asc"; exit 1; }
+          echo "version=$KVER" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Linux $KVER, sha256 \`$sha\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Construction
+        env:
+          DITING_KVER: ${{ steps.v.outputs.version }}
+          DITING_SHA256: ${{ steps.v.outputs.sha }}
+        run: |
+          useradd -m builder
+          chown -R builder: .
+          cd pkgbuilds/linux-diting
+          runuser -u builder -- env HOME=/home/builder makepkg -f --nodeps --skippgpcheck \
+            --config ../../files/makepkg-cross-aarch64.conf
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-diting-${{ steps.v.outputs.version }}
+          path: pkgbuilds/linux-diting/*.pkg.tar.zst
+          compression-level: 0
+          retention-days: 90
+          if-no-files-found: error
+
+  tag:
+    needs: paquet
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Marquer la version construite
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: noyau-${{ needs.paquet.outputs.version }}
+          SHA: ${{ needs.paquet.outputs.commit }}
+        run: |
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA"
+          fi

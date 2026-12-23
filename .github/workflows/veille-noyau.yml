@@ -1,0 +1,58 @@
+name: Veille noyau
+
+# Chaque lundi : si kernel.org a une version stable (hors -rc) plus récente
+# qui n'a pas encore été construite, essaie la série diting dessus et compile.
+# Un échec (patch qui ne s'applique plus, erreur de build) envoie le courriel
+# d'échec de GitHub ; le log dit quel patch bloque.
+
+on:
+  schedule:
+    - cron: '37 3 * * 1'   # lundi 06:37 à Madagascar
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  chercher:
+    runs-on: ubuntu-latest
+    outputs:
+      kver: ${{ steps.c.outputs.kver }}
+      ref: ${{ steps.c.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Nouvelle version ?
+        id: c
+        run: |
+          # tant que le portage 7.4 n'est pas fusionné dans main, on part de sa branche
+          if [ -f pkgbuilds/linux-diting/apply-series.sh ]; then
+            ref=$GITHUB_REF_NAME
+          else
+            ref=linux-7.4
+            git checkout -q "origin/$ref"
+          fi
+          base=$(DITING_KVER= bash -c '. pkgbuilds/linux-diting/PKGBUILD; echo "$_kver"')
+          last=$(curl -fsSL https://www.kernel.org/releases.json | jq -r '
+            .releases[]
+            | select((.moniker=="mainline" or .moniker=="stable") and (.iseol|not))
+            | .version | select(test("^[0-9]+(\\.[0-9]+){1,2}$"))' | sort -V | tail -n1)
+          [ -n "$last" ] || { echo "releases.json illisible"; exit 1; }
+          newest=$(printf '%s\n%s\n' "$base" "$last" | sort -V | tail -n1)
+          if [ "$newest" = "$base" ]; then last=$base; fi
+          if git rev-parse -q --verify "refs/tags/noyau-$last" >/dev/null; then
+            echo "Linux $last déjà construit." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Linux $last à construire (branche $ref)." >> "$GITHUB_STEP_SUMMARY"
+            echo "kver=$last" >> "$GITHUB_OUTPUT"
+            echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          fi
+
+  construire:
+    needs: chercher
+    if: needs.chercher.outputs.kver != ''
+    uses: ./.github/workflows/noyau.yml
+    with:
+      kver: ${{ needs.chercher.outputs.kver }}
+      ref: ${{ needs.chercher.outputs.ref }}
