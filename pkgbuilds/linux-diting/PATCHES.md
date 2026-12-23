@@ -38,3 +38,4 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0935** : nœud device tree de l'ICP (voir 0934)
 - **0936** : canal virtuel n sur la sortie RDI n du CSID (données de phase du S5KHP1 sur VC 1)
 - **0937** : l'UFS demande lui-même les tensions CX et MX (niveaux du pilote Android gcc-waipio) ; sans l'écran pour les maintenir, la liaison décrochait à pleine vitesse
+- **0938** : `fw_devlink.sync_state=timeout` (ligne de commande des images) traité comme `strict` : le relâchement forcé fait décrocher l’UFS ; `force-timeout` pour les essais
