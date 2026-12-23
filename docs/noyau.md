@@ -10,8 +10,8 @@ Retour au [README principal](../README.md).
 | Démarrage, Plasma Mobile, Wi-Fi | ✅ 7.4-5 |
 | Stockage UFS en `strict` | ✅ 16 Go lus à 1,5 Go/s, tous les compteurs d'erreur à 0 |
 | Caméra principale (capture brute), ICP et BPS | ✅ 7.4-5, nœud activé à la main ; aperçu et photo à confirmer |
-| Stabilité | ❌ jusqu'à la 7.4-9 : redémarrages au bout de quelques minutes. Cause trouvée et corrigée en 7.4-10 (`0941`, voir plus bas), à confirmer sur le téléphone |
-| Son, appels, Waydroid, autonomie | à vérifier |
+| Stabilité | 🟡 plantages de la 7.4-1 à la 7.4-9 expliqués (tas audio de l'ADSP, voir plus bas). Avec le correctif appliqué au DTB de la 7.4-5 : 16 Go de mémoire remplis en 5 passages, 16 Go lus, 0 plantage. Reste une journée d'usage normal |
+| Bureau, son, appels, écran éteint, Waydroid, autonomie | à vérifier avec le correctif (le son surtout, il touche la mémoire de l'ADSP) |
 
 **Ne pas utiliser les versions 7.4-1 à 7.4-9** : un plantage a coupé une mise à jour de pacman et tronqué des
 fichiers. La 7.4-10 réunit les corrections ci-dessous et n'a pas encore tourné sur le téléphone.
@@ -95,6 +95,28 @@ zone au DSP dès le démarrage, sans la réserver. Dès que Linux réutilisait u
 page à l'adresse `0xff203000`, dans la zone `0xff000000`–`0xffbfffff`. Le patch `0941` passe la zone en `no-map`,
 comme les autres device trees de la 7.4.
 
+Vérifier que la protection est active (`no-map` attendu, jamais `reusable`) :
+
+```sh
+ls /proc/device-tree/reserved-memory/adsp-rpc-remote-heap/ | grep -E 'no-map|reusable'
+```
+
+Corriger le DTB d'une version antérieure sans recompiler, puis reconstruire et écrire les images :
+
+```sh
+D=/boot/dtbs/qcom/sm8475-xiaomi-diting.dtb; N=/reserved-memory/adsp-rpc-remote-heap
+sudo fdtput -d $D $N reusable
+sudo fdtput -ts $D $N no-map ""
+```
+
+## Fréquence de l'UFS
+
+Linux fait varier l'horloge de l'UFS entre 75 et 300 MHz, valeurs du SM8450. Le device tree Xiaomi du SM8475
+donne 75 et **850 MHz**, avec une tension plus élevée au-dessus de 600 MHz. 300 MHz suffit pour environ
+1,5 Go/s en lecture. Ne pas monter plus haut sans demander aussi la tension et la bande passante
+correspondantes. Le palier de 150 MHz vient du patch `0937` ; ni Android ni la 7.2.10 ne l'utilisent, et ce
+patch n'a pas réglé les décrochages : à retirer s'il ne prouve pas son utilité.
+
 ## Mémoire de TrustZone
 
 Linux 7.4 a retiré de `sm8450.dtsi` les nœuds `trusted_apps_mem` (`0xea000000`, 57 Mio) et
@@ -123,6 +145,21 @@ Après le plantage :
 ```sh
 sudo sh -c 'cat /sys/fs/pstore/* /var/lib/systemd/pstore/* /var/lib/systemd/pstore/*/* 2>/dev/null' | tail -120
 ```
+
+## Mise à jour de pacman coupée par un plantage
+
+Le bureau peut ne plus démarrer parce que des fichiers sont tronqués, pas à cause des nouveaux paquets.
+Revenir d'abord sur un noyau stable, puis :
+
+```sh
+sudo rm -f /var/lib/pacman/db.lck                         # seulement si aucun pacman ne tourne
+sudo find /var/lib/pacman/local -type f -size 0           # fiches vides (normal pour les paquets sans fichier)
+sudo pacman -Qkk 2>&1 | grep tailles | grep ' /usr/'      # fichiers tronqués, plusieurs minutes
+pacman -Qu                                                # ce qui manque : finir avec « pacman -Su »
+```
+
+Réinstaller les paquets abîmés depuis `/var/cache/pacman/pkg`. Si la fiche d'un paquet est vide, pacman
+annonce des conflits de fichiers : `pacman -U --overwrite 'usr/*' <paquet>`, pour ce paquet seulement.
 
 ## Revenir à la version précédente
 

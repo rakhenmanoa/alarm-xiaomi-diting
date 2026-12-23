@@ -25,6 +25,9 @@ Retour au [README principal](../README.md).
   vers 20 s les votes laissés par le bootloader, et la liaison UFS accumule les erreurs (`dl_err`, `pa_err`,
   `ufshcd_err_handler`) quelques secondes après, en 7.2.10 comme en 7.4. Avec `strict` : 0 erreur. Le
   patch noyau `0938` impose `strict` ; `/proc/cmdline` affiche toujours `timeout`. Voir [noyau.md](noyau.md).
+- **Plantages au hasard en 7.4** (`synchronous external abort`) : `fastrpc` donne maintenant tout le tas audio
+  à l'ADSP dès le démarrage, alors que le DTS du diting le laissait prêter à Linux (`reusable`). Corrigé par
+  le patch noyau `0941`. Voir [noyau.md](noyau.md).
 - **Vibreur** : aucun pilote mainline pour le bloc haptique haute tension du PM8350B ; le patch noyau `0904` ajoute un pilote minimal (vibration constante, ff-memless, séquence du pilote `qcom-hv-haptics`, Vmax 2000 mV) et le nœud DT. Plasma Mobile vibre par feedbackd (`org.sigxcpu.Feedback.Haptic`) ; diting-device en dépend et installe la règle udev `90-diting-vibreur.rules` (`FEEDBACKD_TYPE=vibra`). Test : `diting-vibrate 300 100` ou `fbcli -e phone-incoming-call`. Pour tester sans recompiler le paquet : `extra/pm8350b-haptics/`.
 - **PolicyKit** : sans règle, appels et USSD sont refusés à plasma-dialer ; diting-device installe `50-diting-modemmanager.rules` (groupe wheel).
 - **Waydroid : « espace insuffisant » dans le Play Store**, stockage partagé jamais monté : le manifeste du vendor déclare le HAL OMX sans service, `mediaserver` l'attend sans fin. Correction par un overlay Waydroid, voir [waydroid-stockage-mediaserver.md](waydroid-stockage-mediaserver.md).
