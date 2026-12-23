@@ -40,3 +40,4 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0937** : l'UFS demande lui-même les tensions CX et MX (niveaux du pilote Android gcc-waipio) ; sans l'écran pour les maintenir, la liaison décrochait à pleine vitesse
 - **0938** : `fw_devlink.sync_state=timeout` (ligne de commande des images) traité comme `strict` : le relâchement forcé fait décrocher l’UFS ; `force-timeout` pour les essais
 - **0939** : ICP/BPS activé dans le DTS du diting ; le paquet bloque le chargement automatique du module (camera-icp.service le charge après le réveil de la caméra)
+- **0940** : garde réservées les deux zones de TrustZone (0xea000000 et 0xed900000, 116 Mio) retirées de sm8450.dtsi en 7.4 ; sinon Linux s’en sert et plante (`synchronous external abort`)

@@ -8,7 +8,7 @@ pkgname=linux-diting
 _kver="${DITING_KVER:-7.4}"
 _ditingcommit=c68ff47db94792fb5fd608e98d1ae489c2e592b1
 pkgver=${_kver}
-pkgrel=8
+pkgrel=9
 pkgdesc="Linux ${_kver} pour le Xiaomi 12T Pro / Redmi K50 Ultra (diting, SM8475)"
 arch=(aarch64)
 url="https://github.com/royka1/diting-ubuntu"
@@ -16,7 +16,7 @@ license=(GPL-2.0-only)
 depends=(coreutils kmod mkinitcpio)
 optdepends=('diting-device: images boot/vendor_boot et intégration matérielle')
 # rust* et clang : Binder (Waydroid) n'existe plus qu'en Rust depuis Linux 7.4
-makedepends=(bc flex bison git perl python cpio rust rust-src rust-bindgen clang)
+makedepends=(dtc bc flex bison git perl python cpio rust rust-src rust-bindgen clang)
 options=(!strip !debug)
 backup=("etc/mkinitcpio.d/${pkgbase}.preset")
 source=("https://cdn.kernel.org/pub/linux/kernel/v${_kver%%.*}.x/linux-${_kver}.tar.xz"
@@ -126,6 +126,12 @@ package() {
       { echo "module manquant : $m"; return 1; }
   done
 
+  # mémoire de TrustZone et de l'hyperviseur : une zone oubliée fait planter le téléphone
+  local z
+  for z in 80000000 80c00000 bb000000 e0000000 e0600000 e0b00000 e8800000 e8900000 e9b00000 ea000000 ed900000; do
+    fdtget arch/arm64/boot/dts/qcom/sm8475-xiaomi-diting.dtb "/reserved-memory/memory@$z" reg >/dev/null ||
+      { echo "zone réservée absente du DTB : $z"; return 1; }
+  done
   install -Dm644 arch/arm64/boot/dts/qcom/sm8475-xiaomi-diting.dtb \
     "$pkgdir/boot/dtbs/qcom/sm8475-xiaomi-diting.dtb"
   install -Dm644 .config "$pkgdir/usr/share/doc/$pkgname/config"

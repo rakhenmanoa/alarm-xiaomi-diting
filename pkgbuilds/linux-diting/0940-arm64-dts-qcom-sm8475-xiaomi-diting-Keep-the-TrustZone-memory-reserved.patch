@@ -1,0 +1,34 @@
+From: Fanasina <noreply@example.invalid>
+Subject: [PATCH] arm64: dts: qcom: sm8475-xiaomi-diting: Keep the TrustZone memory reserved
+
+Linux 7.4 removed trusted_apps_mem and trusted_apps_ext_mem from
+sm8450.dtsi. The phone then dies within minutes with a synchronous external
+abort, which is what touching memory owned by the secure world gives. Reserve
+both regions again, as with Linux 7.2, which did not show this. Not yet
+confirmed on the device.
+
+---
+--- a/arch/arm64/boot/dts/qcom/sm8475-xiaomi-diting.dts
++++ b/arch/arm64/boot/dts/qcom/sm8475-xiaomi-diting.dts
+@@ -177,6 +177,21 @@
+ 			reg = <0x0 0xb8000000 0x0 0x2b00000>;
+ 			no-map;
+ 		};
++
++		/*
++		 * TrustZone applications. Linux 7.4 dropped both nodes from
++		 * sm8450.dtsi; keep them, as touching memory of the secure
++		 * world is a synchronous external abort.
++		 */
++		trusted_apps_mem: memory@ea000000 {
++			reg = <0x0 0xea000000 0x0 0x3900000>;
++			no-map;
++		};
++
++		trusted_apps_ext_mem: memory@ed900000 {
++			reg = <0x0 0xed900000 0x0 0x3b00000>;
++			no-map;
++		};
+ 	};
+ 
+ 	/*

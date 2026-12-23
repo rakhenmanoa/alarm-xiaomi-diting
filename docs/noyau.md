@@ -10,10 +10,11 @@ Retour au [README principal](../README.md).
 | Démarrage, Plasma Mobile, Wi-Fi | ✅ 7.4-5 |
 | Stockage UFS en `strict` | ✅ 16 Go lus à 1,5 Go/s, tous les compteurs d'erreur à 0 |
 | Caméra principale (capture brute), ICP et BPS | ✅ 7.4-5, nœud activé à la main ; aperçu et photo à confirmer |
-| Écran éteint | ⚠️ un plantage du noyau le 23 déc. 2026 (`synchronous external abort`), pilote non identifié |
+| Stabilité | ❌ jusqu'à la 7.4-8 : redémarrages au bout de quelques minutes (`synchronous external abort`) ; cause très probable corrigée en 7.4-9 (`0940`, voir plus bas), à confirmer sur le téléphone |
 | Son, appels, Waydroid, autonomie | à vérifier |
 
-La 7.4-8 réunit les corrections ci-dessous ; elle n'a pas encore tourné sur le téléphone.
+**Ne pas utiliser les versions 7.4-1 à 7.4-8.** La 7.4-9 réunit les corrections ci-dessous ; elle n'a pas encore
+tourné sur le téléphone.
 
 ## Contenu du paquet
 
@@ -84,6 +85,19 @@ toujours `timeout`. En contrepartie, certains votes restent au maximum (consomma
 `fw_devlink.sync_state=force-timeout` rend l'ancien comportement, pour les essais.
 
 Reste à trouver quel fournisseur est en cause : `gcc`, `gpucc`, `mc_virt` ou `aggre2`.
+
+## Mémoire de TrustZone
+
+Linux 7.4 a retiré de `sm8450.dtsi` les nœuds `trusted_apps_mem` (`0xea000000`, 57 Mio) et
+`trusted_apps_ext_mem` (`0xed900000`, 59 Mio). La 7.2.10 les gardait réservées. Si TrustZone
+les utilise, Linux plante dès qu'il y touche, avec exactement l'erreur observée. Le patch `0940` les
+réserve de nouveau ; l'effet reste à confirmer sur le téléphone. Voir aussi [ram/README.md](../ram/README.md).
+
+À chaque nouvelle version, comparer les `reserved-memory` du DTB avec la version précédente :
+
+```sh
+fdtget -l /boot/dtbs/qcom/sm8475-xiaomi-diting.dtb /reserved-memory
+```
 
 ## Plantage ou gel : récupérer la trace
 
