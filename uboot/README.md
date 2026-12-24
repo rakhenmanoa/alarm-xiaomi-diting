@@ -19,7 +19,7 @@ tout récent : garder les images de retour sur le PC.
 | 3 | Démarrer le noyau de `/boot` | ✅ essayé sur le téléphone le 24 déc. 2026, avec `fastboot boot` puis depuis `boot_a` |
 | 4 | Device tree de `/boot`, démarrage automatique, noyau de secours | ✅ essayés sur le téléphone le 24 déc. 2026 |
 | 5 | Recovery : menu tactile, console série et SSH par USB | ✅ essayée sur le téléphone le 24 déc. 2026, avec `fastboot boot` |
-| 6 | USB hôte dans U-Boot, démarrage depuis une clé | 🟡 contrôleur démarré sur le téléphone le 24 déc. 2026, clé pas encore vue (pas de courant) |
+| 6 | USB hôte dans U-Boot, démarrage depuis une clé | ✅ essayé sur le téléphone le 24 déc. 2026 (Snake sur une clé FAT32, simple adaptateur), avec `fastboot boot` |
 
 ## Contenu
 
@@ -187,15 +187,15 @@ Ensuite :
 
 ## Clé USB
 
-**Essais en cours sur le téléphone.** U-Boot prend la première partition (FAT32 ou ext4, sur les deux premiers disques USB) qui
+Essayé sur le téléphone le 24 déc. 2026 avec le Snake ci-dessous ; un système complet sur la clé reste à essayer. U-Boot prend la première partition (FAT32 ou ext4, sur les deux premiers disques USB) qui
 contient `/boot/vmlinuz-linux-diting`, avec l'initramfs et le device tree aux mêmes chemins que sur le téléphone.
 Cette partition devient la racine de Linux (`root=PARTUUID=…`), et le port reste en mode hôte.
 
 - **Alimentation** : sous Linux, c'est le firmware de l'ADSP qui fournit le 5 V. Dans U-Boot, `usb_vbus on` (`patches/0012`)
   l'active dans le PM8350B, seulement si un accessoire est détecté et si le port n'est pas déjà alimenté. Le courant est
   coupé si on ne démarre pas sur la clé. Registres trouvés en comparant `/sys/kernel/debug/regmap/0-03/registers` avec
-  et sans clé : `2750` (commande), `2910` (5 V présent), `2b08` et `2b0b` (accessoire). **Pas encore essayé** ; le PMIC
-  peut refuser l'écriture, réservée à l'ADSP. Dans ce cas, il faut un hub USB-C alimenté.
+  et sans clé : `2750` (commande), `2910` (5 V présent), `2b08` et `2b0b` (accessoire). Essayé avec un simple
+  adaptateur : la clé est alimentée par le téléphone.
 - Les régulateurs du répéteur PTN3222 sont ceux laissés par ABL.
 - Noyau de Xiaomi (`MiCode/Xiaomi_Kernel_OpenSource`, `bsp-diting-s-oss`, et `MiCode/kernel_devicetree`, `diting-s-oss`) :
   le 5 V y est aussi laissé au firmware de l'ADSP. Il règle en plus le répéteur par I2C en mode hôte (`06`=40, `07`=22,
