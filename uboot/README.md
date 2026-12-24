@@ -119,8 +119,9 @@ l'interface USB, puis `sudo ip addr add 172.16.42.2/24 dev <interface>` et
 #### Dans la partition `recovery_a`
 
 `/boot/recovery` est dans `userdata` : si ce système de fichiers est abîmé, la recovery est perdue avec lui.
-`sudo diting-recovery partition` en met une copie dans `recovery_a`, que U-Boot essaie en premier. **Vérifié dans
-QEMU (y compris avec `userdata` détruit), pas encore sur le téléphone.** À relancer après chaque `construire`.
+`sudo diting-recovery partition` en met une copie dans `recovery_a`, que U-Boot essaie en premier. Écrite et
+démarrée sur le téléphone le 24 déc. 2026 ; le cas d'un `userdata` détruit n'a été essayé que dans QEMU. À relancer
+après chaque `construire`.
 
 - L'original est sauvegardé une fois dans `/var/lib/diting/recovery_a-origine.img` : le copier sur le PC.
   `recovery_b` n'est pas touchée, sauf avec `sudo diting-recovery partition b` (copie de rechange).
@@ -178,6 +179,28 @@ Ensuite :
   (`diting-device` 0.1.25-6 ou plus récent ; les versions d'avant l'écrasent sans prévenir) ;
 - après une mise à jour qui a bien démarré : `sudo diting-secours enregistrer` ;
 - un changement de `/etc/diting/cmdline` n'a d'effet qu'une fois `vendor_boot` réécrit.
+
+## Slot `b` en secours
+
+Essayé sur le téléphone le 24 déc. 2026 : Linux démarre et fonctionne depuis le slot `b`. Il sert si `boot_a` ou
+`vendor_boot_a` est abîmé, ou si ABL abandonne le slot `a`. `userdata` est commun aux deux slots.
+
+Ceci **remplace le démarrage d'Android** du slot `b` : garder sur le PC les images `boot_b`, `vendor_boot_b` et `dtbo_b`
+d'origine. Vérifier d'abord que les firmwares de démarrage (`xbl`, `xbl_config`, `abl`, `tz`, `hyp`…) sont identiques
+sur `a` et `b` : ils l'étaient ici. Puis, sous Linux, démarré sur `a` :
+
+```sh
+for p in boot vendor_boot dtbo; do
+	sudo dd if=/dev/disk/by-partlabel/${p}_a of=/dev/disk/by-partlabel/${p}_b bs=4M conv=fsync
+	sudo cmp /dev/disk/by-partlabel/${p}_a /dev/disk/by-partlabel/${p}_b && echo "$p : copie ok"
+done
+sudo diting-recovery partition b
+```
+
+Changer de slot, en fastboot : `fastboot set_active b` (ou `a`), puis `fastboot reboot`. Ensuite, réparer la table de
+secours comme après un flash (`diting-reparer-gpt`).
+
+Ne recopier un nouvel U-Boot ou un nouveau `vendor_boot` sur `b` qu'après l'avoir validé sur `a`.
 
 ## Passer en fastboot
 
