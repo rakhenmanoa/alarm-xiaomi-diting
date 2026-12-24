@@ -19,7 +19,7 @@ tout récent : garder les images de retour sur le PC.
 | 3 | Démarrer le noyau de `/boot` | ✅ essayé sur le téléphone le 24 déc. 2026, avec `fastboot boot` puis depuis `boot_a` |
 | 4 | Device tree de `/boot`, démarrage automatique, noyau de secours | ✅ essayés sur le téléphone le 24 déc. 2026 |
 | 5 | Recovery : menu tactile, console série et SSH par USB | ✅ essayée sur le téléphone le 24 déc. 2026, avec `fastboot boot` |
-| 6 | USB hôte dans U-Boot, démarrage depuis une clé | ✅ essayé sur le téléphone le 24 déc. 2026 (Snake sur une clé FAT32, simple adaptateur), avec `fastboot boot` ; depuis `boot_a`, correction `0014` à essayer |
+| 6 | USB hôte dans U-Boot, démarrage depuis une clé | ✅ essayé sur le téléphone le 24 déc. 2026 (Snake sur une clé FAT32, simple adaptateur), avec `fastboot boot` puis depuis `boot_a` |
 
 ## Contenu
 
@@ -199,7 +199,7 @@ Cette partition devient la racine de Linux (`root=PARTUUID=…`), et le port res
   adaptateur : la clé est alimentée par le téléphone.
 - **Répéteur PTN3222** : ABL ne laisse son alimentation L2B allumée qu'après avoir servi au fastboot. Sans elle, la clé
   marchait avec `fastboot boot` mais pas depuis `boot_a` (`VBUS: on`, `device absent`, constaté le 24 déc. 2026). U-Boot
-  l'allume donc lui-même (`patches/0014`), et c'est sa seule demande au RPMh. **Correction pas encore essayée.** La ligne
+  l'allume donc lui-même (`patches/0014`), et c'est sa seule demande au RPMh. Essayé depuis `boot_a` le 24 déc. 2026. La ligne
   `USB supplies:` montre l'état des quatre alimentations de l'USB ; les trois autres sont lues, jamais modifiées.
 - Noyau de Xiaomi (`MiCode/Xiaomi_Kernel_OpenSource`, `bsp-diting-s-oss`, et `MiCode/kernel_devicetree`, `diting-s-oss`) :
   le 5 V y est aussi laissé au firmware de l'ADSP. Il règle en plus le répéteur par I2C en mode hôte (`06`=40, `07`=22,
