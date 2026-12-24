@@ -1,14 +1,17 @@
 #!/bin/bash
 # Garde une copie du noyau qui tourne, pour l'entrée « noyau de secours » de U-Boot.
 #   diting-secours enregistrer   copie le noyau en cours dans /boot/secours
-#   diting-secours etat          montre ce qui est enregistré
+#   diting-secours etat          montre ce qui est enregistré et le noyau en cours
+#   diting-secours avis          prévient sur le bureau si on est sur le secours
 set -euo pipefail
 boot="${BOOT:-/boot}" modules="${MODULES:-/usr/lib/modules}"
 garde="${GARDE:-/usr/lib/modules-secours}" version="${PROC_VERSION:-/proc/version}"
 s="$boot/secours"
+marque="${MARQUE:-/proc/device-tree/chosen/diting,secours}" # posée par U-Boot
 
 case "${1:-}" in
 enregistrer)
+	[ ! -e "$marque" ] || { echo "déjà sur le noyau de secours : rien à enregistrer" >&2; exit 1; }
 	[ "$(id -u)" = 0 ] || { echo "à lancer avec sudo" >&2; exit 1; }
 	noyau="$boot/vmlinuz-linux-diting"
 	init="$boot/initramfs-linux-diting.img"
@@ -41,9 +44,23 @@ enregistrer)
 	echo "Noyau de secours enregistré :"
 	cat "$s/version"
 	;;
+avis)
+	[ -e "$marque" ] || exit 0
+	# Urgence « critique » : l'avis reste affiché jusqu'à ce qu'on le ferme.
+	for _ in $(seq 30); do
+		busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications \
+			org.freedesktop.Notifications Notify 'susssasa{sv}i' \
+			"Noyau de secours" 0 dialog-warning "NOYAU DE SECOURS" \
+			"Démarré avec $(uname -r), depuis /boot/secours. Le noyau normal n'est pas utilisé." \
+			0 1 urgency y 2 0 >/dev/null 2>&1 && exit 0
+		sleep 2
+	done
+	echo "bureau injoignable" >&2; exit 1
+	;;
 etat)
+	if [ -e "$marque" ]; then echo "En cours : NOYAU DE SECOURS"; else echo "En cours : noyau normal"; fi
 	if [ -f "$s/version" ]; then cat "$s/version"; ls -l "$s"; else echo "aucun noyau de secours"; fi
 	;;
 *)
-	sed -n '2,4s/^# \{0,1\}//p' "$0"; exit 1 ;;
+	sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac

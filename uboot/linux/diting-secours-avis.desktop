@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Avis du noyau de secours
+Comment=Prévient quand le téléphone a démarré sur le noyau de secours
+Exec=/usr/local/bin/diting-secours avis
+Icon=dialog-warning
+NoDisplay=true

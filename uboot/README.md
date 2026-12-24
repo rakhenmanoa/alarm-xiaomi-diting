@@ -27,7 +27,8 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 - `patches/0005` : UFS du SM8475 (réglages du PHY et horloges d'après Linux), lecture seule, vitesse limitée.
 - `patches/0006` : commande `reboot_mode bootloader`, pour repasser en fastboot depuis le menu.
 - `patches/0007` : commande `abl_fdt`, qui complète le device tree de `/boot` avec les données d'ABL.
-- `linux/` : outil et service pour le noyau de secours, à installer sur le téléphone.
+- `patches/0008` : commande `banner`, le bandeau « SECOURS ».
+- `linux/` : outil, service et avertissement pour le noyau de secours, à installer sur le téléphone.
 - `diting.config`, `diting.env` : options et menu.
 
 Le device tree n'est pas dans l'image : ABL transmet celui de `vendor_boot`, le même que pour Linux.
@@ -53,6 +54,11 @@ Linux qu'on est passé par U-Boot : `cat /proc/device-tree/chosen/u-boot,version
 `linux/diting-secours enregistrer` copie le noyau en cours, son initramfs, son device tree et ses modules. Il
 refuse si le noyau de `/boot` n'est pas celui qui tourne : on ne garde que ce qui a démarré. Le service
 `linux/diting-modules-secours.service` remet les modules en place si `pacman` les a retirés.
+
+Pour savoir qu'on est sur le secours : U-Boot dessine un grand bandeau orange « SECOURS » pendant le démarrage,
+puis pose `diting,secours` dans `/chosen`. Sous Linux, `diting-secours avis` (lancé à l'ouverture de la session
+par `linux/diting-secours-avis.desktop`, à copier dans `/etc/xdg/autostart/`) affiche un avertissement qui reste
+jusqu'à ce qu'on le ferme, et `diting-secours etat` le dit en ligne de commande.
 
 U-Boot n'écrit rien, il ne peut donc pas compter les échecs : un noyau qui démarre puis se bloque demande un
 power maintenu, puis le choix du secours dans le menu. Seul un fichier absent ou illisible fait passer au

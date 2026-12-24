@@ -1,0 +1,114 @@
+Subject: [PATCH] snapdragon: Add a banner command
+
+Warning triangle and large text, to tell a rescue boot from a normal one.
+---
+diff --git a/arch/arm/mach-snapdragon/Kconfig b/arch/arm/mach-snapdragon/Kconfig
+index ad1414b..cc2f05e 100644
+--- a/arch/arm/mach-snapdragon/Kconfig
++++ b/arch/arm/mach-snapdragon/Kconfig
+@@ -107,6 +107,13 @@ config CMD_ABL_FDT
+ 	  memory banks, the boot arguments and the other data that the Android
+ 	  bootloader puts in the device tree it hands over.
+ 
++config CMD_BANNER_DITING
++	bool "banner command"
++	depends on VIDEO
++	help
++	  Command that draws a warning triangle and a large text on the lower
++	  part of the screen, to tell a rescue boot from a normal one.
++
+ config DITING_FBTRACE
+ 	bool "Early trace on the framebuffer left on by ABL (1220x2712)"
+ 	help
+diff --git a/arch/arm/mach-snapdragon/Makefile b/arch/arm/mach-snapdragon/Makefile
+index f79b02e..824e61c 100644
+--- a/arch/arm/mach-snapdragon/Makefile
++++ b/arch/arm/mach-snapdragon/Makefile
+@@ -16,3 +16,4 @@ endif
+ obj-$(CONFIG_OF_LIVE) += of_fixup.o
+ obj-$(CONFIG_CMD_REBOOT_MODE_DITING) += cmd_reboot_mode.o
+ obj-$(CONFIG_CMD_ABL_FDT) += cmd_abl_fdt.o
++obj-$(CONFIG_CMD_BANNER_DITING) += cmd_banner.o
+diff --git a/b/arch/arm/mach-snapdragon/cmd_banner.c b/arch/arm/mach-snapdragon/cmd_banner.c
+new file mode 100644
+index 0000000..7e6ef4a
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/cmd_banner.c
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * banner <text>: warning triangle and large text on the lower part of the
++ * screen. It stays until the kernel takes the display over.
++ */
++#include <command.h>
++#include <dm.h>
++#include <video.h>
++#include <video_font.h>
++#include <linux/kernel.h>
++
++#define ORANGE	0x00ff8c00
++#define BLACK	0x00000000
++
++static void glyphs(struct udevice *dev, const char *s, int x, int y, int k,
++		   u32 colour)
++{
++	const u8 *font = fonts[0].video_fontdata;
++	int w = fonts[0].width, h = fonts[0].height;
++	int bytes = DIV_ROUND_UP(w, 8), row, col;
++
++	for (; *s; s++, x += w * k)
++		for (row = 0; row < h; row++)
++			for (col = 0; col < w; col++)
++				if (font[((u8)*s * h + row) * bytes + col / 8] &
++				    (0x80 >> (col % 8)))
++					video_fill_part(dev, x + col * k,
++							y + row * k,
++							x + (col + 1) * k,
++							y + (row + 1) * k,
++							colour);
++}
++
++static int do_banner(struct cmd_tbl *cmdtp, int flag, int argc,
++		     char *const argv[])
++{
++	struct video_priv *priv;
++	struct udevice *dev;
++	int top, mid, k, i, size;
++
++	if (argc != 2 || !*argv[1])
++		return CMD_RET_USAGE;
++	if (uclass_first_device_err(UCLASS_VIDEO, &dev))
++		return CMD_RET_FAILURE;
++	priv = dev_get_uclass_priv(dev);
++	if (priv->bpix != VIDEO_BPP32)
++		return CMD_RET_FAILURE;
++
++	mid = priv->xsize / 2;
++	top = priv->ysize / 2;
++	size = priv->xsize / 4;
++
++	video_fill_part(dev, 0, top, priv->xsize, top + 2 * size + size / 2,
++			ORANGE);
++
++	/* Triangle, then the exclamation mark */
++	for (i = 0; i < size; i++)
++		video_fill_part(dev, mid - i * 6 / 10, top + size / 8 + i,
++				mid + i * 6 / 10 + 1, top + size / 8 + i + 1,
++				BLACK);
++	k = size / 8;
++	video_fill_part(dev, mid - k / 2, top + size / 2, mid + k / 2,
++			top + size / 2 + 3 * k, ORANGE);
++	video_fill_part(dev, mid - k / 2, top + size / 2 + 3 * k + k / 2,
++			mid + k / 2, top + size / 2 + 4 * k + k / 2, ORANGE);
++
++	k = min_t(int, size * 2 / 3 / fonts[0].height,
++		  priv->xsize * 9 / 10 / (strlen(argv[1]) * fonts[0].width));
++	k = max(k, 1);
++	glyphs(dev, argv[1],
++	       mid - (int)strlen(argv[1]) * fonts[0].width * k / 2,
++	       top + size + size / 3, k, BLACK);
++
++	return video_sync(dev, true) ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(banner, 2, 0, do_banner, "large warning on the screen", "<text>");
