@@ -6,7 +6,7 @@ name: Noyau linux-diting
 
 on:
   push:
-    branches: [main, linux-7.4]
+    branches: [main]
     paths: ['pkgbuilds/linux-diting/**', 'files/**']
   workflow_dispatch:
     inputs:
