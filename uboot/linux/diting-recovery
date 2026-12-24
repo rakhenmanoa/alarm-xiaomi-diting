@@ -18,7 +18,7 @@ installer)
 	install -Dm644 "$ici/recovery/mkinitcpio.conf" "$conf"
 	install -Dm644 "$ici/recovery/install" /etc/initcpio/install/diting-recovery
 	install -Dm644 "$ici/recovery/hook" /etc/initcpio/hooks/diting-recovery
-	for f in monter demonter vers-fastboot verifier pacman internet; do
+	for f in monter demonter vers-fastboot verifier pacman internet sshd_config; do
 		install -Dm755 "$ici/recovery/$f" "/usr/lib/diting/recovery/$f"
 	done
 	gcc -O2 -Wall -o /usr/lib/diting/recovery/ui "$ici/recovery/ui.c"

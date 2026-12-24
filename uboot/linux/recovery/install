@@ -21,6 +21,17 @@ build() {
 	add_binary /usr/lib/diting/recovery/ui /usr/bin/recovery-ui
 	add_dir /usr/share/recovery
 	zcat /usr/share/kbd/consolefonts/latarcyrheb-sun32.psfu.gz >"$BUILDROOT/usr/share/recovery/police.psf"
+	# SSH, avec la clé d'hôte du système : le PC reconnaît le même téléphone
+	add_binary /usr/bin/sshd
+	add_binary /usr/lib/ssh/sshd-session
+	add_binary /usr/lib/ssh/sshd-auth
+	add_file /usr/lib/diting/recovery/sshd_config /etc/ssh/sshd_config
+	add_file /etc/ssh/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key 600
+	add_dir /usr/share/empty.sshd
+	printf 'root:x:0:0:root:/root:/bin/sh\nsshd:x:22:22:sshd:/usr/share/empty.sshd:/bin/false\n' >"$BUILDROOT/etc/passwd"
+	printf 'root:x:0:\nsshd:x:22:\n' >"$BUILDROOT/etc/group"
+	(umask 077; echo "root:$(cat /etc/diting/recovery.passwd):19000:0:99999:7:::" >"$BUILDROOT/etc/shadow")
+	add_dir /root
 	add_runscript
 }
 

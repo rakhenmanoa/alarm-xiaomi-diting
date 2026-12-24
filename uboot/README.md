@@ -93,6 +93,9 @@ La console demande un mot de passe (`alarm` par défaut ; `sudo diting-recovery 
 le changer), puis donne un accès root. Il ne protège pas contre qui flashe le téléphone
 (bootloader déverrouillé) : `userdata` n'est pas chiffré.
 
+**Par SSH**, avec le même mot de passe : sur le PC, `ip link` donne le nom de l'interface USB, puis
+`sudo ip addr add 172.16.42.2/24 dev <interface>` et `ssh root@172.16.42.1`.
+
 | Commande | Effet |
 |---|---|
 | `monter` | monte le système sur `/mnt` ; ensuite `chroot /mnt /bin/bash` |

@@ -1,0 +1,8 @@
+# sshd de la recovery : joignable par le câble USB seulement
+ListenAddress 172.16.42.1
+HostKey /etc/ssh/ssh_host_ed25519_key
+PermitRootLogin yes
+PasswordAuthentication yes
+UsePAM no
+PidFile /run/sshd.pid
+PrintMotd no
