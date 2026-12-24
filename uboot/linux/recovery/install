@@ -5,6 +5,14 @@ build() {
 	for f in monter demonter vers-fastboot; do
 		add_file "/usr/lib/diting/recovery/$f" "/usr/bin/$f" 755
 	done
+	# pacman en RAM : il répare aussi un système dont le pacman est cassé
+	add_binary /usr/bin/pacman /usr/lib/diting/pacman
+	add_file "/usr/lib/diting/recovery/pacman" /usr/bin/pacman 755
+	add_file /usr/lib/diting/recovery/internet /usr/bin/internet 755
+	add_file /etc/pacman.conf /etc/pacman.conf
+	add_file /etc/pacman.d/mirrorlist /etc/pacman.d/mirrorlist
+	add_file /etc/diting/recovery.passwd /etc/recovery.passwd 600
+	add_file /usr/lib/diting/recovery/verifier /usr/lib/diting/verifier
 	add_runscript
 }
 

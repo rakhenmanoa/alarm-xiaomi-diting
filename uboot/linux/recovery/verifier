@@ -1,0 +1,11 @@
+# Demande le mot de passe de la recovery et le compare à son empreinte.
+verifier() {
+	local attendu sel saisi
+	read -r attendu </etc/recovery.passwd || return 1
+	sel="${attendu#\$6\$}"; sel="${sel%%\$*}"
+	printf 'Mot de passe : '
+	read -rs saisi || return 1
+	echo
+	[ -n "$attendu" ] &&
+		[ "$(printf '%s\n' "$saisi" | openssl passwd -6 -salt "$sel" -stdin)" = "$attendu" ]
+}

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Passe par le PC (172.16.42.2), qui doit partager sa connexion.
+ip route replace default via 172.16.42.2 || exit 1
+echo "nameserver ${1:-1.1.1.1}" >/etc/resolv.conf
+echo "Route par le PC, DNS ${1:-1.1.1.1}."

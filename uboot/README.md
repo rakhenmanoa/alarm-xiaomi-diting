@@ -78,6 +78,7 @@ Sur le téléphone, depuis le dépôt, puis après chaque mise à jour du noyau 
 
 ```sh
 sudo uboot/linux/diting-recovery installer
+sudo diting-recovery mot-de-passe
 sudo diting-recovery construire
 ```
 
@@ -85,15 +86,22 @@ La choisir dans le menu de U-Boot, brancher le câble, puis sur le PC : `sudo sc
 L'entrée du menu demande un U-Boot reconstruit (`uboot/construire.sh`) : l'essayer d'abord avec
 `fastboot boot uboot/out/boot-uboot.img`, avant de reflasher `boot_a`.
 
-La console est root sans mot de passe : toute personne avec le téléphone et un câble y a accès.
+La console demande ce mot de passe, puis donne un accès root. Il ne protège pas contre qui flashe le téléphone
+(bootloader déverrouillé) : `userdata` n'est pas chiffré.
 
 | Commande | Effet |
 |---|---|
 | `monter` | monte le système sur `/mnt` ; ensuite `chroot /mnt /bin/bash` |
 | `demonter` | à faire avant de redémarrer |
 | `e2fsck -f /dev/disk/by-partlabel/userdata` | vérifie le disque, démonté |
+| `pacman …` | pacman embarqué, sur le système monté ; par exemple `pacman -U /mnt/var/cache/pacman/pkg/<paquet>` |
+| `internet` | passe par la connexion du PC (voir ci-dessous) |
 | `vers-fastboot` | redémarre en fastboot |
 | `reboot -f` | redémarre |
+
+Les paquets du cache s'installent sans réseau. Pour télécharger, sur le PC : `ip link` donne le nom de
+l'interface USB, puis `sudo ip addr add 172.16.42.2/24 dev <interface>` et
+`tools/diting-share-internet.sh on` du dépôt diting-ubuntu. Sur la recovery : `internet`.
 
 Limite : les fichiers de la recovery sont eux aussi dans `userdata`. Si U-Boot ne peut plus lire ce système de
 fichiers, il reste le fastboot d'ABL.

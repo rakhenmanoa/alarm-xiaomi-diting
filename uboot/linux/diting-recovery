@@ -1,12 +1,14 @@
 #!/bin/bash
 # Recovery pour l'entrée « Recovery » de U-Boot.
 #   diting-recovery installer     installe l'outil (depuis le dépôt)
+#   diting-recovery mot-de-passe  choisit le mot de passe de la console
 #   diting-recovery construire    crée /boot/recovery avec le noyau en cours
 #   diting-recovery etat          montre ce qui est enregistré
 set -euo pipefail
 boot="${BOOT:-/boot}" version="${PROC_VERSION:-/proc/version}"
 r="$boot/recovery"
 conf=/etc/diting/mkinitcpio-recovery.conf
+passe=/etc/diting/recovery.passwd
 root() { [ "$(id -u)" = 0 ] || { echo "à lancer avec sudo" >&2; exit 1; }; }
 
 case "${1:-}" in
@@ -16,14 +18,24 @@ installer)
 	install -Dm644 "$ici/recovery/mkinitcpio.conf" "$conf"
 	install -Dm644 "$ici/recovery/install" /etc/initcpio/install/diting-recovery
 	install -Dm644 "$ici/recovery/hook" /etc/initcpio/hooks/diting-recovery
-	for f in monter demonter vers-fastboot; do
+	for f in monter demonter vers-fastboot verifier pacman internet; do
 		install -Dm755 "$ici/recovery/$f" "/usr/lib/diting/recovery/$f"
 	done
 	install -Dm755 "$ici/diting-recovery" /usr/local/bin/diting-recovery
-	echo "Installé. Ensuite : sudo diting-recovery construire"
+	echo "Installé. Ensuite : sudo diting-recovery mot-de-passe, puis construire"
+	;;
+mot-de-passe)
+	root
+	read -rsp "Nouveau mot de passe de la recovery : " a; echo
+	read -rsp "Encore une fois : " b; echo
+	[ -n "$a" ] && [ "$a" = "$b" ] || { echo "vide ou différent" >&2; exit 1; }
+	mkdir -p /etc/diting
+	(umask 077; printf '%s\n' "$a" | openssl passwd -6 -stdin >"$passe")
+	echo "Enregistré. Lancer « construire » pour l'appliquer."
 	;;
 construire)
 	root
+	[ -s "$passe" ] || { echo "choisir d'abord : diting-recovery mot-de-passe" >&2; exit 1; }
 	noyau="$boot/vmlinuz-linux-diting"
 	dt="$boot/dtbs/qcom/sm8475-xiaomi-diting.dtb"
 	# On ne garde que le noyau qui a démarré.
@@ -50,5 +62,5 @@ etat)
 	if [ -f "$r/version" ]; then cat "$r/version"; ls -l "$r"; else echo "aucune recovery"; fi
 	;;
 *)
-	sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 1 ;;
+	sed -n '2,6s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac

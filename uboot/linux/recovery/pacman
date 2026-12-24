@@ -1,0 +1,8 @@
+#!/bin/sh
+# pacman de la recovery, appliqué au système monté sur /mnt.
+grep -q ' /mnt ' /proc/mounts || { echo "lancer monter d'abord" >&2; exit 1; }
+# Le compte de téléchargement « alpm » n'existe pas dans l'initramfs.
+sed '/^DownloadUser/d' /etc/pacman.conf >/tmp/pacman.conf
+exec /usr/lib/diting/pacman --root /mnt --config /tmp/pacman.conf \
+	--cachedir /mnt/var/cache/pacman/pkg --gpgdir /mnt/etc/pacman.d/gnupg \
+	--hookdir /mnt/etc/pacman.d/hooks "$@"

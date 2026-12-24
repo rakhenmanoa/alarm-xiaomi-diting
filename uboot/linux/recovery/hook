@@ -14,7 +14,9 @@ run_hook() {
 	echo "recovery : console sur le port série USB" >/dev/kmsg
 	while true; do
 		setsid sh -c 'exec </dev/ttyGS0 >/dev/ttyGS0 2>&1
-			printf "\nRecovery diting. Commandes : monter, demonter, vers-fastboot, reboot -f\n"
+			. /usr/lib/diting/verifier
+			until verifier; do sleep 3; done
+			printf "\nRecovery diting. Commandes : monter, demonter, vers-fastboot, pacman, internet, reboot -f\n"
 			printf "Disque : e2fsck -f /dev/disk/by-partlabel/userdata (démonté)\n\n"
 			exec sh -i'
 		sleep 1
