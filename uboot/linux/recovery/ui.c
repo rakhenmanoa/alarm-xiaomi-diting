@@ -14,7 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 static const struct { const char *nom, *cmd; int confirmer; } btn[] = {
@@ -29,8 +28,8 @@ static const struct { const char *nom, *cmd; int confirmer; } btn[] = {
 #define NB ((int)(sizeof(btn) / sizeof(*btn)))
 #define LIGNES 16
 
-static uint32_t *ecran, *image;
-static int larg, haut, pas; /* pas : pixels par ligne du tampon */
+static uint32_t *image;
+static int fb = -1, larg, haut; /* larg : pixels par ligne, marge comprise */
 static unsigned char police[1 << 17];
 static int gl, gh, gtaille, gdebut, gnb;
 static char sortie[LIGNES][128];
@@ -103,9 +102,23 @@ static void dessiner(int choix, int confirmer)
 	for (int i = 0; i < LIGNES; i++)
 		texte(larg / 40, bouton_y(NB) + haut / 100 + i * (gh * kp + 4),
 		      sortie[i], kp, 0xc0c8d0);
-	if (ecran)
-		for (int j = 0; j < haut; j++)
-			memcpy(ecran + j * pas, image + j * larg, larg * 4);
+	/*
+	 * write() et non mmap() : la dalle (mode commande) n'est rafraichie que si
+	 * le pilote est prevenu, et le mmap de msm ne le previent pas.
+	 */
+	if (fb >= 0) {
+		size_t fait = 0, total = (size_t)larg * haut * 4;
+
+		while (fait < total) {
+			ssize_t r = pwrite(fb, (char *)image + fait, total - fait, fait);
+
+			if (r <= 0) {
+				perror("ui : ecriture de l'ecran");
+				exit(1); /* le hook relance */
+			}
+			fait += r;
+		}
+	}
 }
 
 static void ligne(const char *s)
@@ -165,18 +178,20 @@ int main(int argc, char **argv)
 
 	struct fb_var_screeninfo v;
 	struct fb_fix_screeninfo fix;
-	int fb = open("/dev/fb0", O_RDWR);
 
+	fb = open("/dev/fb0", O_RDWR);
 	if (fb < 0 || ioctl(fb, FBIOGET_VSCREENINFO, &v) ||
 	    ioctl(fb, FBIOGET_FSCREENINFO, &fix) || v.bits_per_pixel != 32) {
 		fprintf(stderr, "ui : pas d'ecran 32 bits sur /dev/fb0\n");
 		return 1;
 	}
+	/* allume la dalle meme si la console du noyau ne l'a pas fait */
+	v.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
+	ioctl(fb, FBIOPUT_VSCREENINFO, &v);
 	ioctl(fb, FBIOBLANK, FB_BLANK_UNBLANK);
-	larg = v.xres, haut = v.yres, pas = fix.line_length / 4;
-	ecran = mmap(NULL, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fb, 0);
+	larg = fix.line_length / 4, haut = v.yres;
 	image = calloc((size_t)larg * haut, 4);
-	if (ecran == MAP_FAILED || !image)
+	if (!image)
 		return 1;
 
 	DIR *d = opendir("/dev/input");

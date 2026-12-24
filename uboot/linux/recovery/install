@@ -32,6 +32,7 @@ build() {
 	printf 'root:x:0:\nsshd:x:22:\n' >"$BUILDROOT/etc/group"
 	(umask 077; echo "root:$(cat /etc/diting/recovery.passwd):19000:0:99999:7:::" >"$BUILDROOT/etc/shadow")
 	add_dir /root
+	echo "Recovery diting" >"$BUILDROOT/etc/issue"
 	add_runscript
 }
 

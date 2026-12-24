@@ -5,4 +5,5 @@ PermitRootLogin yes
 PasswordAuthentication yes
 UsePAM no
 PidFile /run/sshd.pid
-PrintMotd no
+# permet de voir, avant le mot de passe, qu'on est bien sur la recovery
+Banner /etc/issue

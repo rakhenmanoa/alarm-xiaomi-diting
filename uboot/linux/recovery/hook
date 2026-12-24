@@ -1,12 +1,15 @@
 #!/usr/bin/ash
 # Ne rend jamais la main : le système n'est pas démarré.
-# Console root sans mot de passe, accessible par le câble USB seulement.
+# Console et SSH par le câble USB seulement, avec mot de passe.
 ecran() {
 	local i=0 f
 	modprobe -a dispcc-sm8450 gpucc-sm8450 llcc-qcom msm panel-xiaomi-l12-36-02-0b \
 		spi-geni-qcom goodix_berlin_spi
-	while [ ! -c /dev/fb0 ] && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
-	[ -c /dev/fb0 ] || { echo "recovery : pas d'écran" >/dev/kmsg; return; }
+	# fb0 est d'abord l'image laissée par U-Boot (simpledrm), qui ne se rafraîchit pas
+	until grep -qs msm /sys/class/graphics/fb0/name && [ -c /dev/fb0 ]; do
+		[ $i -lt 60 ] || { echo "recovery : pas d'écran msm" >/dev/kmsg; return; }
+		sleep 1; i=$((i + 1))
+	done
 	# la console du noyau ne doit pas écrire par-dessus
 	for f in /sys/class/vtconsole/vtcon*; do
 		case "$(cat "$f/name")" in *"frame buffer"*) echo 0 >"$f/bind" ;; esac
@@ -14,7 +17,10 @@ ecran() {
 	for f in /sys/class/backlight/*; do
 		[ -e "$f/max_brightness" ] && echo $(($(cat "$f/max_brightness") / 2)) >"$f/brightness"
 	done
-	recovery-ui /usr/share/recovery/police.psf </dev/null 2>/dev/kmsg &
+	while true; do
+		recovery-ui /usr/share/recovery/police.psf </dev/null 2>/dev/kmsg
+		sleep 2
+	done
 }
 
 run_hook() {
@@ -27,7 +33,11 @@ run_hook() {
 	/usr/lib/diting/diting-usb-gadget start || echo "recovery : USB impossible" >/dev/kmsg
 	mkdir -p /dev/pts
 	mount -t devpts devpts /dev/pts
-	/usr/bin/sshd || echo "recovery : sshd impossible" >/dev/kmsg
+	/usr/bin/sshd 2>/dev/kmsg || echo "recovery : sshd impossible" >/dev/kmsg
+	{
+		udevadm trigger --action=add --type=subsystems
+		udevadm trigger --action=add --type=devices
+	} &
 	i=0
 	while [ ! -c /dev/ttyGS0 ] && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
 	echo "recovery : console sur le port série USB" >/dev/kmsg
