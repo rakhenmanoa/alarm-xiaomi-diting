@@ -3,12 +3,16 @@
 #   diting-recovery installer     installe l'outil (depuis le dépôt)
 #   diting-recovery mot-de-passe  choisit le mot de passe de la console
 #   diting-recovery construire    crée /boot/recovery avec le noyau en cours
+#   diting-recovery partition     copie la recovery dans la partition recovery_a
 #   diting-recovery etat          montre ce qui est enregistré
 set -euo pipefail
 boot="${BOOT:-/boot}" version="${PROC_VERSION:-/proc/version}"
 r="$boot/recovery"
 conf=/etc/diting/mkinitcpio-recovery.conf
 passe=/etc/diting/recovery.passwd
+part="${PART:-/dev/disk/by-partlabel/recovery_a}"
+origine="${ORIGINE:-/var/lib/diting/recovery_a-origine.img}"
+marque=diting-recovery # nom du système de fichiers, pour reconnaître notre image
 root() { [ "$(id -u)" = 0 ] || { echo "à lancer avec sudo" >&2; exit 1; }; }
 
 case "${1:-}" in
@@ -63,9 +67,76 @@ construire)
 	echo "Recovery enregistrée :"
 	cat "$r/version"
 	;;
+partition)
+	root
+	[ -f "$r/version" ] || { echo "d'abord : diting-recovery construire" >&2; exit 1; }
+	[ -e "$part" ] || { echo "$part introuvable" >&2; exit 1; }
+	taille="$(python3 -c 'import os,sys; print(os.lseek(os.open(sys.argv[1], os.O_RDONLY), 0, 2))' "$part")"
+	[ "$taille" = 104857600 ] || { echo "taille inattendue de recovery_a : $taille" >&2; exit 1; }
+	! findmnt -n -S "$(readlink -f "$part")" >/dev/null || { echo "recovery_a est montée" >&2; exit 1; }
+
+	# L'original n'est sauvegardé qu'une fois, tant que notre image n'y est pas.
+	if [ ! -f "$origine" ]; then
+		if [ "$(e2label "$part" 2>/dev/null || true)" = "$marque" ]; then
+			echo "recovery_a est déjà remplacée, mais sa sauvegarde $origine manque : la remettre d'abord." >&2
+			exit 1
+		fi
+		echo "Sauvegarde de recovery_a…"
+		mkdir -p "$(dirname "$origine")"
+		dd if="$part" of="$origine.tmp" bs=4M conv=fsync status=none
+		cmp "$part" "$origine.tmp"
+		mv "$origine.tmp" "$origine"
+		sync
+	fi
+	[ "$(stat -c %s "$origine")" = "$taille" ] || { echo "$origine n'a pas la bonne taille" >&2; exit 1; }
+
+	tmp="$(mktemp -d /var/tmp/diting-recovery.XXXXXX)"
+	trap 'rm -rf "$tmp"' EXIT
+	truncate -s "$taille" "$tmp/image"
+	# Le dernier Mio reste hors du système de fichiers, pour la signature.
+	mkfs.ext4 -q -F -b 4096 -m 0 -N 32 -O ^has_journal,^resize_inode -L "$marque" \
+		-d "$r" "$tmp/image" "$(((taille - 1048576) / 4096))"
+	e2fsck -fn "$tmp/image" >/dev/null 2>&1 || { echo "image incorrecte" >&2; exit 1; }
+	# ABL peut exiger de trouver une signature (AVB) dans recovery_a, même si,
+	# bootloader déverrouillé, elle ne correspond pas. On garde celle d'origine.
+	python3 - "$origine" "$tmp/image" <<'PY'
+import os, struct, sys
+org, img = open(sys.argv[1], "rb"), open(sys.argv[2], "r+b")
+size = os.path.getsize(sys.argv[1])
+org.seek(size - 64)
+foot = bytearray(org.read(64))
+if foot[:4] != b"AVBf":
+    print("pas de signature AVB dans l'original : rien à garder")
+    sys.exit(0)
+_, off, n = struct.unpack_from(">QQQ", foot, 12)
+if not 0 < n <= 65536 or off + n > size - 64:
+    sys.exit("signature AVB inattendue : rien n'est écrit")
+org.seek(off)
+blob = org.read(n)
+if blob[:4] != b"AVB0":
+    sys.exit("signature AVB illisible : rien n'est écrit")
+new = size - 131072
+struct.pack_into(">QQ", foot, 12, size - 1048576, new)
+img.seek(new)
+img.write(blob)
+img.seek(size - 64)
+img.write(foot)
+print("signature AVB d'origine conservée")
+PY
+
+	echo "Sauvegarde de l'original : $origine (à copier aussi sur le PC)"
+	read -r -p "Remplacer le contenu de recovery_a ? [o/N] " rep
+	case "$rep" in o|O|y|Y) ;; *) echo "annulé, rien n'est écrit"; exit 1 ;; esac
+	dd if="$tmp/image" of="$part" bs=4M conv=fsync,notrunc status=none
+	[ -f "$part" ] || blockdev --flushbufs "$part"
+	cmp "$tmp/image" "$part" || { echo "relecture différente : ne pas s'en servir" >&2; exit 1; }
+	echo "recovery_a écrite et relue :"
+	cat "$r/version"
+	;;
 etat)
 	if [ -f "$r/version" ]; then cat "$r/version"; ls -l "$r"; else echo "aucune recovery"; fi
+	[ "$(id -u)" != 0 ] || echo "recovery_a : $(e2label "$part" 2>/dev/null || echo "pas notre image")"
 	;;
 *)
-	sed -n '2,6s/^# \{0,1\}//p' "$0"; exit 1 ;;
+	sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac

@@ -46,7 +46,7 @@ Rien n'est lu avant un choix dans le menu, ou la fin du compte à rebours.
 |---|---|
 | Linux | par défaut au bout de 5 s : noyau, initramfs et device tree de `/boot` ; essaie le secours si un fichier manque |
 | Linux, noyau de secours | les mêmes fichiers, pris dans `/boot/secours` |
-| Recovery (console USB) | noyau et initramfs de `/boot/recovery`, sans démarrer le système |
+| Recovery | noyau et initramfs de la partition `recovery_a`, sinon de `/boot/recovery`, sans démarrer le système |
 | Linux, device tree de vendor_boot | noyau de `/boot`, device tree d'ABL tel quel (ce qui a été validé en premier) |
 | Voir le stockage (lecture seule) | affiche la puce et ses unités, puis `/boot` et `/boot/secours` |
 
@@ -112,8 +112,17 @@ Les paquets du cache s'installent sans réseau. Pour télécharger, sur le PC : 
 l'interface USB, puis `sudo ip addr add 172.16.42.2/24 dev <interface>` et
 `tools/diting-share-internet.sh on` du dépôt diting-ubuntu. Sur la recovery : `internet`.
 
-Limite : les fichiers de la recovery sont eux aussi dans `userdata`. Si U-Boot ne peut plus lire ce système de
-fichiers, il reste le fastboot d'ABL.
+#### Dans la partition `recovery_a`
+
+`/boot/recovery` est dans `userdata` : si ce système de fichiers est abîmé, la recovery est perdue avec lui.
+`sudo diting-recovery partition` en met une copie dans `recovery_a`, que U-Boot essaie en premier. **Vérifié dans
+QEMU (y compris avec `userdata` détruit), pas encore sur le téléphone.** À relancer après chaque `construire`.
+
+- L'original est sauvegardé une fois dans `/var/lib/diting/recovery_a-origine.img` : le copier sur le PC.
+  `recovery_b` n'est pas touchée.
+- La signature AVB de Xiaomi est gardée en fin de partition, au cas où ABL refuserait de démarrer sans elle.
+- ABL ne sait pas démarrer cette partition : elle ne sert qu'à U-Boot.
+- Retour en arrière, en fastboot : `fastboot flash recovery_a recovery_a-origine.img`.
 
 **Lecture seule** (`CONFIG_UFS_READ_ONLY`). Le verrou est dans le pilote UFS, au seul endroit par où passent
 les commandes. Seules sont acceptées : INQUIRY, TEST UNIT READY, REQUEST SENSE, READ CAPACITY, READ(10), la
