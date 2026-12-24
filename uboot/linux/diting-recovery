@@ -21,6 +21,7 @@ installer)
 	for f in monter demonter vers-fastboot verifier pacman internet; do
 		install -Dm755 "$ici/recovery/$f" "/usr/lib/diting/recovery/$f"
 	done
+	gcc -O2 -Wall -o /usr/lib/diting/recovery/ui "$ici/recovery/ui.c"
 	install -Dm755 "$ici/diting-recovery" /usr/local/bin/diting-recovery
 	echo "Installé. Ensuite : sudo diting-recovery construire"
 	;;

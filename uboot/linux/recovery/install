@@ -13,6 +13,14 @@ build() {
 	add_file /etc/pacman.d/mirrorlist /etc/pacman.d/mirrorlist
 	add_file /etc/diting/recovery.passwd /etc/recovery.passwd 600
 	add_file /usr/lib/diting/recovery/verifier /usr/lib/diting/verifier
+	# écran et tactile ; le reste (UFS, USB, boutons) est intégré au noyau
+	for f in msm panel-xiaomi-l12-36-02-0b dispcc-sm8450 gpucc-sm8450 llcc-qcom \
+		spi-geni-qcom goodix_berlin_spi; do
+		add_module "$f"
+	done
+	add_binary /usr/lib/diting/recovery/ui /usr/bin/recovery-ui
+	add_dir /usr/share/recovery
+	zcat /usr/share/kbd/consolefonts/latarcyrheb-sun32.psfu.gz >"$BUILDROOT/usr/share/recovery/police.psf"
 	add_runscript
 }
 

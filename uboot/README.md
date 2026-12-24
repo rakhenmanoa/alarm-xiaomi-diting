@@ -81,7 +81,11 @@ sudo uboot/linux/diting-recovery installer
 sudo diting-recovery construire
 ```
 
-La choisir dans le menu de U-Boot, brancher le câble, puis sur le PC : `sudo screen /dev/ttyACM0 115200`.
+L'écran affiche de gros boutons (au doigt, ou volume puis power) : vérifier le disque, monter, démonter, voir les
+derniers paquets changés, redémarrer, fastboot, éteindre. Ces boutons ne demandent pas de mot de passe et ne
+donnent pas accès aux fichiers.
+
+Pour la console : choisir Recovery dans le menu de U-Boot, brancher le câble, puis sur le PC : `sudo screen /dev/ttyACM0 115200`.
 L'entrée du menu demande un U-Boot reconstruit (`uboot/construire.sh`) : l'essayer d'abord avec
 `fastboot boot uboot/out/boot-uboot.img`, avant de reflasher `boot_a`.
 
