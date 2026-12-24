@@ -1,0 +1,108 @@
+Subject: [PATCH] phy: qcom-snps-eusb2: Supply the repeater of diting
+
+Vote for L2B when it is off, which is the case unless fastboot was used.
+---
+diff --git a/drivers/phy/qcom/phy-qcom-snps-eusb2.c b/drivers/phy/qcom/phy-qcom-snps-eusb2.c
+index 7a8429e9..9442083f 100644
+--- a/drivers/phy/qcom/phy-qcom-snps-eusb2.c
++++ b/drivers/phy/qcom/phy-qcom-snps-eusb2.c
+@@ -21,6 +21,9 @@
+ #include <linux/clk-provider.h>
+ #include <linux/delay.h>
+ 
++#include <soc/qcom/cmd-db.h>
++#include <soc/qcom/rpmh.h>
++
+ #define USB_PHY_UTMI_CTRL0		(0x3c)
+ #define SLEEPM				BIT(0)
+ #define OPMODE_MASK			GENMASK(4, 3)
+@@ -292,17 +295,85 @@ static int qcom_snps_eusb2_usb_init(struct phy *phy)
+ 	return 0;
+ }
+ 
++/* Registers of a regulator of the VRM, as in qcom-rpmh-regulator.c */
++#define VRM_VOLTAGE		0x0	/* mV */
++#define VRM_ENABLE		0x4
++#define VRM_MODE		0x8
++#define PMIC5_LDO_MODE_HPM	7
++
++static int qcom_vrm_read(const struct udevice *dev, u32 addr, u32 reg)
++{
++	struct tcs_cmd cmd = { .addr = addr + reg };
++	int ret = rpmh_read(dev, RPMH_ACTIVE_ONLY_STATE, &cmd);
++
++	return ret ? ret : cmd.data & 0x1fff;
++}
++
++static int qcom_vrm_write(const struct udevice *dev, u32 addr, u32 reg, u32 val)
++{
++	struct tcs_cmd cmd = { .addr = addr + reg, .data = val };
++
++	return rpmh_write(dev, RPMH_ACTIVE_ONLY_STATE, &cmd, 1);
++}
++
++/*
++ * L2B, the 3.07 V of the NXP repeater of Xiaomi diting. The Android bootloader
++ * only leaves it on after having used USB itself, for fastboot.
++ *
++ * This is the only supply voted for: the regulator driver would also handle
++ * those of the UFS, which must stay as the bootloader set them. The others of
++ * the USB are only shown.
++ *
++ * @dev: any child of the RSC
++ */
++static int qcom_snps_eusb2_repeater_supply(const struct udevice *dev)
++{
++	static const char *const shown[] = { "ldob2", "smpb10", "ldob5", "ldoc10" };
++	u32 addr = cmd_db_read_addr("ldob2");
++	int ret = 0, on, i;
++
++	if (!addr) {
++		printf("USB repeater: L2B not found\n");
++		return -ENODEV;
++	}
++
++	on = qcom_vrm_read(dev, addr, VRM_ENABLE);
++	if (on < 0)
++		return on;
++	if (!(on & 1)) {
++		ret = qcom_vrm_write(dev, addr, VRM_VOLTAGE, 3072);
++		if (!ret)
++			ret = qcom_vrm_write(dev, addr, VRM_MODE, PMIC5_LDO_MODE_HPM);
++		if (!ret)
++			ret = qcom_vrm_write(dev, addr, VRM_ENABLE, 1);
++		mdelay(5);
++	}
++
++	printf("USB supplies:");
++	for (i = 0; i < ARRAY_SIZE(shown); i++) {
++		addr = cmd_db_read_addr(shown[i]);
++		if (addr)
++			printf(" %s=%d/%dmV", shown[i],
++			       qcom_vrm_read(dev, addr, VRM_ENABLE),
++			       qcom_vrm_read(dev, addr, VRM_VOLTAGE));
++	}
++	printf("%s\n", on & 1 ? "" : " (ldob2 was off)");
++
++	return ret;
++}
++
+ static int qcom_snps_eusb2_phy_power_on(struct phy *phy)
+ {
+ 	struct qcom_snps_eusb2_phy_priv *qcom_snps_eusb2 = dev_get_priv(phy->dev);
+ 	int ret;
+ 
+-	/*
+-	 * NXP PTN3222 repeater: no register to set, only its reset pin. Its
+-	 * supplies are those left on by the previous bootloader.
+-	 */
++	/* NXP PTN3222 repeater: no register to set, a supply and a reset pin */
+ 	if (dm_gpio_is_valid(&qcom_snps_eusb2->repeater_reset)) {
+ 		dm_gpio_set_value(&qcom_snps_eusb2->repeater_reset, 1);
++		/* The reference clock comes from the RPMh, like the supply */
++		ret = qcom_snps_eusb2_repeater_supply(qcom_snps_eusb2->ref_clk->dev);
++		if (ret)
++			printf("USB repeater: supply failed (%d)\n", ret);
+ 		udelay(100);
+ 		dm_gpio_set_value(&qcom_snps_eusb2->repeater_reset, 0);
+ 		mdelay(5);

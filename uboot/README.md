@@ -19,7 +19,7 @@ tout récent : garder les images de retour sur le PC.
 | 3 | Démarrer le noyau de `/boot` | ✅ essayé sur le téléphone le 24 déc. 2026, avec `fastboot boot` puis depuis `boot_a` |
 | 4 | Device tree de `/boot`, démarrage automatique, noyau de secours | ✅ essayés sur le téléphone le 24 déc. 2026 |
 | 5 | Recovery : menu tactile, console série et SSH par USB | ✅ essayée sur le téléphone le 24 déc. 2026, avec `fastboot boot` |
-| 6 | USB hôte dans U-Boot, démarrage depuis une clé | ✅ essayé sur le téléphone le 24 déc. 2026 (Snake sur une clé FAT32, simple adaptateur), avec `fastboot boot` |
+| 6 | USB hôte dans U-Boot, démarrage depuis une clé | ✅ essayé sur le téléphone le 24 déc. 2026 (Snake sur une clé FAT32, simple adaptateur), avec `fastboot boot` ; depuis `boot_a`, correction `0014` à essayer |
 
 ## Contenu
 
@@ -38,6 +38,7 @@ tout récent : garder les images de retour sur le PC.
 - `patches/0010` : USB en mode hôte (répéteur PTN3222, broches du PM8350C, commande `usb_port`).
 - `patches/0011` : arguments de démarrage supplémentaires pour `abl_fdt`.
 - `patches/0012` : commande `usb_vbus`, le 5 V du port USB-C.
+- `patches/0014` : alimentation L2B (3,07 V) du répéteur USB, demandée au RPMh.
 - `patches/0013` : horloge de référence et remise à zéro du PHY eUSB2, comme dans le noyau de Xiaomi.
 - `outils/icones.py` : dessine les icônes de `0009`.
 - `linux/` : outil, service et avertissement pour le noyau de secours, à installer sur le téléphone.
@@ -196,7 +197,10 @@ Cette partition devient la racine de Linux (`root=PARTUUID=…`), et le port res
   coupé si on ne démarre pas sur la clé. Registres trouvés en comparant `/sys/kernel/debug/regmap/0-03/registers` avec
   et sans clé : `2750` (commande), `2910` (5 V présent), `2b08` et `2b0b` (accessoire). Essayé avec un simple
   adaptateur : la clé est alimentée par le téléphone.
-- Les régulateurs du répéteur PTN3222 sont ceux laissés par ABL.
+- **Répéteur PTN3222** : ABL ne laisse son alimentation L2B allumée qu'après avoir servi au fastboot. Sans elle, la clé
+  marchait avec `fastboot boot` mais pas depuis `boot_a` (`VBUS: on`, `device absent`, constaté le 24 déc. 2026). U-Boot
+  l'allume donc lui-même (`patches/0014`), et c'est sa seule demande au RPMh. **Correction pas encore essayée.** La ligne
+  `USB supplies:` montre l'état des quatre alimentations de l'USB ; les trois autres sont lues, jamais modifiées.
 - Noyau de Xiaomi (`MiCode/Xiaomi_Kernel_OpenSource`, `bsp-diting-s-oss`, et `MiCode/kernel_devicetree`, `diting-s-oss`) :
   le 5 V y est aussi laissé au firmware de l'ADSP. Il règle en plus le répéteur par I2C en mode hôte (`06`=40, `07`=22,
   `08`=63, `0a`=03). Pas repris : le pilote I2C de U-Boot (`QCOM_GENI`) lit tous les QUP au démarrage, dont certains sont
