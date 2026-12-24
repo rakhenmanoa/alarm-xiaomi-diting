@@ -1,0 +1,49 @@
+#!/bin/bash
+# Garde une copie du noyau qui tourne, pour l'entrée « noyau de secours » de U-Boot.
+#   diting-secours enregistrer   copie le noyau en cours dans /boot/secours
+#   diting-secours etat          montre ce qui est enregistré
+set -euo pipefail
+boot="${BOOT:-/boot}" modules="${MODULES:-/usr/lib/modules}"
+garde="${GARDE:-/usr/lib/modules-secours}" version="${PROC_VERSION:-/proc/version}"
+s="$boot/secours"
+
+case "${1:-}" in
+enregistrer)
+	[ "$(id -u)" = 0 ] || { echo "à lancer avec sudo" >&2; exit 1; }
+	noyau="$boot/vmlinuz-linux-diting"
+	init="$boot/initramfs-linux-diting.img"
+	dt="$boot/dtbs/qcom/sm8475-xiaomi-diting.dtb"
+	rel="$(uname -r)"
+	# La copie n'a de valeur que si ce noyau a démarré : le fichier doit
+	# contenir la bannière du noyau en cours.
+	if ! grep -aqF -- "$(cat "$version")" "$noyau"; then
+		echo "Le noyau de $boot n'est pas celui qui tourne : redémarrer dessus d'abord." >&2
+		exit 1
+	fi
+	[ -f "$modules/$rel/modules.dep" ] || { echo "modules de $rel introuvables" >&2; exit 1; }
+	mkdir -p "$garde"
+	rm -rf "$s.nouveau" "$garde/.nouveau"
+	mkdir "$s.nouveau"
+	cp "$noyau" "$s.nouveau/vmlinuz"
+	cp "$init" "$s.nouveau/initramfs.img"
+	cp "$dt" "$s.nouveau/diting.dtb"
+	cat "$version" > "$s.nouveau/version"
+	cp -a "$modules/$rel" "$garde/.nouveau"
+	sync
+	# L'ancien secours n'est retiré qu'une fois le nouveau écrit en entier.
+	rm -rf "$s.ancien"
+	[ ! -d "$s" ] || mv "$s" "$s.ancien"
+	mv "$s.nouveau" "$s"
+	find "$garde" -mindepth 1 -maxdepth 1 ! -name .nouveau -exec rm -rf {} +
+	mv "$garde/.nouveau" "$garde/$rel"
+	sync
+	rm -rf "$s.ancien"
+	echo "Noyau de secours enregistré :"
+	cat "$s/version"
+	;;
+etat)
+	if [ -f "$s/version" ]; then cat "$s/version"; ls -l "$s"; else echo "aucun noyau de secours"; fi
+	;;
+*)
+	sed -n '2,4s/^# \{0,1\}//p' "$0"; exit 1 ;;
+esac

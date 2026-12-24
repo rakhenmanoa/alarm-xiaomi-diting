@@ -1,0 +1,20 @@
+[Unit]
+Description=Modules du noyau de secours
+Documentation=https://github.com/rakhenmanoa/alarm-xiaomi-diting/tree/main/uboot
+# Seulement si pacman a retiré les modules du noyau en cours
+ConditionPathExists=!/usr/lib/modules/%v/modules.dep
+ConditionPathExists=/usr/lib/modules-secours/%v/modules.dep
+DefaultDependencies=no
+After=systemd-remount-fs.service
+Before=systemd-modules-load.service systemd-udev-trigger.service sysinit.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/mkdir -p /usr/lib/modules/%v
+ExecStart=/usr/bin/mount --bind /usr/lib/modules-secours/%v /usr/lib/modules/%v
+
+[Install]
+WantedBy=sysinit.target

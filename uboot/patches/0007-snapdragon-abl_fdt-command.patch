@@ -1,0 +1,172 @@
+Subject: [PATCH] snapdragon: Add an abl_fdt command
+
+Use the device tree installed with the kernel instead of the one of
+vendor_boot: the memory banks and the boot arguments still come from ABL.
+---
+diff --git a/arch/arm/mach-snapdragon/Kconfig b/arch/arm/mach-snapdragon/Kconfig
+index 5e52d15..ad1414b 100644
+--- a/arch/arm/mach-snapdragon/Kconfig
++++ b/arch/arm/mach-snapdragon/Kconfig
+@@ -99,6 +99,14 @@ config CMD_REBOOT_MODE_DITING
+ 	  the device tree says, then resets: "reboot_mode bootloader" goes to
+ 	  the fastboot of ABL.
+ 
++config CMD_ABL_FDT
++	bool "abl_fdt command"
++	depends on OF_LIBFDT
++	help
++	  Command that completes a device tree loaded from storage with the
++	  memory banks, the boot arguments and the other data that the Android
++	  bootloader puts in the device tree it hands over.
++
+ config DITING_FBTRACE
+ 	bool "Early trace on the framebuffer left on by ABL (1220x2712)"
+ 	help
+diff --git a/arch/arm/mach-snapdragon/Makefile b/arch/arm/mach-snapdragon/Makefile
+index 42b9f19..f79b02e 100644
+--- a/arch/arm/mach-snapdragon/Makefile
++++ b/arch/arm/mach-snapdragon/Makefile
+@@ -15,3 +15,4 @@ endif
+ 
+ obj-$(CONFIG_OF_LIVE) += of_fixup.o
+ obj-$(CONFIG_CMD_REBOOT_MODE_DITING) += cmd_reboot_mode.o
++obj-$(CONFIG_CMD_ABL_FDT) += cmd_abl_fdt.o
+diff --git a/arch/arm/mach-snapdragon/cmd_abl_fdt.c b/arch/arm/mach-snapdragon/cmd_abl_fdt.c
+new file mode 100644
+index 0000000..b329556
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/cmd_abl_fdt.c
+@@ -0,0 +1,133 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * abl_fdt <addr>: complete a device tree loaded from storage with what the
++ * Android bootloader puts in the one it hands over: memory banks, boot
++ * arguments and the other /chosen properties, properties of the root node.
++ */
++#include <command.h>
++#include <fdt_support.h>
++#include <mapmem.h>
++#include <vsprintf.h>
++#include <asm/global_data.h>
++#include <linux/libfdt.h>
++#include <linux/sizes.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++static bool is_memory(const void *fdt, int node)
++{
++	const char *type = fdt_getprop(fdt, node, "device_type", NULL);
++
++	return type && !strcmp(type, "memory");
++}
++
++/* Copy the properties of a node, over the existing ones or only the missing */
++static int copy_props(void *to, int dst, const void *from, int src, bool over)
++{
++	const char *name;
++	const void *val;
++	int prop, len, ret, n = 0;
++
++	fdt_for_each_property_offset(prop, from, src) {
++		val = fdt_getprop_by_offset(from, prop, &name, &len);
++		if (!val)
++			return len;
++		/* The ramdisk of the bootloader is not the one we load */
++		if (!strncmp(name, "linux,initrd-", 13))
++			continue;
++		if (!over && fdt_getprop(to, dst, name, NULL))
++			continue;
++		ret = fdt_setprop(to, dst, name, val, len);
++		if (ret)
++			return ret;
++		n++;
++	}
++
++	return n;
++}
++
++static int complete(void *to, const void *from)
++{
++	int node, dst, ret, banks = 0, args, root;
++	const char *str;
++
++	/* Same machine, or somebody loaded the wrong file */
++	str = fdt_getprop(from, 0, "compatible", NULL);
++	if (!str || fdt_node_check_compatible(to, 0, str)) {
++		printf("abl_fdt: device tree of another machine\n");
++		return -FDT_ERR_BADVALUE;
++	}
++
++	/* Without a single bank to copy, keep the ones of the file */
++	fdt_for_each_subnode(node, from, 0)
++		banks += is_memory(from, node);
++	if (!banks) {
++		printf("abl_fdt: no memory given by the bootloader\n");
++		return -FDT_ERR_NOTFOUND;
++	}
++
++again:
++	fdt_for_each_subnode(node, to, 0) {
++		if (is_memory(to, node)) {
++			ret = fdt_del_node(to, node);
++			if (ret)
++				return ret;
++			goto again;
++		}
++	}
++	fdt_for_each_subnode(node, from, 0) {
++		if (!is_memory(from, node))
++			continue;
++		dst = fdt_add_subnode(to, 0, fdt_get_name(from, node, NULL));
++		if (dst < 0)
++			return dst;
++		ret = copy_props(to, dst, from, node, true);
++		if (ret < 0)
++			return ret;
++	}
++
++	node = fdt_path_offset(from, "/chosen");
++	if (node < 0)
++		return node;
++	dst = fdt_find_or_add_subnode(to, 0, "chosen");
++	if (dst < 0)
++		return dst;
++	args = copy_props(to, dst, from, node, true);
++	if (args < 0)
++		return args;
++	root = copy_props(to, 0, from, 0, false);
++	if (root < 0)
++		return root;
++
++	printf("Device tree: %d memory node(s), %d /chosen and %d root properties from ABL\n",
++	       banks, args, root);
++
++	return 0;
++}
++
++static int do_abl_fdt(struct cmd_tbl *cmdtp, int flag, int argc,
++		      char *const argv[])
++{
++	void *fdt;
++	int ret;
++
++	if (argc != 2)
++		return CMD_RET_USAGE;
++
++	fdt = map_sysmem(hextoul(argv[1], NULL), 0);
++	ret = fdt_check_header(fdt);
++	if (!ret)
++		ret = fdt_open_into(fdt, fdt, fdt_totalsize(fdt) + SZ_64K);
++	if (!ret)
++		ret = complete(fdt, gd->fdt_blob);
++	if (ret) {
++		printf("abl_fdt: %s\n", fdt_strerror(ret));
++		return CMD_RET_FAILURE;
++	}
++
++	return CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(abl_fdt, 2, 0, do_abl_fdt,
++	   "complete a device tree with the data of the Android bootloader",
++	   "<addr>");

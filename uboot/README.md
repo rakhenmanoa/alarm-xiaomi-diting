@@ -14,7 +14,8 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 | 1 | Menu à l'écran et boutons | ✅ essayé sur le téléphone le 23 déc. 2026 ; journal en mémoire **perdu au redémarrage** (`pstore` vide), lire à l'écran |
 | 2 | Lire l'UFS, **sans écriture possible** | ✅ essayé sur le téléphone le 24 déc. 2026 |
 | 3 | Démarrer le noyau de `/boot` | ✅ essayé sur le téléphone le 24 déc. 2026, avec `fastboot boot` (U-Boot n'est pas flashé) |
-| 4 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
+| 4 | Device tree de `/boot`, démarrage automatique, noyau de secours | ⏳ simulé, pas encore essayé sur le téléphone |
+| 5 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
 
 ## Contenu
 
@@ -25,21 +26,37 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 - `patches/0004` : le menu boucle, du dernier choix au premier et inversement.
 - `patches/0005` : UFS du SM8475 (réglages du PHY et horloges d'après Linux), lecture seule, vitesse limitée.
 - `patches/0006` : commande `reboot_mode bootloader`, pour repasser en fastboot depuis le menu.
+- `patches/0007` : commande `abl_fdt`, qui complète le device tree de `/boot` avec les données d'ABL.
+- `linux/` : outil et service pour le noyau de secours, à installer sur le téléphone.
 - `diting.config`, `diting.env` : options et menu.
 
 Le device tree n'est pas dans l'image : ABL transmet celui de `vendor_boot`, le même que pour Linux.
 
 ## Lecture du stockage
 
-Rien n'est lu avant un choix dans le menu.
+Rien n'est lu avant un choix dans le menu, ou la fin du compte à rebours.
 
 | Choix | Effet |
 |---|---|
-| Voir le stockage | démarre l'UFS, affiche la puce et ses unités, puis le contenu de `/boot` |
-| Demarrer Linux depuis le stockage | charge `/boot/vmlinuz-linux-diting` et `/boot/initramfs-linux-diting.img` de la partition `userdata`, puis les lance |
+| Linux | par défaut au bout de 5 s : noyau, initramfs et device tree de `/boot` ; essaie le secours si un fichier manque |
+| Linux, noyau de secours | les mêmes fichiers, pris dans `/boot/secours` |
+| Linux, device tree de vendor_boot | noyau de `/boot`, device tree d'ABL tel quel (ce qui a été validé en premier) |
+| Voir le stockage (lecture seule) | affiche la puce et ses unités, puis `/boot` et `/boot/secours` |
 
-Le device tree et la ligne de commande restent ceux de `vendor_boot`, transmis par ABL. Pour vérifier sous
+Le device tree vient de `/boot/dtbs` ; `abl_fdt` y recopie ce qu'ABL a calculé : les plages de mémoire, la
+ligne de commande et le reste de `/chosen`, les propriétés de la racine. La ligne de commande reste donc celle
+de `vendor_boot`. Pour vérifier sous
 Linux qu'on est passé par U-Boot : `cat /proc/device-tree/chosen/u-boot,version`.
+
+### Noyau de secours
+
+`linux/diting-secours enregistrer` copie le noyau en cours, son initramfs, son device tree et ses modules. Il
+refuse si le noyau de `/boot` n'est pas celui qui tourne : on ne garde que ce qui a démarré. Le service
+`linux/diting-modules-secours.service` remet les modules en place si `pacman` les a retirés.
+
+U-Boot n'écrit rien, il ne peut donc pas compter les échecs : un noyau qui démarre puis se bloque demande un
+power maintenu, puis le choix du secours dans le menu. Seul un fichier absent ou illisible fait passer au
+secours tout seul.
 
 **Lecture seule** (`CONFIG_UFS_READ_ONLY`). Le verrou est dans le pilote UFS, au seul endroit par où passent
 les commandes. Seules sont acceptées : INQUIRY, TEST UNIT READY, REQUEST SENSE, READ CAPACITY, READ(10), la
@@ -117,8 +134,7 @@ Sans flasher, depuis fastboot :
 fastboot boot out/boot-uboot.img
 ```
 
-L'image écrit son journal dans la zone ramoops et redémarre seule : 30 s après le menu sans appui, ou 5 s
-après une erreur. Elle demande un redémarrage « à chaud » (PSCI SYSTEM_RESET2), car un redémarrage ordinaire
+L'image écrit son journal dans la zone ramoops. Sans appui, elle démarre Linux au bout de 5 s. Elle demande un redémarrage « à chaud » (PSCI SYSTEM_RESET2), car un redémarrage ordinaire
 laisse `pstore` vide. Sous Linux ensuite :
 
 ```sh
@@ -131,8 +147,7 @@ chargeur efface la mémoire. Le journal n'est donc pas utilisable, sauf si U-Boo
 Si rien ne se passe après 3 minutes, power maintenu. `fastboot boot` n'écrit pas l'image, mais ABL peut
 toucher aux indicateurs du slot dans la GPT : vérifier ensuite `diting-boot-successful`.
 
-Boutons : volume haut/bas pour se déplacer (le menu boucle), power pour valider. Éviter « Exit » : il mène à
-une ligne de commande, inutilisable sans clavier.
+Boutons : volume haut/bas pour se déplacer (le menu boucle), power pour valider. « Exit » ramène au menu.
 Pour sortir : « Redemarrer » dans le menu, ou power maintenu.
 
 Limite de l'essai QEMU : il vérifie le démarrage, l'affichage et le menu, pas
