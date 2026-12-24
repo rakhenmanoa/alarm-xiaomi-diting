@@ -185,7 +185,7 @@ Ensuite :
 
 ## Clé USB
 
-**Pas encore essayé sur le téléphone.** U-Boot prend la première partition (ext4, sur les deux premiers disques USB) qui
+**Pas encore essayé sur le téléphone.** U-Boot prend la première partition (FAT32 ou ext4, sur les deux premiers disques USB) qui
 contient `/boot/vmlinuz-linux-diting`, avec l'initramfs et le device tree aux mêmes chemins que sur le téléphone.
 Cette partition devient la racine de Linux (`root=PARTUUID=…`), et le port reste en mode hôte.
 
@@ -193,6 +193,10 @@ Cette partition devient la racine de Linux (`root=PARTUUID=…`), et le port res
 - Les régulateurs du répéteur PTN3222 sont ceux laissés par ABL.
 - U-Boot est construit sans le mode périphérique : le téléphone ne peut pas se présenter comme un disque, et la lecture
   seule du stockage interne est inchangée.
+
+Pour essayer sans installer un système, `linux/jeu/` fabrique un Snake : un initramfs sans racine, donc une clé FAT32
+ordinaire suffit. Sur le téléphone, `sudo uboot/linux/jeu/diting-jeu`, puis copier le dossier `boot` obtenu à la racine
+de la clé. Le bas de l'écran dit si Linux voit lui aussi la clé, ce qu'il faudra pour y mettre un vrai système.
 
 Sans clé détectée, l'écran affiche une ligne `port power …, device …` : « absent » indique plutôt le courant ou le
 câble, « disabled » plutôt le PHY ou le répéteur, « controller not started » une erreur affichée plus haut.

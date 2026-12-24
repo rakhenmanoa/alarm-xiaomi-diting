@@ -1,0 +1,31 @@
+#!/bin/bash
+# Prépare les fichiers d'une clé USB qui démarre un Snake depuis U-Boot.
+#   sudo diting-jeu [DOSSIER]     DOSSIER : cle-jeu dans le dossier courant par défaut
+# À lancer sur le téléphone. N'écrit que dans DOSSIER, qui ne doit pas exister ;
+# son contenu (le dossier « boot ») est à copier à la racine d'une clé FAT32 ou ext4.
+set -euo pipefail
+[ "$(id -u)" = 0 ] || { sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 1; }
+ici="$(cd "$(dirname "$0")" && pwd)"
+dest="${1:-cle-jeu}"
+noyau=/boot/vmlinuz-linux-diting
+dt=/boot/dtbs/qcom/sm8475-xiaomi-diting.dtb
+[ ! -e "$dest" ] || { echo "$dest existe déjà" >&2; exit 1; }
+if ! grep -aqF -- "$(cat /proc/version)" "$noyau"; then
+	echo "Le noyau de /boot n'est pas celui qui tourne : redémarrer dessus d'abord." >&2
+	exit 1
+fi
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+export DITING_SNAKE="$tmp/snake"
+gcc -O2 -Wall -o "$DITING_SNAKE" "$ici/snake.c"
+mkdir -p "$dest/boot/dtbs/qcom"
+mkinitcpio --nopost -c "$ici/mkinitcpio.conf" -k "$(uname -r)" \
+	-D "$ici" -D /usr/lib/initcpio -g "$dest/boot/initramfs-linux-diting.img"
+cp "$noyau" "$dest/boot/"
+cp "$dt" "$dest/boot/dtbs/qcom/"
+[ -z "${SUDO_UID:-}" ] || chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$dest"
+sync
+echo
+du -sh "$dest"
+echo "Copier « boot » à la racine de la clé."

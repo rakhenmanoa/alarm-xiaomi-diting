@@ -1,0 +1,24 @@
+#!/usr/bin/ash
+# Ne rend jamais la main : « Redemarrer » dans le jeu, ou power maintenu.
+run_hook() {
+	local i=0 f
+	modprobe -a dispcc-sm8450 gpucc-sm8450 llcc-qcom msm panel-xiaomi-l12-36-02-0b \
+		spi-geni-qcom goodix_berlin_spi
+	# fb0 est d'abord l'image laissée par U-Boot, qui ne se rafraîchit pas
+	until grep -qs msm /sys/class/graphics/fb0/name && [ -c /dev/fb0 ]; do
+		[ $i -lt 60 ] || { echo "jeu : pas d'écran msm" >/dev/kmsg; sleep 10; reboot -f; }
+		sleep 1; i=$((i + 1))
+	done
+	# la console du noyau ne doit pas écrire par-dessus
+	for f in /sys/class/vtconsole/vtcon*; do
+		case "$(cat "$f/name")" in *"frame buffer"*) echo 0 >"$f/bind" ;; esac
+	done
+	for f in /sys/class/backlight/*; do
+		[ -e "$f/max_brightness" ] && echo $(($(cat "$f/max_brightness") / 2)) >"$f/brightness"
+	done
+	# le tactile peut arriver après l'écran
+	i=0
+	while ! grep -qsi goodix /sys/class/input/*/device/name && [ $i -lt 5 ]; do sleep 1; i=$((i + 1)); done
+	until snake /usr/share/jeu/police.psf </dev/null 2>/dev/kmsg; do sleep 2; done
+	reboot -f
+}
