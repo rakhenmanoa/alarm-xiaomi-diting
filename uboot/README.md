@@ -32,6 +32,10 @@ tout récent : garder les images de retour sur le PC.
 - `patches/0006` : commande `reboot_mode bootloader`, pour repasser en fastboot depuis le menu.
 - `patches/0007` : commande `abl_fdt`, qui complète le device tree de `/boot` avec les données d'ABL.
 - `patches/0008` : commande `banner`, le bandeau « SECOURS ».
+- `patches/0009` : commande `graphical_menu`, le menu plein écran (cartes, icônes, couleurs). Mêmes choix que
+  `bootmenu`, qui reste en repli ; l'apparence se règle dans `diting.env` : `menu_N=icône,couleur,description`.
+  Essayé dans QEMU, pas encore sur le téléphone.
+- `outils/icones.py` : dessine les icônes de `0009`.
 - `linux/` : outil, service et avertissement pour le noyau de secours, à installer sur le téléphone.
 - `linux/diting-recovery` et `linux/recovery/` : la [recovery](#recovery), menu tactile, console et SSH par USB, sans démarrer le système.
 - `diting.config`, `diting.env` : options et menu.
@@ -45,10 +49,10 @@ Rien n'est lu avant un choix dans le menu, ou la fin du compte à rebours.
 | Choix | Effet |
 |---|---|
 | Linux | par défaut au bout de 5 s : noyau, initramfs et device tree de `/boot` ; essaie le secours si un fichier manque |
-| Linux, noyau de secours | les mêmes fichiers, pris dans `/boot/secours` |
+| Noyau de secours | les mêmes fichiers, pris dans `/boot/secours` |
 | Recovery | noyau et initramfs de la partition `recovery_a`, sinon de `recovery_b`, sinon de `/boot/recovery`, sans démarrer le système |
-| Linux, device tree de vendor_boot | noyau de `/boot`, device tree d'ABL tel quel (ce qui a été validé en premier) |
-| Voir le stockage (lecture seule) | affiche la puce et ses unités, puis `/boot` et `/boot/secours` |
+| Linux (vendor_boot) | noyau de `/boot`, device tree d'ABL tel quel (ce qui a été validé en premier) |
+| Stockage | affiche la puce et ses unités, puis `/boot` et `/boot/secours` |
 
 Le device tree vient de `/boot/dtbs` ; `abl_fdt` y recopie ce qu'ABL a calculé : les plages de mémoire, la
 ligne de commande et le reste de `/chosen`, les propriétés de la racine. La ligne de commande reste donc celle
@@ -177,7 +181,7 @@ Ensuite :
 
 ## Passer en fastboot
 
-Depuis le menu de U-Boot : « Redemarrer en fastboot » (essayé le 24 déc. 2026). U-Boot écrit la demande dans le PMIC, au même endroit que Linux,
+Depuis le menu de U-Boot : « Fastboot » (essayé le 24 déc. 2026). U-Boot écrit la demande dans le PMIC, au même endroit que Linux,
 sans toucher au stockage. Depuis Linux :
 
 ```sh
@@ -234,7 +238,7 @@ Pas de journal après coup : U-Boot l'écrit dans la zone ramoops, mais `pstore`
 `diting-boot-successful`.
 
 Boutons : volume haut/bas pour se déplacer (le menu boucle), power pour valider. « Exit » ramène au menu.
-Pour sortir : « Redemarrer » dans le menu, ou power maintenu.
+Pour sortir : « Redémarrer » dans le menu, ou power maintenu.
 
 ## Pistes
 
