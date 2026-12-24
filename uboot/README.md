@@ -34,7 +34,7 @@ tout récent : garder les images de retour sur le PC.
 - `patches/0008` : commande `banner`, le bandeau « SECOURS ».
 - `patches/0009` : commande `graphical_menu`, le menu plein écran (cartes, icônes, couleurs). Mêmes choix que
   `bootmenu`, qui reste en repli ; l'apparence se règle dans `diting.env` : `menu_N=icône,couleur,description`.
-  Essayé dans QEMU, pas encore sur le téléphone.
+  Essayé sur le téléphone le 24 déc. 2026.
 - `outils/icones.py` : dessine les icônes de `0009`.
 - `linux/` : outil, service et avertissement pour le noyau de secours, à installer sur le téléphone.
 - `linux/diting-recovery` et `linux/recovery/` : la [recovery](#recovery), menu tactile, console et SSH par USB, sans démarrer le système.

@@ -138,7 +138,12 @@ PY
 etat)
 	if [ -f "$r/version" ]; then cat "$r/version"; ls -l "$r"; else echo "aucune recovery"; fi
 	for i in a b; do
-		[ "$(id -u)" != 0 ] || echo "recovery_$i : $(e2label "/dev/disk/by-partlabel/recovery_$i" 2>/dev/null || echo "pas notre image")"
+		[ "$(id -u)" = 0 ] || { echo "recovery_$i : à voir avec sudo"; continue; }
+		if [ "$(e2label "/dev/disk/by-partlabel/recovery_$i" 2>/dev/null || true)" = "$marque" ]; then
+			echo "recovery_$i : notre recovery"
+		else
+			echo "recovery_$i : pas notre recovery"
+		fi
 	done
 	;;
 *)
