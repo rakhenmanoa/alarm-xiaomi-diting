@@ -1,0 +1,101 @@
+Subject: [PATCH] snapdragon: Add a reboot_mode command
+
+Reset into fastboot from the menu, through the same PMIC SDAM cell as the
+nvmem-reboot-mode driver of Linux.
+---
+diff --git a/arch/arm/mach-snapdragon/Kconfig b/arch/arm/mach-snapdragon/Kconfig
+index 984b36c..5e52d15 100644
+--- a/arch/arm/mach-snapdragon/Kconfig
++++ b/arch/arm/mach-snapdragon/Kconfig
+@@ -91,6 +91,14 @@ config QCOM_EL2_GUNYAH_EXIT_SUPPORT
+ 
+ endchoice
+ 
++config CMD_REBOOT_MODE_DITING
++	bool "reboot_mode command"
++	depends on DM_PMIC
++	help
++	  Command that stores a reboot mode where the nvmem-reboot-mode node of
++	  the device tree says, then resets: "reboot_mode bootloader" goes to
++	  the fastboot of ABL.
++
+ config DITING_FBTRACE
+ 	bool "Early trace on the framebuffer left on by ABL (1220x2712)"
+ 	help
+diff --git a/arch/arm/mach-snapdragon/Makefile b/arch/arm/mach-snapdragon/Makefile
+index 9c11155..42b9f19 100644
+--- a/arch/arm/mach-snapdragon/Makefile
++++ b/arch/arm/mach-snapdragon/Makefile
+@@ -14,3 +14,4 @@ obj-$(CONFIG_EFI_HAVE_CAPSULE_SUPPORT) += capsule_update.o
+ endif
+ 
+ obj-$(CONFIG_OF_LIVE) += of_fixup.o
++obj-$(CONFIG_CMD_REBOOT_MODE_DITING) += cmd_reboot_mode.o
+diff --git a/arch/arm/mach-snapdragon/cmd_reboot_mode.c b/arch/arm/mach-snapdragon/cmd_reboot_mode.c
+new file mode 100644
+index 0000000..5edfdfb
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/cmd_reboot_mode.c
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * reboot_mode <mode>: ask the next bootloader stage for a mode, then reset.
++ *
++ * Same location as the nvmem-reboot-mode driver of Linux: a few bits of a
++ * PMIC SDAM, found through the device tree.
++ */
++#include <command.h>
++#include <dm.h>
++#include <power/pmic.h>
++#include <linux/bitops.h>
++#include <linux/kernel.h>
++
++static int do_reboot_mode(struct cmd_tbl *cmdtp, int flag, int argc,
++			  char *const argv[])
++{
++	ofnode node = ofnode_path("/reboot-mode");
++	struct ofnode_phandle_args cell;
++	u32 bits[2] = { 0, 8 }, magic, base, off;
++	struct udevice *pmic;
++	char prop[32];
++	int reg, val, mask;
++
++	if (argc != 2)
++		return CMD_RET_USAGE;
++
++	snprintf(prop, sizeof(prop), "mode-%s", argv[1]);
++	if (!ofnode_valid(node) || ofnode_read_u32(node, prop, &magic) ||
++	    ofnode_parse_phandle_with_args(node, "nvmem-cells", NULL, 0, 0, &cell) ||
++	    ofnode_read_u32_index(cell.node, "reg", 0, &off) ||
++	    ofnode_read_u32_index(ofnode_get_parent(cell.node), "reg", 0, &base)) {
++		printf("reboot_mode: no mode '%s' in the device tree\n", argv[1]);
++		return CMD_RET_FAILURE;
++	}
++	ofnode_read_u32_array(cell.node, "bits", bits, 2);
++	if (!bits[1] || bits[0] + bits[1] > 8 || magic >= BIT(bits[1]))
++		return CMD_RET_FAILURE;
++
++	if (uclass_get_device_by_ofnode(UCLASS_PMIC,
++					ofnode_get_parent(ofnode_get_parent(cell.node)),
++					&pmic)) {
++		printf("reboot_mode: no PMIC\n");
++		return CMD_RET_FAILURE;
++	}
++
++	reg = base + off;
++	mask = GENMASK(bits[0] + bits[1] - 1, bits[0]);
++	val = pmic_reg_read(pmic, reg);
++	if (val >= 0) {
++		val = (val & ~mask) | (magic << bits[0]);
++		if (!pmic_reg_write(pmic, reg, val) &&
++		    pmic_reg_read(pmic, reg) == val)
++			return run_command("reset", 0);
++	}
++	printf("reboot_mode: register %#x not written\n", reg);
++
++	return CMD_RET_FAILURE;
++}
++
++U_BOOT_CMD(reboot_mode, 2, 0, do_reboot_mode,
++	   "reset into a mode of the next bootloader stage",
++	   "<mode> - e.g. bootloader for fastboot");

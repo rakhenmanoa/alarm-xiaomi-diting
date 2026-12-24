@@ -24,6 +24,7 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 - `patches/0003` : bouton volume haut (GPIO 6 du PM8350, que U-Boot ne connaissait pas).
 - `patches/0004` : le menu boucle, du dernier choix au premier et inversement.
 - `patches/0005` : UFS du SM8475 (réglages du PHY et horloges d'après Linux), lecture seule, vitesse limitée.
+- `patches/0006` : commande `reboot_mode bootloader`, pour repasser en fastboot depuis le menu.
 - `diting.config`, `diting.env` : options et menu.
 
 Le device tree n'est pas dans l'image : ABL transmet celui de `vendor_boot`, le même que pour Linux.
@@ -66,7 +67,10 @@ zéro avant d'être réglé, la table de réglages est complète même à basse 
 avant la remise à zéro du contrôleur. Si le PHY ne démarre toujours pas, l'écran affiche ses registres, les horloges et l'état des
 régulateurs du PM8350.
 
-## Passer en fastboot depuis Linux
+## Passer en fastboot
+
+Depuis le menu de U-Boot : « Redemarrer en fastboot » (pas encore essayé sur le téléphone). U-Boot écrit la demande dans le PMIC, au même endroit que Linux,
+sans toucher au stockage. Depuis Linux :
 
 ```sh
 sudo systemctl reboot --reboot-argument=bootloader
