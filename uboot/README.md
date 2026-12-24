@@ -192,6 +192,8 @@ Essayé sur le téléphone le 24 déc. 2026 avec le Snake ci-dessous ; un systè
 contient `/boot/vmlinuz-linux-diting`, avec l'initramfs et le device tree aux mêmes chemins que sur le téléphone.
 Cette partition devient la racine de Linux (`root=PARTUUID=…`), et le port reste en mode hôte.
 
+- **Vitesse** : le noyau de la clé peut être compressé avec `gzip`, sous le même nom ; U-Boot le reconnaît (64 Mio au plus
+  une fois décompressé). Vérifié dans QEMU. L'écran affiche le débit de chaque lecture (`bytes read in … ms`).
 - **Alimentation** : sous Linux, c'est le firmware de l'ADSP qui fournit le 5 V. Dans U-Boot, `usb_vbus on` (`patches/0012`)
   l'active dans le PM8350B, seulement si un accessoire est détecté et si le port n'est pas déjà alimenté. Le courant est
   coupé si on ne démarre pas sur la clé. Registres trouvés en comparant `/sys/kernel/debug/regmap/0-03/registers` avec

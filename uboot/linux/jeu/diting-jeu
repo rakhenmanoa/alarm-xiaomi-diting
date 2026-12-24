@@ -22,7 +22,13 @@ gcc -O2 -Wall -o "$DITING_SNAKE" "$ici/snake.c"
 mkdir -p "$dest/boot/dtbs/qcom"
 mkinitcpio --nopost -c "$ici/mkinitcpio.conf" -k "$(uname -r)" \
 	-D "$ici" -D /usr/lib/initcpio -g "$dest/boot/initramfs-linux-diting.img"
-cp "$noyau" "$dest/boot/"
+# Compressé : bien moins à lire sur la clé. U-Boot reconnaît le gzip au contenu
+# et le décompresse dans une zone de 64 Mio (KERNEL_COMP_SIZE).
+if [ "$(stat -c %s "$noyau")" -le 67108864 ]; then
+	gzip -9 -n -c "$noyau" >"$dest/boot/${noyau##*/}"
+else
+	cp "$noyau" "$dest/boot/"
+fi
 cp "$dt" "$dest/boot/dtbs/qcom/"
 [ -z "${SUDO_UID:-}" ] || chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$dest"
 sync
