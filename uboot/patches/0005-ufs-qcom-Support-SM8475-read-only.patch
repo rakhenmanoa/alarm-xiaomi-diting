@@ -7,6 +7,7 @@ Subject: [PATCH] ufs: qcom: Support SM8475, read only and low speed options
 - One line on the console per step, phones have no other trace
 - No scan of the storage before the menu, no endless wait for an answer
 - No power domain request for the reset controller
+- PHY stopped and reset before it is programmed, state printed if it fails
 ---
 diff --git a/drivers/clk/qcom/clock-qcom.c b/drivers/clk/qcom/clock-qcom.c
 index 4e57f9f1..bf15b427 100644
@@ -46,14 +47,17 @@ index 5b37c21f..50f98ee9 100644
  	{ /* sentinel */ }
  };
 diff --git a/drivers/phy/qcom/phy-qcom-qmp-ufs.c b/drivers/phy/qcom/phy-qcom-qmp-ufs.c
-index 35fa38a5..2ecdffb7 100644
+index 35fa38a5..6adf506c 100644
 --- a/drivers/phy/qcom/phy-qcom-qmp-ufs.c
 +++ b/drivers/phy/qcom/phy-qcom-qmp-ufs.c
-@@ -905,6 +905,50 @@ static const struct qmp_ufs_init_tbl sm6115_ufsphy_pcs[] = {
+@@ -905,6 +905,68 @@ static const struct qmp_ufs_init_tbl sm6115_ufsphy_pcs[] = {
  	QMP_PHY_INIT_CFG(QPHY_V2_PCS_UFS_RX_MIN_HIBERN8_TIME, 0x9a), /* 8 us */
  };
  
-+/* Up to HS-G3: the HS-G4 overlay of Linux is left out */
++/*
++ * The vendor kernel writes the same values below HS-G4 as for HS-G4, so the
++ * HS-G4 overlay of Linux is merged here.
++ */
 +static const struct qmp_ufs_init_tbl sm8475_ufsphy_serdes[] = {
 +	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SYSCLK_EN_SEL, 0xd9),
 +	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CMN_CONFIG_1, 0x16),
@@ -66,11 +70,22 @@ index 35fa38a5..2ecdffb7 100644
 +	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_CCTRL_MODE0, 0x18),
 +	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP1_MODE0, 0xff),
 +	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP2_MODE0, 0x0c),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_BG_TIMER, 0x0e),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE_MAP, 0x04),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_IVCO, 0x0f),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CP_CTRL_MODE0, 0x14),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DEC_START_MODE1, 0x98),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CP_CTRL_MODE1, 0x14),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_RCTRL_MODE1, 0x18),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_CCTRL_MODE1, 0x18),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP1_MODE1, 0x32),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP2_MODE1, 0x0f),
 +};
 +
 +static const struct qmp_ufs_init_tbl sm8475_ufsphy_tx[] = {
 +	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_TX_LANE_MODE_1, 0x05),
 +	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_TX_RES_CODE_LANE_OFFSET_TX, 0x07),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_TX_FR_DCC_CTRL, 0x4c),
 +};
 +
 +static const struct qmp_ufs_init_tbl sm8475_ufsphy_rx[] = {
@@ -88,6 +103,7 @@ index 35fa38a5..2ecdffb7 100644
 +	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE3_B4, 0x0e),
 +	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE3_B5, 0x36),
 +	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE3_B8, 0x02),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_VGA_CAL_MAN_VAL, 0x0e),
 +};
 +
 +static const struct qmp_ufs_init_tbl sm8475_ufsphy_pcs[] = {
@@ -95,12 +111,15 @@ index 35fa38a5..2ecdffb7 100644
 +	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_LARGE_AMP_DRV_LVL, 0x0f),
 +	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_MID_TERM_CTRL1, 0x43),
 +	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_MULTI_LANE_CTRL1, 0x02),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_PLL_CNTL, 0x0b),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_HSGEAR_CAPABILITY, 0x04),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_RX_HSGEAR_CAPABILITY, 0x04),
 +};
 +
  struct qmp_ufs_offsets {
  	u16 serdes;
  	u16 pcs;
-@@ -1203,6 +1247,35 @@ static const struct qmp_ufs_cfg sm8250_ufsphy_cfg = {
+@@ -1203,6 +1265,35 @@ static const struct qmp_ufs_cfg sm8250_ufsphy_cfg = {
  	.no_pcs_sw_reset	= false,
  };
  
@@ -136,7 +155,43 @@ index 35fa38a5..2ecdffb7 100644
  static const struct qmp_ufs_cfg sm8550_ufsphy_cfg = {
  	.lanes			= 2,
  
-@@ -1748,6 +1821,7 @@ static const struct udevice_id qmp_ufs_ids[] = {
+@@ -1449,8 +1540,22 @@ static int qmp_ufs_power_on(struct phy *phy)
+ 	unsigned int val;
+ 	int ret;
+ 
+-	/* Power down PHY */
++	if (!cfg->no_pcs_sw_reset) {
++		/*
++		 * The previous bootloader leaves the PHY running: stop it and
++		 * hold it in reset while the tables are written.
++		 */
++		qphy_setbits(pcs, cfg->regs[QPHY_SW_RESET], SW_RESET);
++		qphy_clrbits(pcs, cfg->regs[QPHY_START_CTRL],
++			     SERDES_START | PCS_START);
++		qphy_clrbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL],
++			     SW_PWRDN);
++		udelay(20);
++	}
++
++	/* Take the PHY out of power down */
+ 	qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
++	udelay(20);
+ 
+ 	qmp_ufs_init_registers(qmp, cfg);
+ 
+@@ -1473,6 +1578,11 @@ static int qmp_ufs_power_on(struct phy *phy)
+ 	ret = readl_poll_timeout(status, val, (val & PCS_READY), PHY_INIT_COMPLETE_TIMEOUT);
+ 	if (ret) {
+ 		dev_err(phy->dev, "phy initialization timed-out\n");
++		printf("PHY start %x pwr %x rst %x ready %x pll %x dec %x\n",
++		       readl(pcs + cfg->regs[QPHY_START_CTRL]),
++		       readl(pcs + cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL]),
++		       readl(pcs + cfg->regs[QPHY_SW_RESET]), readl(status),
++		       readl(qmp->serdes + 0x1f8), readl(qmp->serdes + 0x88));
+ 		return ret;
+ 	}
+ 
+@@ -1748,6 +1858,7 @@ static const struct udevice_id qmp_ufs_ids[] = {
  	{ .compatible = "qcom,sm8150-qmp-ufs-phy", .data = (ulong)&sm8150_ufsphy_cfg },
  	{ .compatible = "qcom,sm8250-qmp-ufs-phy", .data = (ulong)&sm8250_ufsphy_cfg },
  	{ .compatible = "qcom,qcs8300-qmp-ufs-phy", .data = (ulong)&sa8775p_ufsphy_cfg },
@@ -171,10 +226,18 @@ index f174ca08..be361133 100644
  	bool "AMD Versal Gen 2 UFS controller platform driver"
  	depends on UFS && ARCH_VERSAL2
 diff --git a/drivers/ufs/ufs-qcom.c b/drivers/ufs/ufs-qcom.c
-index 6357fd82..089d6ee5 100644
+index 6357fd82..0c027b1b 100644
 --- a/drivers/ufs/ufs-qcom.c
 +++ b/drivers/ufs/ufs-qcom.c
-@@ -177,6 +177,9 @@ static u32 ufs_qcom_get_hs_gear(struct ufs_hba *hba)
+@@ -16,6 +16,7 @@
+ #include <generic-phy.h>
+ #include <asm/gpio.h>
+ #include <interconnect.h>
++#include <power/pmic.h>
+ #include <power/regulator.h>
+ 
+ #include <linux/bitops.h>
+@@ -177,6 +178,9 @@ static u32 ufs_qcom_get_hs_gear(struct ufs_hba *hba)
  {
  	struct ufs_qcom_priv *priv = dev_get_priv(hba->dev);
  
@@ -184,24 +247,95 @@ index 6357fd82..089d6ee5 100644
  	/*
  	 * TOFIX: v4 controllers *should* be able to support HS Gear 4
  	 * but so far pwr_mode switch is failing on v4 controllers and HS Gear 4.
-@@ -215,6 +218,8 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
+@@ -209,26 +213,62 @@ static int ufs_get_max_pwr_mode(struct ufs_hba *hba,
+ 	return 0;
+ }
+ 
++/* What the PHY needs to lock: power domain, clocks, supplies */
++static void ufs_qcom_dump(struct ufs_hba *hba)
++{
++	static const u32 gcc[] = { 0x87004, 0x87018, 0x87020, 0x87064, 0x870a4,
++				   0x870a8, 0x870ac, 0x9c000 };
++	struct udevice *pmic;
++	int i, type, on, set;
++
++	if (!device_is_compatible(hba->dev, "qcom,sm8450-ufshc"))
++		return;
++
++	printf("GCC");
++	for (i = 0; i < ARRAY_SIZE(gcc); i++)
++		printf(" %x=%x", gcc[i], readl((void *)(uintptr_t)(0x100000 + gcc[i])));
++	printf("\nCFG1 %x\n", ufshcd_readl(hba, REG_UFS_CFG1));
++
++	if (uclass_get_device_by_name(UCLASS_PMIC, "pmic@1", &pmic)) {
++		printf("no PMIC\n");
++		return;
++	}
++	printf("LDO (peripheral:status/enable)");
++	for (i = 0x40; i <= 0xff; i++) {
++		type = pmic_reg_read(pmic, (i << 8) + 0x04);
++		if (type != 0x04 && type != 0x21 && type != 0x22)
++			continue;
++		on = pmic_reg_read(pmic, (i << 8) + 0x08);
++		set = pmic_reg_read(pmic, (i << 8) + 0x46);
++		printf(" %x:%x/%x", i, on, set);
++	}
++	printf("\n");
++}
++
+ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
+ {
+ 	struct ufs_qcom_priv *priv = dev_get_priv(hba->dev);
  	struct phy phy;
  	int ret;
  
+-	/* Reset UFS Host Controller and PHY */
+-	ret = ufs_qcom_reset(hba);
+-	if (ret)
+-		dev_warn(hba->dev, "%s: host reset returned %d\n",
+-			 __func__, ret);
+-
+-	/* get phy */
 +	/* No console on phones: these lines tell where a hang happened */
-+	printf("UFS: reset, ");
- 	/* Reset UFS Host Controller and PHY */
- 	ret = ufs_qcom_reset(hba);
- 	if (ret)
-@@ -229,6 +234,7 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
++	printf("UFS: get phy, ");
++	/* Before the reset: this probes the PHY and checks its power domain */
+ 	ret = generic_phy_get_by_name(hba->dev, "ufsphy", &phy);
+ 	if (ret) {
+-		dev_warn(hba->dev, "%s: Unable to get QMP ufs phy, ret = %d\n",
++		dev_err(hba->dev, "%s: Unable to get QMP ufs phy, ret = %d\n",
+ 			 __func__, ret);
  		return ret;
  	}
  
++	printf("reset, ");
++	/* Reset UFS Host Controller and PHY */
++	ret = ufs_qcom_reset(hba);
++	if (ret)
++		dev_warn(hba->dev, "%s: host reset returned %d\n",
++			 __func__, ret);
++
 +	printf("phy, ");
  	/* phy initialization */
  	ret = generic_phy_init(&phy);
  	if (ret) {
-@@ -246,6 +252,7 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
+@@ -237,15 +277,24 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
+ 		return ret;
+ 	}
+ 
++	/* PHY soft reset, controlled by the host */
++	ufshcd_rmwl(hba, UFS_PHY_SOFT_RESET, UFS_PHY_SOFT_RESET, REG_UFS_CFG1);
++	ufshcd_readl(hba, REG_UFS_CFG1);
++	udelay(20);
++	ufshcd_rmwl(hba, UFS_PHY_SOFT_RESET, 0, REG_UFS_CFG1);
++	ufshcd_readl(hba, REG_UFS_CFG1);
++
+ 	/* power on phy */
+ 	ret = generic_phy_power_on(&phy);
+ 	if (ret) {
++		ufs_qcom_dump(hba);
+ 		dev_err(hba->dev, "%s: phy power on failed, ret = %d\n",
+ 			__func__, ret);
+ 		goto out_disable_phy;
  	}
  
  	ufs_qcom_select_unipro_mode(priv);
@@ -209,7 +343,7 @@ index 6357fd82..089d6ee5 100644
  
  	return 0;
  
-@@ -280,7 +287,9 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
+@@ -280,7 +329,9 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
  
  	switch (status) {
  	case PRE_CHANGE:
@@ -220,7 +354,7 @@ index 6357fd82..089d6ee5 100644
  		/*
  		 * The PHY PLL output is the source of tx/rx lane symbol
  		 * clocks, hence, enable the lane clocks only after PHY
-@@ -474,6 +483,7 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
+@@ -474,6 +525,7 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
  
  	switch (status) {
  	case PRE_CHANGE:
@@ -228,7 +362,7 @@ index 6357fd82..089d6ee5 100644
  		err = ufs_qcom_set_core_clk_ctrl(hba);
  		if (err)
  			dev_err(hba->dev, "cfg core clk ctrl failed\n");
-@@ -559,6 +569,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
+@@ -559,6 +611,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
  	/* Get maximum frequency for core_clk_unipro from device tree */
  	max_freq = ufs_qcom_get_core_clk_unipro_max_freq(hba);
  
@@ -236,7 +370,7 @@ index 6357fd82..089d6ee5 100644
  	/* Get and configure core_clk_unipro */
  	err = clk_get_by_name(dev, "core_clk_unipro", &clk);
  	if (err) {
-@@ -613,7 +624,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
+@@ -613,7 +666,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
  	ufs_qcom_get_controller_revision(hba, &priv->hw_ver.major,
  					 &priv->hw_ver.minor,
  					 &priv->hw_ver.step);
@@ -245,7 +379,7 @@ index 6357fd82..089d6ee5 100644
  		 priv->hw_ver.major,
  		 priv->hw_ver.minor,
  		 priv->hw_ver.step);
-@@ -684,11 +695,11 @@ static int ufs_qcom_probe(struct udevice *dev)
+@@ -684,11 +737,11 @@ static int ufs_qcom_probe(struct udevice *dev)
  	}
  
  	ret = device_get_supply_regulator(dev, "vcc-supply", &priv->vcc);
