@@ -19,7 +19,7 @@ tout récent : garder les images de retour sur le PC.
 | 3 | Démarrer le noyau de `/boot` | ✅ essayé sur le téléphone le 24 déc. 2026, avec `fastboot boot` puis depuis `boot_a` |
 | 4 | Device tree de `/boot`, démarrage automatique, noyau de secours | ✅ essayés sur le téléphone le 24 déc. 2026 |
 | 5 | Recovery : menu tactile, console série et SSH par USB | ✅ essayée sur le téléphone le 24 déc. 2026, avec `fastboot boot` |
-| 6 | USB hôte dans U-Boot, démarrage depuis une clé | 🟡 compilé, menu essayé dans QEMU ; pas encore sur le téléphone |
+| 6 | USB hôte dans U-Boot, démarrage depuis une clé | 🟡 contrôleur démarré sur le téléphone le 24 déc. 2026, clé pas encore vue (pas de courant) |
 
 ## Contenu
 
@@ -37,6 +37,7 @@ tout récent : garder les images de retour sur le PC.
   Essayé sur le téléphone le 24 déc. 2026.
 - `patches/0010` : USB en mode hôte (répéteur PTN3222, broches du PM8350C, commande `usb_port`).
 - `patches/0011` : arguments de démarrage supplémentaires pour `abl_fdt`.
+- `patches/0012` : commande `usb_vbus`, le 5 V du port USB-C.
 - `outils/icones.py` : dessine les icônes de `0009`.
 - `linux/` : outil, service et avertissement pour le noyau de secours, à installer sur le téléphone.
 - `linux/diting-recovery` et `linux/recovery/` : la [recovery](#recovery), menu tactile, console et SSH par USB, sans démarrer le système.
@@ -185,11 +186,15 @@ Ensuite :
 
 ## Clé USB
 
-**Pas encore essayé sur le téléphone.** U-Boot prend la première partition (FAT32 ou ext4, sur les deux premiers disques USB) qui
+**Essais en cours sur le téléphone.** U-Boot prend la première partition (FAT32 ou ext4, sur les deux premiers disques USB) qui
 contient `/boot/vmlinuz-linux-diting`, avec l'initramfs et le device tree aux mêmes chemins que sur le téléphone.
 Cette partition devient la racine de Linux (`root=PARTUUID=…`), et le port reste en mode hôte.
 
-- **Alimentation** : ni U-Boot ni ce Linux ne fournissent de courant à la clé. Il faut un hub USB-C alimenté.
+- **Alimentation** : sous Linux, c'est le firmware de l'ADSP qui fournit le 5 V. Dans U-Boot, `usb_vbus on` (`patches/0012`)
+  l'active dans le PM8350B, seulement si un accessoire est détecté et si le port n'est pas déjà alimenté. Le courant est
+  coupé si on ne démarre pas sur la clé. Registres trouvés en comparant `/sys/kernel/debug/regmap/0-03/registers` avec
+  et sans clé : `2750` (commande), `2910` (5 V présent), `2b08` et `2b0b` (accessoire). **Pas encore essayé** ; le PMIC
+  peut refuser l'écriture, réservée à l'ADSP. Dans ce cas, il faut un hub USB-C alimenté.
 - Les régulateurs du répéteur PTN3222 sont ceux laissés par ABL.
 - U-Boot est construit sans le mode périphérique : le téléphone ne peut pas se présenter comme un disque, et la lecture
   seule du stockage interne est inchangée.

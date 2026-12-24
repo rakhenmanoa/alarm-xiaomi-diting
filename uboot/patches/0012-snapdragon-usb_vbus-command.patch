@@ -1,0 +1,180 @@
+Subject: [PATCH] snapdragon: usb_vbus command for Xiaomi diting
+
+Supply the USB-C port from the phone, which the ADSP firmware does in Linux,
+when a device is attached and nothing else supplies the port.
+---
+diff --git a/arch/arm/mach-snapdragon/Makefile b/arch/arm/mach-snapdragon/Makefile
+index be5fbeba..0f1a57df 100644
+--- a/arch/arm/mach-snapdragon/Makefile
++++ b/arch/arm/mach-snapdragon/Makefile
+@@ -19,3 +19,4 @@ obj-$(CONFIG_CMD_ABL_FDT) += cmd_abl_fdt.o
+ obj-$(CONFIG_CMD_BANNER_DITING) += cmd_banner.o
+ obj-$(CONFIG_CMD_MENU_DITING) += cmd_menu.o
+ obj-$(CONFIG_USB_HOST) += cmd_usb_port.o
++obj-$(CONFIG_USB_HOST) += cmd_usb_vbus.o
+diff --git a/arch/arm/mach-snapdragon/cmd_usb_vbus.c b/arch/arm/mach-snapdragon/cmd_usb_vbus.c
+new file mode 100644
+index 00000000..bb6dcb81
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/cmd_usb_vbus.c
+@@ -0,0 +1,160 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * usb_vbus on|off: 5 V supply of the USB-C port of Xiaomi diting (PM8350B).
++ *
++ * Android and Linux leave this to the ADSP firmware. The registers were found
++ * by comparing them under Linux with and without a USB stick; the boost is laid
++ * out like the one of the PM8550B, the Type-C block like the one of the PM8150B.
++ *
++ * It is only turned on when the Type-C block sees a device (Rd) and nothing
++ * else supplies the port: a computer or a charger would push against it.
++ */
++#include <command.h>
++#include <dm.h>
++#include <time.h>
++#include <dm/device-internal.h>
++#include <dm/uclass.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <power/pmic.h>
++
++#define BST_EN			0x2750
++#define  BST_EN_OTG		BIT(0)
++#define USB_INT_RT_STS		0x2910
++#define  USBIN_PLUGIN		BIT(4)
++#define TYPEC_SRC_STATUS	0x2b08
++#define  SRC_RD_OPEN		BIT(3)
++#define  SRC_RD_RA_VCONN	BIT(2)
++#define TYPEC_MISC_STATUS	0x2b0b
++#define  SNK_SRC_MODE		BIT(6)	/* the phone is the source */
++#define TYPEC_MODE_CFG		0x2b44
++#define  TYPEC_ROLE_MASK	GENMASK(2, 0)	/* 0: both roles */
++
++static struct udevice *find_pmic(void)
++{
++	struct udevice *dev;
++	struct uclass *uc;
++
++	uclass_id_foreach_dev(UCLASS_PMIC, dev, uc)
++		if (device_is_compatible(dev, "qcom,pm8350b"))
++			return device_probe(dev) ? NULL : dev;
++
++	return NULL;
++}
++
++static bool device_attached(struct udevice *pmic)
++{
++	int src = pmic_reg_read(pmic, TYPEC_SRC_STATUS);
++	int misc = pmic_reg_read(pmic, TYPEC_MISC_STATUS);
++
++	return src >= 0 && misc >= 0 && (misc & SNK_SRC_MODE) &&
++	       (src & (SRC_RD_OPEN | SRC_RD_RA_VCONN));
++}
++
++static bool powered(struct udevice *pmic)
++{
++	int val = pmic_reg_read(pmic, USB_INT_RT_STS);
++
++	/* Unreadable: assume that somebody else supplies the port */
++	return val < 0 || (val & USBIN_PLUGIN);
++}
++
++static void show(struct udevice *pmic)
++{
++	static const u16 regs[] = {
++		BST_EN, 0x2756, USB_INT_RT_STS, TYPEC_SRC_STATUS, 0x2b09,
++		0x2b0a, TYPEC_MISC_STATUS, TYPEC_MODE_CFG,
++	};
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++)
++		printf("%04x=%02x ", regs[i], pmic_reg_read(pmic, regs[i]) & 0xff);
++	printf("\n");
++}
++
++static int vbus_on(struct udevice *pmic)
++{
++	int mode, ret, i;
++
++	ret = pmic_reg_read(pmic, BST_EN);
++	if (ret < 0)
++		return ret;
++	if (ret & BST_EN_OTG) {
++		printf("VBUS: already on\n");
++		return 0;
++	}
++	if (powered(pmic)) {
++		printf("VBUS: supplied from outside\n");
++		return 0;
++	}
++
++	/* The port may have been left as a sink only */
++	mode = pmic_reg_read(pmic, TYPEC_MODE_CFG);
++	if (!device_attached(pmic) && mode > 0 && (mode & TYPEC_ROLE_MASK)) {
++		ret = pmic_clrsetbits(pmic, TYPEC_MODE_CFG, TYPEC_ROLE_MASK, 0);
++		if (ret)
++			printf("VBUS: Type-C role not writable (%d)\n", ret);
++	}
++	for (i = 0; !device_attached(pmic) && i < 100; i++)
++		mdelay(10);
++	if (!device_attached(pmic)) {
++		printf("VBUS: no device seen on the Type-C port\n");
++		return -ENODEV;
++	}
++	if (powered(pmic)) {
++		printf("VBUS: supplied from outside\n");
++		return 0;
++	}
++
++	ret = pmic_clrsetbits(pmic, BST_EN, 0, BST_EN_OTG);
++	if (ret) {
++		printf("VBUS: not writable (%d)\n", ret);
++		return ret;
++	}
++	for (i = 0; !powered(pmic) && i < 50; i++)
++		mdelay(10);
++	if (!powered(pmic)) {
++		/* overload, or not the right switch: do not insist */
++		pmic_clrsetbits(pmic, BST_EN, BST_EN_OTG, 0);
++		printf("VBUS: no voltage, turned off again\n");
++		return -EIO;
++	}
++	printf("VBUS: on\n");
++	mdelay(300);	/* let the device start */
++
++	return 0;
++}
++
++static int do_usb_vbus(struct cmd_tbl *cmdtp, int flag, int argc,
++		       char *const argv[])
++{
++	struct udevice *pmic;
++	int ret;
++
++	if (argc != 2)
++		return CMD_RET_USAGE;
++	pmic = find_pmic();
++	if (!pmic) {
++		printf("VBUS: PM8350B not found\n");
++		return CMD_RET_FAILURE;
++	}
++
++	if (!strcmp(argv[1], "on")) {
++		ret = vbus_on(pmic);
++		show(pmic);
++	} else if (!strcmp(argv[1], "off")) {
++		ret = pmic_reg_read(pmic, BST_EN);
++		/* Never written unless it is on */
++		if (ret > 0 && (ret & BST_EN_OTG))
++			ret = pmic_clrsetbits(pmic, BST_EN, BST_EN_OTG, 0);
++		else if (ret > 0)
++			ret = 0;
++	} else {
++		return CMD_RET_USAGE;
++	}
++
++	return ret ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(usb_vbus, 2, 0, do_usb_vbus,
++	   "5 V supply of the USB-C port", "on|off");
