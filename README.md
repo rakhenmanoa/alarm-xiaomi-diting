@@ -72,8 +72,11 @@ caméra, bureau) est dans **[docs/contenu.md](docs/contenu.md)**.
 - Les paquets `*-diting` restent dans le dépôt local `/var/lib/diting-repo`.
 - Le noyau est compilé par GitHub Actions, et chaque lundi une nouvelle version stable est essayée :
   voir [docs/noyau.md](docs/noyau.md) (installation, vérifications, retour en arrière).
-- Après une mise à jour du noyau ou de l'initramfs : `sudo mkinitcpio -P`, puis
-  `sudo diting-install-bootimg`, qui écrit les images sur le slot actif après confirmation.
+- Après une mise à jour du noyau ou de l'initramfs, selon ce que contient la partition `boot` :
+  - **le noyau** (installation d'origine) : `sudo mkinitcpio -P`, puis `sudo diting-install-bootimg`, qui écrit
+    les images sur le slot actif après confirmation ;
+  - **U-Boot** (facultatif, installé et utilisé depuis le 24 déc. 2026) : rien à flasher, il lit le noyau, l'initramfs et le
+    device tree dans `/boot`, avec un noyau de secours dans son menu. Voir [uboot/README.md](uboot/README.md).
 - Si ALARM passe à libcamera 0.8+, pacman signalera un conflit avec `libcamera-diting`.
   Gardez-le, ou acceptez la version d'ALARM : la caméra arrière ne fonctionnera alors plus.
 - Tout ce qui concerne l'écran (dalle, DSC, tactile, extinction et rallumage, analyse des journaux) : [screen/README.md](screen/README.md).

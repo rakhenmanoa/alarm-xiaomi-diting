@@ -71,6 +71,9 @@ lit le noyau directement dans `/boot`.
 
 `/boot/diting` doit contenir `boot.img` et `vendor_boot.img`, datés de l'instant. Pas besoin de fastboot.
 
+Avec U-Boot, un nouveau noyau qui marche bien devient le secours avec `sudo diting-secours enregistrer`. S'il se
+bloque : power maintenu, puis « Linux, noyau de secours » dans le menu, sans PC ni fastboot.
+
 ## Vérifications
 
 ```sh

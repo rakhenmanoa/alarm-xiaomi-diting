@@ -7,14 +7,17 @@ But : démarrer comme sur un PC. ABL (signé, irremplaçable) lance U-Boot depui
 ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 ```
 
+**Installé dans `boot_a` le 24 déc. 2026** : démarrage normal, slot marqué comme réussi, aucun service en échec. C'est
+tout récent : garder les images de retour sur le PC.
+
 ## État
 
 | Étape | Contenu | État |
 |---|---|---|
 | 1 | Menu à l'écran et boutons | ✅ essayé sur le téléphone le 23 déc. 2026 ; journal en mémoire **perdu au redémarrage** (`pstore` vide), lire à l'écran |
 | 2 | Lire l'UFS, **sans écriture possible** | ✅ essayé sur le téléphone le 24 déc. 2026 |
-| 3 | Démarrer le noyau de `/boot` | ✅ essayé sur le téléphone le 24 déc. 2026, avec `fastboot boot` (U-Boot n'est pas flashé) |
-| 4 | Device tree de `/boot`, démarrage automatique, noyau de secours | ✅ noyau de secours et avertissement et démarrage automatique essayés sur le téléphone le 24 déc. 2026 |
+| 3 | Démarrer le noyau de `/boot` | ✅ essayé sur le téléphone le 24 déc. 2026, avec `fastboot boot` puis depuis `boot_a` |
+| 4 | Device tree de `/boot`, démarrage automatique, noyau de secours | ✅ essayés sur le téléphone le 24 déc. 2026 |
 | 5 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
 
 ## Contenu
@@ -165,21 +168,22 @@ Sans flasher, depuis fastboot :
 fastboot boot out/boot-uboot.img
 ```
 
-L'image écrit son journal dans la zone ramoops. Sans appui, elle démarre Linux au bout de 5 s. Elle demande un redémarrage « à chaud » (PSCI SYSTEM_RESET2), car un redémarrage ordinaire
-laisse `pstore` vide. Sous Linux ensuite :
+Sans appui, elle démarre Linux au bout de 5 s. Si rien ne se passe après 3 minutes, power maintenu.
 
-```sh
-sudo sh -c 'cat /sys/fs/pstore/console-ramoops* /var/lib/systemd/pstore/*/console-ramoops*'
-```
+Pas de journal après coup : U-Boot l'écrit dans la zone ramoops, mais `pstore` est vide au démarrage suivant
+(essayé le 23 déc. 2026, redémarrage « à chaud » compris). En cas de blocage, noter la dernière ligne affichée.
 
-Essayé le 23 déc. 2026 : `pstore` reste vide. Soit le redémarrage « à chaud » n'est pas accepté, soit le
-chargeur efface la mémoire. Le journal n'est donc pas utilisable, sauf si U-Boot lance Linux sans redémarrer.
-
-Si rien ne se passe après 3 minutes, power maintenu. `fastboot boot` n'écrit pas l'image, mais ABL peut
-toucher aux indicateurs du slot dans la GPT : vérifier ensuite `diting-boot-successful`.
+`fastboot boot` n'écrit pas l'image, mais ABL peut toucher aux indicateurs du slot dans la GPT : vérifier ensuite
+`diting-boot-successful`.
 
 Boutons : volume haut/bas pour se déplacer (le menu boucle), power pour valider. « Exit » ramène au menu.
 Pour sortir : « Redemarrer » dans le menu, ou power maintenu.
+
+## Pistes
+
+- USB dans U-Boot, pour voir le stockage depuis le PC même si Linux ne démarre pas.
+- Dépôt pacman signé pour `linux-diting`, pour que `pacman -Syu` suffise (remis à plus tard).
+- Android au menu : pas prévu. `userdata` appartient à Arch, et ABL lance Android mieux que U-Boot, depuis le slot `b`.
 
 Limite de l'essai QEMU : il vérifie le démarrage, l'affichage et le menu, pas
 les pilotes du SM8475 (horloges, broches, boutons du PMIC).
