@@ -14,7 +14,7 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 | 1 | Menu à l'écran et boutons | ✅ essayé sur le téléphone le 23 déc. 2026 ; journal en mémoire **perdu au redémarrage** (`pstore` vide), lire à l'écran |
 | 2 | Lire l'UFS, **sans écriture possible** | ✅ essayé sur le téléphone le 24 déc. 2026 |
 | 3 | Démarrer le noyau de `/boot` | ✅ essayé sur le téléphone le 24 déc. 2026, avec `fastboot boot` (U-Boot n'est pas flashé) |
-| 4 | Device tree de `/boot`, démarrage automatique, noyau de secours | ⏳ simulé, pas encore essayé sur le téléphone |
+| 4 | Device tree de `/boot`, démarrage automatique, noyau de secours | ✅ noyau de secours et avertissement essayés sur le téléphone le 24 déc. 2026 ; démarrage automatique à confirmer |
 | 5 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
 
 ## Contenu
