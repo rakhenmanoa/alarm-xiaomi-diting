@@ -19,7 +19,7 @@ tout récent : garder les images de retour sur le PC.
 | 3 | Démarrer le noyau de `/boot` | ✅ essayé sur le téléphone le 24 déc. 2026, avec `fastboot boot` puis depuis `boot_a` |
 | 4 | Device tree de `/boot`, démarrage automatique, noyau de secours | ✅ essayés sur le téléphone le 24 déc. 2026 |
 | 5 | Recovery : menu tactile, console série et SSH par USB | ✅ essayée sur le téléphone le 24 déc. 2026, avec `fastboot boot` |
-| 6 | USB dans U-Boot (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
+| 6 | USB hôte dans U-Boot, démarrage depuis une clé | 🟡 compilé, menu essayé dans QEMU ; pas encore sur le téléphone |
 
 ## Contenu
 
@@ -35,6 +35,8 @@ tout récent : garder les images de retour sur le PC.
 - `patches/0009` : commande `graphical_menu`, le menu plein écran (cartes, icônes, couleurs). Mêmes choix que
   `bootmenu`, qui reste en repli ; l'apparence se règle dans `diting.env` : `menu_N=icône,couleur,description`.
   Essayé sur le téléphone le 24 déc. 2026.
+- `patches/0010` : USB en mode hôte (répéteur PTN3222, broches du PM8350C, commande `usb_port`).
+- `patches/0011` : arguments de démarrage supplémentaires pour `abl_fdt`.
 - `outils/icones.py` : dessine les icônes de `0009`.
 - `linux/` : outil, service et avertissement pour le noyau de secours, à installer sur le téléphone.
 - `linux/diting-recovery` et `linux/recovery/` : la [recovery](#recovery), menu tactile, console et SSH par USB, sans démarrer le système.
@@ -51,6 +53,7 @@ Rien n'est lu avant un choix dans le menu, ou la fin du compte à rebours.
 | Linux | par défaut au bout de 5 s : noyau, initramfs et device tree de `/boot` ; essaie le secours si un fichier manque |
 | Noyau de secours | les mêmes fichiers, pris dans `/boot/secours` |
 | Recovery | noyau et initramfs de la partition `recovery_a`, sinon de `recovery_b`, sinon de `/boot/recovery`, sans démarrer le système |
+| Clé USB | système d'une clé, voir [plus bas](#clé-usb) ; sans système dessus, affiche l'état du port |
 | Linux (vendor_boot) | noyau de `/boot`, device tree d'ABL tel quel (ce qui a été validé en premier) |
 | Stockage | affiche la puce et ses unités, puis `/boot` et `/boot/secours` |
 
@@ -179,6 +182,20 @@ Ensuite :
   (`diting-device` 0.1.25-6 ou plus récent ; les versions d'avant l'écrasent sans prévenir) ;
 - après une mise à jour qui a bien démarré : `sudo diting-secours enregistrer` ;
 - un changement de `/etc/diting/cmdline` n'a d'effet qu'une fois `vendor_boot` réécrit.
+
+## Clé USB
+
+**Pas encore essayé sur le téléphone.** U-Boot prend la première partition (ext4, sur les deux premiers disques USB) qui
+contient `/boot/vmlinuz-linux-diting`, avec l'initramfs et le device tree aux mêmes chemins que sur le téléphone.
+Cette partition devient la racine de Linux (`root=PARTUUID=…`), et le port reste en mode hôte.
+
+- **Alimentation** : ni U-Boot ni ce Linux ne fournissent de courant à la clé. Il faut un hub USB-C alimenté.
+- Les régulateurs du répéteur PTN3222 sont ceux laissés par ABL.
+- U-Boot est construit sans le mode périphérique : le téléphone ne peut pas se présenter comme un disque, et la lecture
+  seule du stockage interne est inchangée.
+
+Sans clé détectée, l'écran affiche une ligne `port power …, device …` : « absent » indique plutôt le courant ou le
+câble, « disabled » plutôt le PHY ou le répéteur, « controller not started » une erreur affichée plus haut.
 
 ## Slot `b` en secours
 

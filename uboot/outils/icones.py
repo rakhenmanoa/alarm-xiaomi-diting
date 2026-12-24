@@ -78,7 +78,15 @@ def eteindre(c):
     c.move_to(24, 4); c.line_to(24, 24); trait(c, 5)
 
 
-ICONES = (linux, secours, recovery, puce, stockage, liste, redemarrer, eclair, eteindre)
+def usb(c):  # clé USB
+    c.rectangle(16, 4, 16, 12); trait(c, 4)
+    c.rectangle(10, 16, 28, 28); c.fill()
+    c.set_operator(cairo.OPERATOR_CLEAR)
+    c.rectangle(17, 34, 14, 4); c.fill()
+    c.set_operator(cairo.OPERATOR_OVER)
+
+
+ICONES = (linux, secours, recovery, puce, stockage, liste, redemarrer, eclair, eteindre, usb)
 
 
 def bits(f):

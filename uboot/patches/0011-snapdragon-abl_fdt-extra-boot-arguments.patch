@@ -1,0 +1,77 @@
+Subject: [PATCH] snapdragon: abl_fdt: Accept extra boot arguments
+
+To start a system from another disk than the one ABL gives as root.
+---
+diff --git a/arch/arm/mach-snapdragon/cmd_abl_fdt.c b/arch/arm/mach-snapdragon/cmd_abl_fdt.c
+index b3295563..11c94adb 100644
+--- a/arch/arm/mach-snapdragon/cmd_abl_fdt.c
++++ b/arch/arm/mach-snapdragon/cmd_abl_fdt.c
+@@ -1,11 +1,14 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /*
+- * abl_fdt <addr>: complete a device tree loaded from storage with what the
++ * abl_fdt <addr> [arguments]: complete a device tree loaded from storage with what the
+  * Android bootloader puts in the one it hands over: memory banks, boot
+  * arguments and the other /chosen properties, properties of the root node.
++ * The optional arguments are added at the end of the boot arguments: the last
++ * root= wins.
+  */
+ #include <command.h>
+ #include <fdt_support.h>
++#include <malloc.h>
+ #include <mapmem.h>
+ #include <vsprintf.h>
+ #include <asm/global_data.h>
+@@ -105,13 +108,33 @@ again:
+ 	return 0;
+ }
+ 
++/* Not "fdt set": the boot arguments of ABL are too long for its buffer */
++static int add_bootargs(void *fdt, const char *extra)
++{
++	int node = fdt_path_offset(fdt, "/chosen"), ret;
++	const char *old;
++	char *args;
++
++	if (node < 0)
++		return node;
++	old = fdt_getprop(fdt, node, "bootargs", NULL);
++	args = malloc((old ? strlen(old) : 0) + strlen(extra) + 2);
++	if (!args)
++		return -FDT_ERR_NOSPACE;
++	sprintf(args, "%s %s", old ? old : "", extra);
++	ret = fdt_setprop_string(fdt, node, "bootargs", args);
++	free(args);
++
++	return ret;
++}
++
+ static int do_abl_fdt(struct cmd_tbl *cmdtp, int flag, int argc,
+ 		      char *const argv[])
+ {
+ 	void *fdt;
+ 	int ret;
+ 
+-	if (argc != 2)
++	if (argc < 2)
+ 		return CMD_RET_USAGE;
+ 
+ 	fdt = map_sysmem(hextoul(argv[1], NULL), 0);
+@@ -120,6 +143,8 @@ static int do_abl_fdt(struct cmd_tbl *cmdtp, int flag, int argc,
+ 		ret = fdt_open_into(fdt, fdt, fdt_totalsize(fdt) + SZ_64K);
+ 	if (!ret)
+ 		ret = complete(fdt, gd->fdt_blob);
++	if (!ret && argc > 2 && *argv[2])
++		ret = add_bootargs(fdt, argv[2]);
+ 	if (ret) {
+ 		printf("abl_fdt: %s\n", fdt_strerror(ret));
+ 		return CMD_RET_FAILURE;
+@@ -128,6 +153,6 @@ static int do_abl_fdt(struct cmd_tbl *cmdtp, int flag, int argc,
+ 	return CMD_RET_SUCCESS;
+ }
+ 
+-U_BOOT_CMD(abl_fdt, 2, 0, do_abl_fdt,
++U_BOOT_CMD(abl_fdt, 3, 0, do_abl_fdt,
+ 	   "complete a device tree with the data of the Android bootloader",
+-	   "<addr>");
++	   "<addr> [arguments] - arguments added to the boot arguments");

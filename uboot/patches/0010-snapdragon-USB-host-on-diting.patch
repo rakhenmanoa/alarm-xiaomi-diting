@@ -1,0 +1,188 @@
+Subject: [PATCH] snapdragon: USB host on Xiaomi diting
+
+- Drive the reset pin of the PTN3222 repeater from the eUSB2 PHY driver.
+- PM8350C GPIOs, with outputs on the 1.8 V supply and not the battery.
+- Use the port as a host when U-Boot is built without the device role.
+- usb_port command, to tell what is wrong when no device shows up.
+
+---
+diff --git a/arch/arm/mach-snapdragon/Makefile b/arch/arm/mach-snapdragon/Makefile
+index 2d258e6f..be5fbeba 100644
+--- a/arch/arm/mach-snapdragon/Makefile
++++ b/arch/arm/mach-snapdragon/Makefile
+@@ -18,3 +18,4 @@ obj-$(CONFIG_CMD_REBOOT_MODE_DITING) += cmd_reboot_mode.o
+ obj-$(CONFIG_CMD_ABL_FDT) += cmd_abl_fdt.o
+ obj-$(CONFIG_CMD_BANNER_DITING) += cmd_banner.o
+ obj-$(CONFIG_CMD_MENU_DITING) += cmd_menu.o
++obj-$(CONFIG_USB_HOST) += cmd_usb_port.o
+diff --git a/arch/arm/mach-snapdragon/cmd_usb_port.c b/arch/arm/mach-snapdragon/cmd_usb_port.c
+new file mode 100644
+index 00000000..1c693417
+--- /dev/null
++++ b/arch/arm/mach-snapdragon/cmd_usb_port.c
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * usb_port: state of the root ports of the xHCI controllers that did start.
++ * The registers of one that did not start are left alone: without its clocks,
++ * reading them hangs. Fails if there is none.
++ */
++#include <command.h>
++#include <dm.h>
++#include <asm/io.h>
++#include <dm/uclass.h>
++#include <linux/kernel.h>
++
++static int do_usb_port(struct cmd_tbl *cmdtp, int flag, int argc,
++		       char *const argv[])
++{
++	static const char *const speeds[] = { "?", "full", "low", "high", "super" };
++	struct udevice *dev;
++	struct uclass *uc;
++	int found = 0;
++
++	uclass_id_foreach_dev(UCLASS_USB, dev, uc) {
++		void __iomem *base;
++		u32 sc, op;
++
++		if (!device_active(dev))
++			continue;
++		base = dev_read_addr_ptr(dev);
++		if (!base)
++			continue;
++		found++;
++		op = readl(base) & 0xff;
++		sc = readl(base + op + 0x400);
++		printf("%s: USBSTS %08x PORTSC %08x\n", dev->name,
++		       readl(base + op + 4), sc);
++		printf("  port power %s, device %s", sc & BIT(9) ? "on" : "off",
++		       sc & BIT(0) ? "connected" : "absent");
++		if (sc & BIT(0))
++			printf(", %s, %s speed", sc & BIT(1) ? "enabled" : "disabled",
++			       speeds[min_t(u32, (sc >> 10) & 0xf, 4)]);
++		printf("\n");
++	}
++	if (!found)
++		printf("USB controller not started\n");
++
++	return found ? CMD_RET_SUCCESS : CMD_RET_FAILURE;
++}
++
++U_BOOT_CMD(usb_port, 1, 0, do_usb_port, "state of the USB port", "");
+diff --git a/arch/arm/mach-snapdragon/of_fixup.c b/arch/arm/mach-snapdragon/of_fixup.c
+index 586a5f4d..39d71bd7 100644
+--- a/arch/arm/mach-snapdragon/of_fixup.c
++++ b/arch/arm/mach-snapdragon/of_fixup.c
+@@ -138,6 +138,13 @@ static int fixup_qcom_dwc3(struct device_node *root, struct device_node *glue_np
+ 
+ 	debug("Checking USB configuration for %s\n", dwc3->name);
+ 
++	/* Built without the device role: the port can only be a host */
++	if (IS_ENABLED(CONFIG_USB_HOST) && !IS_ENABLED(CONFIG_USB_GADGET)) {
++		ret = of_write_prop(dwc3, "dr_mode", strlen("host") + 1, "host");
++		if (ret)
++			return ret;
++	}
++
+ 	phandles = of_get_property(dwc3, "phys", &len);
+ 	len /= sizeof(*phandles);
+ 	if (len == 1) {
+diff --git a/drivers/gpio/qcom_pmic_gpio.c b/drivers/gpio/qcom_pmic_gpio.c
+index 7e5a5f0d..4bda8d44 100644
+--- a/drivers/gpio/qcom_pmic_gpio.c
++++ b/drivers/gpio/qcom_pmic_gpio.c
+@@ -54,6 +54,7 @@
+ 
+ #define REG_DIG_VIN_CTL        0x41
+ #define REG_DIG_VIN_VIN0       0
++#define REG_DIG_VIN_VIN1       1
+ 
+ #define REG_DIG_PULL_CTL       0x42
+ #define REG_DIG_PULL_UP_30     0x0
+@@ -143,8 +144,13 @@ static int qcom_gpio_set_direction(struct udevice *dev, unsigned int offset,
+ 	/* Configure output pin drivers if needed */
+ 	if (!input) {
+ 		/* Select the VIN - VIN0, pin is input so it doesn't matter */
++		/*
++		 * On the PM8350C VIN0 is the battery voltage: use VIN1, 1.8 V,
++		 * as the reset pin of the USB repeater of diting requires.
++		 */
+ 		ret = pmic_reg_write(plat->pmic, gpio_base + REG_DIG_VIN_CTL,
+-				     REG_DIG_VIN_VIN0);
++				     device_is_compatible(dev, "qcom,pm8350c-gpio") ?
++				     REG_DIG_VIN_VIN1 : REG_DIG_VIN_VIN0);
+ 		if (ret < 0)
+ 			return ret;
+ 
+@@ -352,6 +358,7 @@ static const struct udevice_id qcom_gpio_ids[] = {
+ 	{ .compatible = "qcom,pm6125-gpio" },
+ 	{ .compatible = "qcom,pm8150-gpio" },
+ 	{ .compatible = "qcom,pm8350-gpio" },	/* volume up on diting */
++	{ .compatible = "qcom,pm8350c-gpio" },	/* USB repeater on diting */
+ 	{ }
+ };
+ 
+diff --git a/drivers/phy/qcom/phy-qcom-snps-eusb2.c b/drivers/phy/qcom/phy-qcom-snps-eusb2.c
+index 28502c46..129f6bc6 100644
+--- a/drivers/phy/qcom/phy-qcom-snps-eusb2.c
++++ b/drivers/phy/qcom/phy-qcom-snps-eusb2.c
+@@ -14,6 +14,7 @@
+ #include <malloc.h>
+ #include <reset.h>
+ 
++#include <asm/gpio.h>
+ #include <asm/io.h>
+ #include <linux/bitops.h>
+ #include <linux/bitfield.h>
+@@ -126,6 +127,7 @@ struct qcom_snps_eusb2_phy_priv {
+ 	void __iomem *base;
+ 	struct clk *ref_clk;
+ 	struct reset_ctl_bulk resets;
++	struct gpio_desc repeater_reset;
+ };
+ 
+ static void qcom_snps_eusb2_hsphy_write_mask(void __iomem *base, u32 offset,
+@@ -295,7 +297,16 @@ static int qcom_snps_eusb2_phy_power_on(struct phy *phy)
+ 	struct qcom_snps_eusb2_phy_priv *qcom_snps_eusb2 = dev_get_priv(phy->dev);
+ 	int ret;
+ 
+-	/* TODO Repeater */
++	/*
++	 * NXP PTN3222 repeater: no register to set, only its reset pin. Its
++	 * supplies are those left on by the previous bootloader.
++	 */
++	if (dm_gpio_is_valid(&qcom_snps_eusb2->repeater_reset)) {
++		dm_gpio_set_value(&qcom_snps_eusb2->repeater_reset, 1);
++		udelay(100);
++		dm_gpio_set_value(&qcom_snps_eusb2->repeater_reset, 0);
++		mdelay(5);
++	}
+ 
+ 	clk_prepare_enable(qcom_snps_eusb2->ref_clk);
+ 
+@@ -323,6 +334,7 @@ static int qcom_snps_eusb2_phy_power_off(struct phy *phy)
+ static int qcom_snps_eusb2_phy_probe(struct udevice *dev)
+ {
+ 	struct qcom_snps_eusb2_phy_priv *qcom_snps_eusb2 = dev_get_priv(dev);
++	struct ofnode_phandle_args repeater;
+ 	int ret;
+ 
+ 	qcom_snps_eusb2->base = (void __iomem *)dev_read_addr(dev);
+@@ -342,6 +354,17 @@ static int qcom_snps_eusb2_phy_probe(struct udevice *dev)
+ 		return ret;
+ 	}
+ 
++	/* The bus of the repeater is not needed, hence no driver for it */
++	if (!dev_read_phandle_with_args(dev, "phys", NULL, 0, 0, &repeater) &&
++	    ofnode_device_is_compatible(repeater.node, "nxp,ptn3222")) {
++		ret = gpio_request_by_name_nodev(repeater.node, "reset-gpios", 0,
++						 &qcom_snps_eusb2->repeater_reset,
++						 GPIOD_IS_OUT | GPIOD_IS_OUT_ACTIVE);
++		/* It may still be running, as the bootloader left it */
++		if (ret)
++			printf("USB repeater: no reset pin (%d)\n", ret);
++	}
++
+ 	return 0;
+ }
+ 
