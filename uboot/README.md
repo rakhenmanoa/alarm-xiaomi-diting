@@ -38,6 +38,7 @@ tout récent : garder les images de retour sur le PC.
 - `patches/0010` : USB en mode hôte (répéteur PTN3222, broches du PM8350C, commande `usb_port`).
 - `patches/0011` : arguments de démarrage supplémentaires pour `abl_fdt`.
 - `patches/0012` : commande `usb_vbus`, le 5 V du port USB-C.
+- `patches/0013` : horloge de référence et remise à zéro du PHY eUSB2, comme dans le noyau de Xiaomi.
 - `outils/icones.py` : dessine les icônes de `0009`.
 - `linux/` : outil, service et avertissement pour le noyau de secours, à installer sur le téléphone.
 - `linux/diting-recovery` et `linux/recovery/` : la [recovery](#recovery), menu tactile, console et SSH par USB, sans démarrer le système.
@@ -196,6 +197,10 @@ Cette partition devient la racine de Linux (`root=PARTUUID=…`), et le port res
   et sans clé : `2750` (commande), `2910` (5 V présent), `2b08` et `2b0b` (accessoire). **Pas encore essayé** ; le PMIC
   peut refuser l'écriture, réservée à l'ADSP. Dans ce cas, il faut un hub USB-C alimenté.
 - Les régulateurs du répéteur PTN3222 sont ceux laissés par ABL.
+- Noyau de Xiaomi (`MiCode/Xiaomi_Kernel_OpenSource`, `bsp-diting-s-oss`, et `MiCode/kernel_devicetree`, `diting-s-oss`) :
+  le 5 V y est aussi laissé au firmware de l'ADSP. Il règle en plus le répéteur par I2C en mode hôte (`06`=40, `07`=22,
+  `08`=63, `0a`=03). Pas repris : le pilote I2C de U-Boot (`QCOM_GENI`) lit tous les QUP au démarrage, dont certains sont
+  réservés au monde sécurisé. À reconsidérer si la clé est détectée mais instable.
 - U-Boot est construit sans le mode périphérique : le téléphone ne peut pas se présenter comme un disque, et la lecture
   seule du stockage interne est inchangée.
 
