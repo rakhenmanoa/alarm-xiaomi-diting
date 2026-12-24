@@ -12,8 +12,8 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 | Étape | Contenu | État |
 |---|---|---|
 | 1 | Menu à l'écran et boutons | ✅ essayé sur le téléphone le 23 déc. 2026 ; journal en mémoire **perdu au redémarrage** (`pstore` vide), lire à l'écran |
-| 2 | Lire l'UFS, **sans écriture possible** | ⏳ 1er essai le 24 déc. 2026 : le contrôleur répond, puis délai dépassé (-110) au réveil du PHY ; corrigé en simulation, à réessayer |
-| 3 | Démarrer le noyau de `/boot` | ⏳ simulé, pas encore essayé sur le téléphone |
+| 2 | Lire l'UFS, **sans écriture possible** | ✅ essayé sur le téléphone le 24 déc. 2026 |
+| 3 | Démarrer le noyau de `/boot` | ✅ essayé sur le téléphone le 24 déc. 2026, avec `fastboot boot` (U-Boot n'est pas flashé) |
 | 4 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
 
 ## Contenu
@@ -59,17 +59,17 @@ Essais du 24 déc. 2026 en simulation :
   `orphan_file` : partitions et fichiers lus, un vrai noyau arm64 démarré depuis `/boot` par le menu ;
 - écriture, effacement et `ext4write` demandés exprès : refusés, image du disque identique ensuite ;
 - pilote Qualcomm avec le device tree du téléphone et des registres simulés : horloges et PHY reçoivent les
-  valeurs de Linux. La liaison avec une vraie puce, elle, ne se simule pas.
+  valeurs de Linux. La liaison avec une vraie puce ne se simule pas : elle a été validée sur le téléphone.
 
 Premier essai sur le téléphone, le 24 déc. 2026 : arrêt avec -110 après `reset`. Trois écarts avec le pilote de
-Xiaomi ont été corrigés ensemble (on ne sait pas encore lequel compte) : le PHY est maintenant arrêté et remis à
+Xiaomi ont été corrigés ensemble, et le deuxième essai a réussi (on ne sait pas lequel comptait) : le PHY est maintenant arrêté et remis à
 zéro avant d'être réglé, la table de réglages est complète même à basse vitesse, et le PHY est préparé
-avant la remise à zéro du contrôleur. Si le PHY ne démarre toujours pas, l'écran affiche ses registres, les horloges et l'état des
+avant la remise à zéro du contrôleur. Si le PHY ne démarre pas, l'écran affiche ses registres, les horloges et l'état des
 régulateurs du PM8350.
 
 ## Passer en fastboot
 
-Depuis le menu de U-Boot : « Redemarrer en fastboot » (pas encore essayé sur le téléphone). U-Boot écrit la demande dans le PMIC, au même endroit que Linux,
+Depuis le menu de U-Boot : « Redemarrer en fastboot » (essayé le 24 déc. 2026). U-Boot écrit la demande dans le PMIC, au même endroit que Linux,
 sans toucher au stockage. Depuis Linux :
 
 ```sh
