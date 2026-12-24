@@ -46,7 +46,7 @@ Rien n'est lu avant un choix dans le menu, ou la fin du compte à rebours.
 |---|---|
 | Linux | par défaut au bout de 5 s : noyau, initramfs et device tree de `/boot` ; essaie le secours si un fichier manque |
 | Linux, noyau de secours | les mêmes fichiers, pris dans `/boot/secours` |
-| Recovery | noyau et initramfs de la partition `recovery_a`, sinon de `/boot/recovery`, sans démarrer le système |
+| Recovery | noyau et initramfs de la partition `recovery_a`, sinon de `recovery_b`, sinon de `/boot/recovery`, sans démarrer le système |
 | Linux, device tree de vendor_boot | noyau de `/boot`, device tree d'ABL tel quel (ce qui a été validé en premier) |
 | Voir le stockage (lecture seule) | affiche la puce et ses unités, puis `/boot` et `/boot/secours` |
 
@@ -119,7 +119,7 @@ l'interface USB, puis `sudo ip addr add 172.16.42.2/24 dev <interface>` et
 QEMU (y compris avec `userdata` détruit), pas encore sur le téléphone.** À relancer après chaque `construire`.
 
 - L'original est sauvegardé une fois dans `/var/lib/diting/recovery_a-origine.img` : le copier sur le PC.
-  `recovery_b` n'est pas touchée.
+  `recovery_b` n'est pas touchée, sauf avec `sudo diting-recovery partition b` (copie de rechange).
 - La signature AVB de Xiaomi est gardée en fin de partition, au cas où ABL refuserait de démarrer sans elle.
 - ABL ne sait pas démarrer cette partition : elle ne sert qu'à U-Boot.
 - Retour en arrière, en fastboot : `fastboot flash recovery_a recovery_a-origine.img`.
