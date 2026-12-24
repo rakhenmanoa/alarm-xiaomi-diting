@@ -10,12 +10,13 @@ Retour au [README principal](../README.md).
 | Démarrage, Plasma Mobile, Wi-Fi | ✅ 7.4-5 |
 | Stockage UFS en `strict` | ✅ 16 Go lus à 1,5 Go/s, tous les compteurs d'erreur à 0 |
 | Caméra, ICP et BPS | ✅ 7.4-5 (nœud ICP activé à la main), essayée le 23 déc. 2026 |
-| Stabilité | 🟡 plantages de la 7.4-1 à la 7.4-9 expliqués (tas audio de l'ADSP, voir plus bas). Avec le correctif appliqué au DTB de la 7.4-5 : 16 Go de mémoire remplis en 5 passages, 16 Go lus, 0 plantage. Reste une journée d'usage normal |
+| Stabilité | ✅ une nuit complète (8 h 30, 24 déc. 2026) sans plantage ni erreur UFS, sur la 7.4-5 avec le correctif du tas audio (voir plus bas). La 7.4-10, qui l'intègre, démarre avec tous les contrôles bons ; durée à confirmer |
 | Bureau, son, extinction de l'écran | ✅ 7.4-5 avec le correctif du tas audio, essai court le 23 déc. 2026 |
-| Appels, Waydroid, autonomie, longue durée écran éteint | à vérifier |
+| Appels, Waydroid | à vérifier |
+| Autonomie en veille | 🟡 100 → 83 % en 8 h 30, écran éteint, soit environ 2 % par heure (7.4-5 en `strict`) ; pas de mesure en `timeout` pour comparer |
 
 **Ne pas utiliser les versions 7.4-1 à 7.4-9** : un plantage a coupé une mise à jour de pacman et tronqué des
-fichiers. La 7.4-10 réunit les corrections ci-dessous et n'a pas encore tourné sur le téléphone.
+fichiers. La 7.4-10 réunit les corrections ci-dessous ; installée et vérifiée sur le téléphone le 24 déc. 2026.
 
 ## Contenu du paquet
 
@@ -60,7 +61,7 @@ paquet sur le téléphone, puis :
 ```sh
 sudo pacman -U linux-diting-*.pkg.tar.*
 sudo mkinitcpio -P
-ls -l /boot/diting
+sudo ls -l /boot/diting    # dossier réservé à root
 sudo diting-install-bootimg
 sudo reboot
 ```
