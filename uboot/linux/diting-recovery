@@ -22,7 +22,7 @@ installer)
 		install -Dm755 "$ici/recovery/$f" "/usr/lib/diting/recovery/$f"
 	done
 	install -Dm755 "$ici/diting-recovery" /usr/local/bin/diting-recovery
-	echo "Installé. Ensuite : sudo diting-recovery mot-de-passe, puis construire"
+	echo "Installé. Ensuite : sudo diting-recovery construire"
 	;;
 mot-de-passe)
 	root
@@ -35,7 +35,11 @@ mot-de-passe)
 	;;
 construire)
 	root
-	[ -s "$passe" ] || { echo "choisir d'abord : diting-recovery mot-de-passe" >&2; exit 1; }
+	# Par défaut « alarm » ; « mot-de-passe » le change.
+	if [ ! -s "$passe" ]; then
+		mkdir -p /etc/diting
+		(umask 077; echo alarm | openssl passwd -6 -stdin >"$passe")
+	fi
 	noyau="$boot/vmlinuz-linux-diting"
 	dt="$boot/dtbs/qcom/sm8475-xiaomi-diting.dtb"
 	# On ne garde que le noyau qui a démarré.

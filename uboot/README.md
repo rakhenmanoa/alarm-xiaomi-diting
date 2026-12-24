@@ -78,7 +78,6 @@ Sur le téléphone, depuis le dépôt, puis après chaque mise à jour du noyau 
 
 ```sh
 sudo uboot/linux/diting-recovery installer
-sudo diting-recovery mot-de-passe
 sudo diting-recovery construire
 ```
 
@@ -86,7 +85,8 @@ La choisir dans le menu de U-Boot, brancher le câble, puis sur le PC : `sudo sc
 L'entrée du menu demande un U-Boot reconstruit (`uboot/construire.sh`) : l'essayer d'abord avec
 `fastboot boot uboot/out/boot-uboot.img`, avant de reflasher `boot_a`.
 
-La console demande ce mot de passe, puis donne un accès root. Il ne protège pas contre qui flashe le téléphone
+La console demande un mot de passe (`alarm` par défaut ; `sudo diting-recovery mot-de-passe` puis `construire` pour
+le changer), puis donne un accès root. Il ne protège pas contre qui flashe le téléphone
 (bootloader déverrouillé) : `userdata` n'est pas chiffré.
 
 | Commande | Effet |
