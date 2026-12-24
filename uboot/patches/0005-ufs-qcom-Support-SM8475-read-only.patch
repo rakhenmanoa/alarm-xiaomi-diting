@@ -1,0 +1,415 @@
+Subject: [PATCH] ufs: qcom: Support SM8475, read only and low speed options
+
+- QMP UFS PHY settings of SM8475 from Linux, without the HS-G4 overlay
+- UFS core clocks at 75 or 150 MHz, symbol clocks taken from the PHY
+- UFS_READ_ONLY: allow list of SCSI commands and query requests
+- UFS_QCOM_MAX_HS_GEAR: cap of the link speed
+- One line on the console per step, phones have no other trace
+- No scan of the storage before the menu, no endless wait for an answer
+- No power domain request for the reset controller
+---
+diff --git a/drivers/clk/qcom/clock-qcom.c b/drivers/clk/qcom/clock-qcom.c
+index 4e57f9f1..bf15b427 100644
+--- a/drivers/clk/qcom/clock-qcom.c
++++ b/drivers/clk/qcom/clock-qcom.c
+@@ -506,6 +506,8 @@ U_BOOT_DRIVER(qcom_reset) = {
+ 	.id = UCLASS_RESET,
+ 	.ops = &qcom_reset_ops,
+ 	.probe = qcom_reset_probe,
++	/* The rails of the clock controller are already on */
++	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF,
+ };
+ 
+ static int qcom_power_set(struct power_domain *pwr, bool on)
+diff --git a/drivers/clk/qcom/clock-rpmh.c b/drivers/clk/qcom/clock-rpmh.c
+index 5d01b482..c2471c43 100644
+--- a/drivers/clk/qcom/clock-rpmh.c
++++ b/drivers/clk/qcom/clock-rpmh.c
+@@ -48,6 +48,7 @@ static struct clk_ops qcom_rpmh_clk_ops = {
+ static const struct udevice_id qcom_rpmh_clk_ids[] = {
+ 	{ .compatible = "qcom,sa8775p-rpmh-clk", .data = TCXO_DIV2_RATE },
+ 	{ .compatible = "qcom,sc7280-rpmh-clk", .data = TCXO_DIV2_RATE },
++	{ .compatible = "qcom,sm8450-rpmh-clk", .data = TCXO_DIV2_RATE },
+ 	{ .compatible = "qcom,sm8550-rpmh-clk", .data = TCXO_DIV2_RATE },
+ 	{ .compatible = "qcom,sm8650-rpmh-clk", .data = TCXO_DIV2_RATE },
+ 	{ }
+diff --git a/drivers/iommu/qcom-hyp-smmu.c b/drivers/iommu/qcom-hyp-smmu.c
+index 5b37c21f..50f98ee9 100644
+--- a/drivers/iommu/qcom-hyp-smmu.c
++++ b/drivers/iommu/qcom-hyp-smmu.c
+@@ -392,6 +392,7 @@ static const struct udevice_id qcom_smmu500_ids[] = {
+ 	{ .compatible = "qcom,sc7280-smmu-500" },
+ 	{ .compatible = "qcom,sdm845-smmu-500" },
+ 	{ .compatible = "qcom,sm6350-smmu-500" },
++	{ .compatible = "qcom,sm8450-smmu-500" },
+ 	{ .compatible = "qcom,smmu-500", },
+ 	{ /* sentinel */ }
+ };
+diff --git a/drivers/phy/qcom/phy-qcom-qmp-ufs.c b/drivers/phy/qcom/phy-qcom-qmp-ufs.c
+index 35fa38a5..2ecdffb7 100644
+--- a/drivers/phy/qcom/phy-qcom-qmp-ufs.c
++++ b/drivers/phy/qcom/phy-qcom-qmp-ufs.c
+@@ -905,6 +905,50 @@ static const struct qmp_ufs_init_tbl sm6115_ufsphy_pcs[] = {
+ 	QMP_PHY_INIT_CFG(QPHY_V2_PCS_UFS_RX_MIN_HIBERN8_TIME, 0x9a), /* 8 us */
+ };
+ 
++/* Up to HS-G3: the HS-G4 overlay of Linux is left out */
++static const struct qmp_ufs_init_tbl sm8475_ufsphy_serdes[] = {
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_SYSCLK_EN_SEL, 0xd9),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_CMN_CONFIG_1, 0x16),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_HSCLK_SEL_1, 0x11),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_HSCLK_HS_SWITCH_SEL_1, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP_EN, 0x01),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_VCO_TUNE_INITVAL2, 0x00),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_DEC_START_MODE0, 0x82),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_RCTRL_MODE0, 0x18),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_PLL_CCTRL_MODE0, 0x18),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP1_MODE0, 0xff),
++	QMP_PHY_INIT_CFG(QSERDES_V6_COM_LOCK_CMP2_MODE0, 0x0c),
++};
++
++static const struct qmp_ufs_init_tbl sm8475_ufsphy_tx[] = {
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_TX_LANE_MODE_1, 0x05),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_TX_RES_CODE_LANE_OFFSET_TX, 0x07),
++};
++
++static const struct qmp_ufs_init_tbl sm8475_ufsphy_rx[] = {
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_UCDR_FO_GAIN_RATE2, 0x0c),
++
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE_0_1_B0, 0xc2),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE_0_1_B1, 0xc2),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE_0_1_B3, 0x1a),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE_0_1_B6, 0x60),
++
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE2_B3, 0x9e),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE2_B6, 0x60),
++
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE3_B3, 0x9e),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE3_B4, 0x0e),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE3_B5, 0x36),
++	QMP_PHY_INIT_CFG(QSERDES_UFS_V6_RX_MODE_RATE3_B8, 0x02),
++};
++
++static const struct qmp_ufs_init_tbl sm8475_ufsphy_pcs[] = {
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_RX_SIGDET_CTRL2, 0x69),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_LARGE_AMP_DRV_LVL, 0x0f),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_MID_TERM_CTRL1, 0x43),
++	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_MULTI_LANE_CTRL1, 0x02),
++};
++
+ struct qmp_ufs_offsets {
+ 	u16 serdes;
+ 	u16 pcs;
+@@ -1203,6 +1247,35 @@ static const struct qmp_ufs_cfg sm8250_ufsphy_cfg = {
+ 	.no_pcs_sw_reset	= false,
+ };
+ 
++static const struct qmp_ufs_cfg sm8475_ufsphy_cfg = {
++	.lanes			= 2,
++
++	.offsets		= &qmp_ufs_offsets_v6,
++
++	.tbls = {
++		.serdes		= sm8475_ufsphy_serdes,
++		.serdes_num	= ARRAY_SIZE(sm8475_ufsphy_serdes),
++		.tx		= sm8475_ufsphy_tx,
++		.tx_num		= ARRAY_SIZE(sm8475_ufsphy_tx),
++		.rx		= sm8475_ufsphy_rx,
++		.rx_num		= ARRAY_SIZE(sm8475_ufsphy_rx),
++		.pcs		= sm8475_ufsphy_pcs,
++		.pcs_num	= ARRAY_SIZE(sm8475_ufsphy_pcs),
++	},
++	.tbls_hs_b = {
++		.serdes		= sm8550_ufsphy_hs_b_serdes,
++		.serdes_num	= ARRAY_SIZE(sm8550_ufsphy_hs_b_serdes),
++	},
++	/* Clocks are taken by index: ref, ref_aux, qref */
++	.clk_list		= sm8450_ufs_phy_clk_l,
++	.num_clks		= ARRAY_SIZE(sm8450_ufs_phy_clk_l),
++	.vreg_list		= qmp_ufs_vreg_l,
++	.num_vregs		= ARRAY_SIZE(qmp_ufs_vreg_l),
++	.regs			= ufsphy_v6_regs_layout,
++
++	.no_pcs_sw_reset	= false,
++};
++
+ static const struct qmp_ufs_cfg sm8550_ufsphy_cfg = {
+ 	.lanes			= 2,
+ 
+@@ -1748,6 +1821,7 @@ static const struct udevice_id qmp_ufs_ids[] = {
+ 	{ .compatible = "qcom,sm8150-qmp-ufs-phy", .data = (ulong)&sm8150_ufsphy_cfg },
+ 	{ .compatible = "qcom,sm8250-qmp-ufs-phy", .data = (ulong)&sm8250_ufsphy_cfg },
+ 	{ .compatible = "qcom,qcs8300-qmp-ufs-phy", .data = (ulong)&sa8775p_ufsphy_cfg },
++	{ .compatible = "qcom,sm8475-qmp-ufs-phy", .data = (ulong)&sm8475_ufsphy_cfg },
+ 	{ .compatible = "qcom,sm8550-qmp-ufs-phy", .data = (ulong)&sm8550_ufsphy_cfg },
+ 	{ .compatible = "qcom,sm8650-qmp-ufs-phy", .data = (ulong)&sm8650_ufsphy_cfg },
+ 	{ .compatible = "qcom,sc7180-qmp-ufs-phy", .data = (ulong)&sm7150_ufsphy_cfg, },
+diff --git a/drivers/ufs/Kconfig b/drivers/ufs/Kconfig
+index f174ca08..be361133 100644
+--- a/drivers/ufs/Kconfig
++++ b/drivers/ufs/Kconfig
+@@ -8,6 +8,21 @@ config UFS
+ 	  This selects support for Universal Flash Subsystem (UFS).
+ 	  Say Y here if you want UFS Support.
+ 
++config UFS_READ_ONLY
++	bool "Never write to the UFS device"
++	depends on UFS
++	help
++	  Refuse, before they are sent to the device, all SCSI commands but
++	  the ones that read, and all query requests that change a descriptor,
++	  an attribute or a flag. The only exception is fDeviceInit, the
++	  volatile flag that starts the device.
++
++config UFS_QCOM_MAX_HS_GEAR
++	int "Highest HS gear on Qualcomm hosts (0: decided by the driver)"
++	depends on UFS_QCOM
++	range 0 4
++	default 0
++
+ config UFS_AMD_VERSAL2
+ 	bool "AMD Versal Gen 2 UFS controller platform driver"
+ 	depends on UFS && ARCH_VERSAL2
+diff --git a/drivers/ufs/ufs-qcom.c b/drivers/ufs/ufs-qcom.c
+index 6357fd82..089d6ee5 100644
+--- a/drivers/ufs/ufs-qcom.c
++++ b/drivers/ufs/ufs-qcom.c
+@@ -177,6 +177,9 @@ static u32 ufs_qcom_get_hs_gear(struct ufs_hba *hba)
+ {
+ 	struct ufs_qcom_priv *priv = dev_get_priv(hba->dev);
+ 
++	if (CONFIG_UFS_QCOM_MAX_HS_GEAR)
++		return CONFIG_UFS_QCOM_MAX_HS_GEAR;
++
+ 	/*
+ 	 * TOFIX: v4 controllers *should* be able to support HS Gear 4
+ 	 * but so far pwr_mode switch is failing on v4 controllers and HS Gear 4.
+@@ -215,6 +218,8 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
+ 	struct phy phy;
+ 	int ret;
+ 
++	/* No console on phones: these lines tell where a hang happened */
++	printf("UFS: reset, ");
+ 	/* Reset UFS Host Controller and PHY */
+ 	ret = ufs_qcom_reset(hba);
+ 	if (ret)
+@@ -229,6 +234,7 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
+ 		return ret;
+ 	}
+ 
++	printf("phy, ");
+ 	/* phy initialization */
+ 	ret = generic_phy_init(&phy);
+ 	if (ret) {
+@@ -246,6 +252,7 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
+ 	}
+ 
+ 	ufs_qcom_select_unipro_mode(priv);
++	printf("ready\n");
+ 
+ 	return 0;
+ 
+@@ -280,7 +287,9 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
+ 
+ 	switch (status) {
+ 	case PRE_CHANGE:
+-		ufs_qcom_power_up_sequence(hba);
++		err = ufs_qcom_power_up_sequence(hba);
++		if (err)
++			return err;
+ 		/*
+ 		 * The PHY PLL output is the source of tx/rx lane symbol
+ 		 * clocks, hence, enable the lane clocks only after PHY
+@@ -474,6 +483,7 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
+ 
+ 	switch (status) {
+ 	case PRE_CHANGE:
++		printf("UFS: link startup\n");
+ 		err = ufs_qcom_set_core_clk_ctrl(hba);
+ 		if (err)
+ 			dev_err(hba->dev, "cfg core clk ctrl failed\n");
+@@ -559,6 +569,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
+ 	/* Get maximum frequency for core_clk_unipro from device tree */
+ 	max_freq = ufs_qcom_get_core_clk_unipro_max_freq(hba);
+ 
++	printf("UFS: clocks at %u MHz, ", max_freq / 1000000);
+ 	/* Get and configure core_clk_unipro */
+ 	err = clk_get_by_name(dev, "core_clk_unipro", &clk);
+ 	if (err) {
+@@ -613,7 +624,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
+ 	ufs_qcom_get_controller_revision(hba, &priv->hw_ver.major,
+ 					 &priv->hw_ver.minor,
+ 					 &priv->hw_ver.step);
+-	dev_info(hba->dev, "Qcom UFS HC version: %d.%d.%d\n",
++	printf("host %d.%d.%d\n",
+ 		 priv->hw_ver.major,
+ 		 priv->hw_ver.minor,
+ 		 priv->hw_ver.step);
+@@ -684,11 +695,11 @@ static int ufs_qcom_probe(struct udevice *dev)
+ 	}
+ 
+ 	ret = device_get_supply_regulator(dev, "vcc-supply", &priv->vcc);
+-	if (ret)
++	if (ret && ret != -ENODEV)
+ 		dev_warn(dev, "failed to get regulator vcc-supply:%d\n", ret);
+ 
+ 	ret = device_get_supply_regulator(dev, "vccq-supply", &priv->vccq);
+-	if (ret)
++	if (ret && ret != -ENODEV)
+ 		dev_warn(dev, "failed to get regulator vccq-supply:%d\n", ret);
+ 
+ 	/* vccq2 is optional on UFS2 and missing on UFS3 and later */
+diff --git a/drivers/ufs/ufs-uclass.c b/drivers/ufs/ufs-uclass.c
+index 2ca4fb2a..37945c44 100644
+--- a/drivers/ufs/ufs-uclass.c
++++ b/drivers/ufs/ufs-uclass.c
+@@ -933,6 +933,11 @@ static int ufshcd_send_command(struct ufs_hba *hba, unsigned int task_tag)
+ 					"Timedout waiting for UTP response\n");
+ 				return -ETIMEDOUT;
+ 			}
++		} else if (get_timer(start) > 5000) {
++			/* Slow link: long timeout, but never an endless wait */
++			dev_err(hba->dev, "No answer to a request, status %08x\n",
++				intr_status);
++			return -ETIMEDOUT;
+ 		}
+ 
+ 		if (enabled_intr_status & UFSHCD_ERROR_MASK) {
+@@ -1024,12 +1029,53 @@ static int ufshcd_copy_query_response(struct ufs_hba *hba)
+ /**
+  * ufshcd_exec_dev_cmd - API for sending device management requests
+  */
++/* Requests that leave the content and the configuration of the device alone */
++static bool ufshcd_query_allowed(struct ufs_hba *hba)
++{
++	struct utp_upiu_query *req = &hba->dev_cmd.query.request.upiu_req;
++
++	switch (req->opcode) {
++	case UPIU_QUERY_OPCODE_NOP:
++	case UPIU_QUERY_OPCODE_READ_DESC:
++	case UPIU_QUERY_OPCODE_READ_ATTR:
++	case UPIU_QUERY_OPCODE_READ_FLAG:
++		return true;
++	case UPIU_QUERY_OPCODE_SET_FLAG:
++		return req->idn == QUERY_FLAG_IDN_FDEVICEINIT;
++	default:
++		return false;
++	}
++}
++
++static bool ufshcd_scsi_allowed(const struct scsi_cmd *pccb)
++{
++	switch (pccb->cmd[0]) {
++	case SCSI_TST_U_RDY:
++	case SCSI_REQ_SENSE:
++	case SCSI_INQUIRY:
++	case SCSI_RD_CAPAC10:
++	case SCSI_RD_CAPAC16:
++	case SCSI_READ10:
++		return pccb->dma_dir != DMA_TO_DEVICE;
++	/* Not SCSI_READ16: its value here, 0x48, is SANITIZE in SBC-4 */
++	default:
++		return false;
++	}
++}
++
+ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba, enum dev_cmd_type cmd_type,
+ 			       int timeout)
+ {
+ 	int err;
+ 	int resp;
+ 
++	if (IS_ENABLED(CONFIG_UFS_READ_ONLY) &&
++	    cmd_type == DEV_CMD_TYPE_QUERY && !ufshcd_query_allowed(hba)) {
++		printf("UFS: read only, query %#x refused\n",
++		       hba->dev_cmd.query.request.upiu_req.opcode);
++		return -EROFS;
++	}
++
+ 	err = ufshcd_comp_devman_upiu(hba, cmd_type);
+ 	if (err)
+ 		return err;
+@@ -1683,6 +1729,12 @@ static int ufs_scsi_exec(struct udevice *scsi_dev, struct scsi_cmd *pccb)
+ 	pccb->status = 0;
+ 	pccb->sensedatalen = 0;
+ 
++	if (IS_ENABLED(CONFIG_UFS_READ_ONLY) && !ufshcd_scsi_allowed(pccb)) {
++		printf("UFS: read only, SCSI command %#x refused\n",
++		       pccb->cmd[0]);
++		return -EROFS;
++	}
++
+ 	ufshcd_prepare_req_desc_hdr(hba, &upiu_flags, pccb->dma_dir);
+ 	ufshcd_prepare_utp_scsi_cmd_upiu(hba, pccb, upiu_flags);
+ 	prepare_prdt_table(hba, pccb);
+diff --git a/drivers/clk/qcom/clock-sm8450.c b/drivers/clk/qcom/clock-sm8450.c
+--- a/drivers/clk/qcom/clock-sm8450.c
++++ b/drivers/clk/qcom/clock-sm8450.c
+@@ -27,6 +27,13 @@
+ 	{ }
+ };
+ 
++/* 300 MHz and above need a higher CX vote: not offered */
++static const struct freq_tbl ftbl_gcc_ufs_phy_clk_src[] = {
++	F(75000000, CFG_CLK_SRC_GPLL0_EVEN, 4, 0, 0),
++	F(150000000, CFG_CLK_SRC_GPLL0, 4, 0, 0),
++	{ }
++};
++
+ static ulong sm8450_set_rate(struct clk *clk, ulong rate)
+ {
+ 	struct msm_clk_priv *priv = dev_get_priv(clk->dev);
+@@ -41,6 +48,18 @@
+ 	case GCC_USB30_PRIM_MOCK_UTMI_CLK:
+ 		clk_rcg_set_rate(priv->base, 0x49040, 0, 0);
+ 		return TCXO_DIV2_RATE;
++	case GCC_UFS_PHY_UNIPRO_CORE_CLK:
++		/* The UFS driver only asks for this one: AXI and ICE follow */
++		freq = qcom_find_freq(ftbl_gcc_ufs_phy_clk_src, rate);
++		clk_rcg_set_rate_mnd(priv->base, 0x8702c, freq->pre_div,
++				     freq->m, freq->n, freq->src, 8);
++		clk_rcg_set_rate_mnd(priv->base, 0x8708c, freq->pre_div,
++				     0, 0, freq->src, 0);
++		clk_rcg_set_rate_mnd(priv->base, 0x87074, freq->pre_div,
++				     0, 0, freq->src, 0);
++		clk_rcg_set_rate_mnd(priv->base, 0x870a8, 0, 0, 0,
++				     CFG_CLK_SRC_CXO, 0);
++		return freq->freq;
+ 	default:
+ 		return 0;
+ 	}
+@@ -115,6 +134,21 @@
+ {
+ 	struct msm_clk_priv *priv = dev_get_priv(clk->dev);
+ 
++	switch (clk->id) {
++	case GCC_UFS_PHY_AXI_CLK:
++		qcom_gate_clk_en(priv, GCC_UFS_PHY_ICE_CORE_CLK);
++		break;
++	case GCC_UFS_PHY_TX_SYMBOL_0_CLK:
++		clk_phy_mux_enable(priv->base, 0x87050, true);
++		break;
++	case GCC_UFS_PHY_RX_SYMBOL_0_CLK:
++		clk_phy_mux_enable(priv->base, 0x87060, true);
++		break;
++	case GCC_UFS_PHY_RX_SYMBOL_1_CLK:
++		clk_phy_mux_enable(priv->base, 0x870d0, true);
++		break;
++	}
++
+ 	return qcom_gate_clk_en(priv, clk->id);
+ }
+ 
+diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -460,7 +460,8 @@
+ 
+ 	qcom_show_boot_context();
+ 
+-	if (IS_ENABLED(CONFIG_SCSI)) {
++	/* With read only storage, the user starts it from the menu */
++	if (IS_ENABLED(CONFIG_SCSI) && !IS_ENABLED(CONFIG_UFS_READ_ONLY)) {
+ 		/* Scan for SCSI devices */
+ 		ret = scsi_scan_new(false);
+ 		if (ret)

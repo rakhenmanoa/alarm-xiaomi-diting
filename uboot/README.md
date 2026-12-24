@@ -11,21 +11,54 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 
 | Étape | Contenu | État |
 |---|---|---|
-| 1 | Menu à l'écran, boutons, **sans aucun accès au stockage** | ✅ menu et boutons (volume haut et bas, power) essayés sur le téléphone le 23 déc. 2026 ; journal en mémoire **perdu au redémarrage** (`pstore` vide), lire à l'écran |
-| 2 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
-| 3 | Lecture de l'UFS | à faire (PHY SM8475, tensions CX et MX : voir le patch noyau 0937) |
-| 4 | Démarrer un noyau depuis `/boot` | à faire |
+| 1 | Menu à l'écran et boutons | ✅ essayé sur le téléphone le 23 déc. 2026 ; journal en mémoire **perdu au redémarrage** (`pstore` vide), lire à l'écran |
+| 2 | Lire l'UFS, **sans écriture possible** | ⏳ simulé, pas encore essayé sur le téléphone |
+| 3 | Démarrer le noyau de `/boot` | ⏳ simulé, pas encore essayé sur le téléphone |
+| 4 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
 
 ## Contenu
 
-- `construire.sh` : télécharge U-Boot (commit figé), applique `patches/`, produit `out/boot-uboot.img`. Ne flashe rien, et s'arrête si un accès au stockage est activé.
+- `construire.sh` : télécharge U-Boot (commit figé), applique `patches/`, produit `out/boot-uboot.img`. Ne flashe rien, et s'arrête si une option capable d'écrire sur le stockage est activée.
 - `patches/0001` : horloges et broches du SM8450/SM8475, d'après les pilotes Linux.
 - `patches/0002` : trace à l'écran et en mémoire (`DITING_FBTRACE`), essais par étape (`DITING_STOP_AT`), redémarrage à chaud, zones `no-map` interdites d'accès.
 - `patches/0003` : bouton volume haut (GPIO 6 du PM8350, que U-Boot ne connaissait pas).
 - `patches/0004` : le menu boucle, du dernier choix au premier et inversement.
-- `diting.config`, `diting.env` : options et menu de l'étape 1.
+- `patches/0005` : UFS du SM8475 (réglages du PHY et horloges d'après Linux), lecture seule, vitesse limitée.
+- `diting.config`, `diting.env` : options et menu.
 
 Le device tree n'est pas dans l'image : ABL transmet celui de `vendor_boot`, le même que pour Linux.
+
+## Lecture du stockage
+
+Rien n'est lu avant un choix dans le menu.
+
+| Choix | Effet |
+|---|---|
+| Voir le stockage | démarre l'UFS, affiche la puce et ses unités, puis le contenu de `/boot` |
+| Demarrer Linux depuis le stockage | charge `/boot/vmlinuz-linux-diting` et `/boot/initramfs-linux-diting.img` de la partition `userdata`, puis les lance |
+
+Le device tree et la ligne de commande restent ceux de `vendor_boot`, transmis par ABL. Pour vérifier sous
+Linux qu'on est passé par U-Boot : `cat /proc/device-tree/chosen/u-boot,version`.
+
+**Lecture seule** (`CONFIG_UFS_READ_ONLY`). Le verrou est dans le pilote UFS, au seul endroit par où passent
+les commandes. Seules sont acceptées : INQUIRY, TEST UNIT READY, REQUEST SENSE, READ CAPACITY, READ(10), la
+lecture des descripteurs, attributs et indicateurs, et `fDeviceInit` (démarrage de la puce, non conservé).
+Tout le reste est refusé avant l'envoi. `SCSI_READ16` n'est pas dans la liste : U-Boot lui donne le code
+0x48, qui est SANITIZE (effacement complet) dans la norme.
+
+**Prudence** : 150 MHz et HS-G1 au lieu de 300 MHz et HS-G4 ; aucune requête RPMh, donc les alimentations
+restent celles votées par ABL (les perdre coupe l'UFS, voir `docs/pieges.md`).
+
+Limites : le système de fichiers est lu sans rejouer son journal. Après un plantage, un fichier de `/boot`
+tout juste écrit peut manquer ; démarrer alors normalement.
+
+Essais du 24 déc. 2026 en simulation :
+
+- UFS de QEMU, secteurs de 4096 octets, `userdata` en partition 37, ext4 avec `metadata_csum_seed` et
+  `orphan_file` : partitions et fichiers lus, un vrai noyau arm64 démarré depuis `/boot` par le menu ;
+- écriture, effacement et `ext4write` demandés exprès : refusés, image du disque identique ensuite ;
+- pilote Qualcomm avec le device tree du téléphone et des registres simulés : horloges et PHY reçoivent les
+  valeurs de Linux. La liaison avec une vraie puce, elle, ne se simule pas.
 
 ## Passer en fastboot depuis Linux
 

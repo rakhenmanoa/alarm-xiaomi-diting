@@ -27,8 +27,9 @@ printf '%s\n' "CONFIG_DITING_STOP_AT=$essai" "CONFIG_DITING_FBTRACE_REFRESH=${EC
 mkdir -p "$out"
 make -s -C "$src" O="$out/build" qcom_defconfig qcom-phone.config diting.config >/dev/null
 make -s -C "$src" O="$out/build" -j"$(nproc)"
-# etape 1 : le binaire ne doit contenir aucun acces au stockage
-for o in UFS SCSI MMC NVME USB; do
+# le binaire ne doit avoir aucun moyen d'ecrire sur le stockage
+grep -q '^CONFIG_UFS_READ_ONLY=y' "$out/build/.config" || { echo "UFS_READ_ONLY manque" >&2; exit 1; }
+for o in MMC NVME USB EXT4_WRITE FAT_WRITE DFU FASTBOOT CMD_GPT CMD_WRITE SUPPORT_UFS_RPMB ENV_IS_IN_SCSI ENV_IS_IN_UFS; do
 	! grep -q "^CONFIG_$o=y" "$out/build/.config" || { echo "CONFIG_$o est active" >&2; exit 1; }
 done
 # en-tete v4 : le device tree reste celui de vendor_boot, transmis par ABL
