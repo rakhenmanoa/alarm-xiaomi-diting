@@ -66,6 +66,9 @@ sudo diting-install-bootimg
 sudo reboot
 ```
 
+Avec U-Boot dans la partition `boot` ([uboot/README.md](../uboot/README.md)), cette dernière commande n'est pas nécessaire : U-Boot
+lit le noyau directement dans `/boot`.
+
 `/boot/diting` doit contenir `boot.img` et `vendor_boot.img`, datés de l'instant. Pas besoin de fastboot.
 
 ## Vérifications

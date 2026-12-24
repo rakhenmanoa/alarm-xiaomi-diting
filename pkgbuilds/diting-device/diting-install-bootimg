@@ -1,17 +1,35 @@
 #!/bin/bash
 # Écrit /boot/diting/boot.img et vendor_boot.img sur les partitions du slot
 # en cours (après une mise à jour du noyau). Demande confirmation.
-#   diting-install-bootimg [--yes]
+#   diting-install-bootimg [--yes] [--remplacer-uboot]
+# Avec U-Boot dans la partition boot, il n'y a rien à écrire : U-Boot lit le
+# noyau dans /boot. La commande refuse alors, sauf avec --remplacer-uboot.
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "à lancer en root" >&2; exit 1; }
+oui='' remplacer=''
+for a in "$@"; do
+	case "$a" in
+	--yes) oui=1 ;;
+	--remplacer-uboot) remplacer=1 ;;
+	*) echo "option inconnue : $a" >&2; exit 1 ;;
+	esac
+done
 slot="$(/usr/lib/diting/diting-mark-boot-successful --print-slot)"
 case "$slot" in a|b) ;; *) echo "slot actif inconnu" >&2; exit 1 ;; esac
 for p in boot vendor_boot; do
 	[ -s "/boot/diting/$p.img" ] || { echo "/boot/diting/$p.img manquant (mkinitcpio -P)" >&2; exit 1; }
 	[ -e "/dev/disk/by-partlabel/${p}_$slot" ] || { echo "partition ${p}_$slot introuvable" >&2; exit 1; }
 done
+# U-Boot tient dans les premiers Mio. Pas de tube : avec pipefail, grep -q
+# coupe head et le test échouerait en laissant écraser U-Boot.
+if [ -z "$remplacer" ] &&
+	LC_ALL=C grep -aqE 'U-Boot 20[0-9]{2}\.[0-9]{2}' < <(head -c 8M "/dev/disk/by-partlabel/boot_$slot"); then
+	echo "boot_$slot contient U-Boot : le noyau de /boot sera utilisé au prochain démarrage, rien à écrire." >&2
+	echo "Pour remplacer U-Boot par le noyau : diting-install-bootimg --remplacer-uboot" >&2
+	exit 1
+fi
 echo "Écriture de boot.img → boot_$slot et vendor_boot.img → vendor_boot_$slot"
-if [ "${1:-}" != --yes ]; then
+if [ -z "$oui" ]; then
 	read -r -p "Continuer ? [o/N] " r
 	case "$r" in o|O|y|Y) ;; *) echo "annulé"; exit 1 ;; esac
 fi

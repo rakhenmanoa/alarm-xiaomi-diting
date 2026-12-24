@@ -14,7 +14,7 @@ ABL → U-Boot (boot_a) → menu → noyau dans /boot → Arch
 | 1 | Menu à l'écran et boutons | ✅ essayé sur le téléphone le 23 déc. 2026 ; journal en mémoire **perdu au redémarrage** (`pstore` vide), lire à l'écran |
 | 2 | Lire l'UFS, **sans écriture possible** | ✅ essayé sur le téléphone le 24 déc. 2026 |
 | 3 | Démarrer le noyau de `/boot` | ✅ essayé sur le téléphone le 24 déc. 2026, avec `fastboot boot` (U-Boot n'est pas flashé) |
-| 4 | Device tree de `/boot`, démarrage automatique, noyau de secours | ✅ noyau de secours et avertissement essayés sur le téléphone le 24 déc. 2026 ; démarrage automatique à confirmer |
+| 4 | Device tree de `/boot`, démarrage automatique, noyau de secours | ✅ noyau de secours et avertissement et démarrage automatique essayés sur le téléphone le 24 déc. 2026 |
 | 5 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
 
 ## Contenu
@@ -89,6 +89,27 @@ Xiaomi ont été corrigés ensemble, et le deuxième essai a réussi (on ne sait
 zéro avant d'être réglé, la table de réglages est complète même à basse vitesse, et le PHY est préparé
 avant la remise à zéro du contrôleur. Si le PHY ne démarre pas, l'écran affiche ses registres, les horloges et l'état des
 régulateurs du PM8350.
+
+## Installer U-Boot dans `boot_a` (pas encore essayé)
+
+À faire après plusieurs jours sans souci avec `fastboot boot`, et avec sur le PC les images `boot` et
+`vendor_boot` qui marchent. U-Boot remplace le noyau de la partition `boot` du slot actif ; `vendor_boot` reste
+nécessaire (device tree de U-Boot et ligne de commande) et `userdata` n'est pas touché.
+
+```sh
+fastboot getvar current-slot
+fastboot flash boot_a boot-uboot.img
+fastboot reboot
+```
+
+Retour en arrière, depuis le fastboot d'ABL (volume bas et power) : `fastboot flash boot_a boot.img`.
+
+Ensuite :
+
+- une mise à jour du noyau n'a plus besoin de `diting-install-bootimg`, qui refuse d'ailleurs d'écraser U-Boot
+  (`diting-device` 0.1.25-6 ou plus récent ; les versions d'avant l'écrasent sans prévenir) ;
+- après une mise à jour qui a bien démarré : `sudo diting-secours enregistrer` ;
+- un changement de `/etc/diting/cmdline` n'a d'effet qu'une fois `vendor_boot` réécrit.
 
 ## Passer en fastboot
 
