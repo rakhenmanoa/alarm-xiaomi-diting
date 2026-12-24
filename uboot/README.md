@@ -18,7 +18,8 @@ tout récent : garder les images de retour sur le PC.
 | 2 | Lire l'UFS, **sans écriture possible** | ✅ essayé sur le téléphone le 24 déc. 2026 |
 | 3 | Démarrer le noyau de `/boot` | ✅ essayé sur le téléphone le 24 déc. 2026, avec `fastboot boot` puis depuis `boot_a` |
 | 4 | Device tree de `/boot`, démarrage automatique, noyau de secours | ✅ essayés sur le téléphone le 24 déc. 2026 |
-| 5 | USB (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
+| 5 | Recovery : menu tactile, console série et SSH par USB | ✅ essayée sur le téléphone le 24 déc. 2026, avec `fastboot boot` |
+| 6 | USB dans U-Boot (console, puis stockage présenté au PC) | à faire (répéteur PTN3222 : pas de pilote dans U-Boot) |
 
 ## Contenu
 
@@ -32,7 +33,7 @@ tout récent : garder les images de retour sur le PC.
 - `patches/0007` : commande `abl_fdt`, qui complète le device tree de `/boot` avec les données d'ABL.
 - `patches/0008` : commande `banner`, le bandeau « SECOURS ».
 - `linux/` : outil, service et avertissement pour le noyau de secours, à installer sur le téléphone.
-- `linux/diting-recovery` et `linux/recovery/` : la [recovery](#recovery), console USB sans démarrer le système.
+- `linux/diting-recovery` et `linux/recovery/` : la [recovery](#recovery), menu tactile, console et SSH par USB, sans démarrer le système.
 - `diting.config`, `diting.env` : options et menu.
 
 Le device tree n'est pas dans l'image : ABL transmet celui de `vendor_boot`, le même que pour Linux.
@@ -72,7 +73,8 @@ secours tout seul.
 ### Recovery
 
 Pour réparer le système quand Linux ne démarre plus, même avec le noyau de secours. Elle tient dans un
-initramfs : `userdata` n'est pas monté. **Pas encore essayée sur le téléphone.**
+initramfs : `userdata` n'est pas monté. Essayés sur le téléphone le
+24 déc. 2026, avec `fastboot boot` : menu à l'écran, tactile, console série et SSH.
 
 Sur le téléphone, depuis le dépôt, puis après chaque mise à jour du noyau qui a bien démarré :
 
@@ -85,7 +87,7 @@ L'écran affiche de gros boutons (au doigt, ou volume puis power) : vérifier le
 derniers paquets changés, redémarrer, fastboot, éteindre. Ces boutons ne demandent pas de mot de passe et ne
 donnent pas accès aux fichiers.
 
-Pour la console : choisir Recovery dans le menu de U-Boot, brancher le câble, puis sur le PC : `sudo screen /dev/ttyACM0 115200`.
+Pour la console : choisir Recovery dans le menu de U-Boot, brancher le câble, puis sur le PC : `sudo picocom -b 115200 /dev/ttyACM0`.
 L'entrée du menu demande un U-Boot reconstruit (`uboot/construire.sh`) : l'essayer d'abord avec
 `fastboot boot uboot/out/boot-uboot.img`, avant de reflasher `boot_a`.
 
