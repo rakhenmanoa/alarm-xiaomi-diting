@@ -90,9 +90,9 @@ zéro avant d'être réglé, la table de réglages est complète même à basse 
 avant la remise à zéro du contrôleur. Si le PHY ne démarre pas, l'écran affiche ses registres, les horloges et l'état des
 régulateurs du PM8350.
 
-## Installer U-Boot dans `boot_a` (pas encore essayé)
+## Installer U-Boot dans `boot_a`
 
-À faire après plusieurs jours sans souci avec `fastboot boot`, et avec sur le PC les images `boot` et
+Installé et démarré le 24 déc. 2026. À faire après plusieurs jours sans souci avec `fastboot boot`, et avec sur le PC les images `boot` et
 `vendor_boot` qui marchent. U-Boot remplace le noyau de la partition `boot` du slot actif ; `vendor_boot` reste
 nécessaire (device tree de U-Boot et ligne de commande) et `userdata` n'est pas touché.
 
@@ -101,6 +101,10 @@ fastboot getvar current-slot
 fastboot flash boot_a boot-uboot.img
 fastboot reboot
 ```
+
+Au premier démarrage, vérifier `systemctl status diting-boot-successful`. S'il échoue avec « bad partition entry
+CRC », ABL a laissé la table de secours incohérente en flashant : `sudo diting-reparer-gpt --reparer`, puis
+`sudo systemctl restart diting-boot-successful`. Sans cela, ABL abandonne le slot au bout de 7 démarrages.
 
 Retour en arrière, depuis le fastboot d'ABL (volume bas et power) : `fastboot flash boot_a boot.img`.
 

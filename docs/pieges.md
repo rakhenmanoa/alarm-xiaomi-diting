@@ -8,8 +8,10 @@ Retour au [README principal](../README.md).
 - **pacman 7 sous qemu-user ou sans Landlock** : « restricting filesystem access failed ». Ajoutez
   `DisableSandbox` dans `[options]` de `pacman.conf`. Le noyau `-5` active Landlock.
 - **`diting-boot-successful` en échec** (« bad partition entry CRC ») : sur cette unité, la table
-  GPT de secours de `sde` n'avait pas été mise à jour correctement par le bootloader. Il a fallu la
-  reconstruire depuis la table principale. **Sans ce service, le slot devient inutilisable après
+  GPT de secours de `sde` n'est pas mise à jour correctement par le bootloader. Revu le 24 déc. 2026
+  après `fastboot flash boot_a`. `sudo diting-reparer-gpt` montre l'état sans rien écrire,
+  `sudo diting-reparer-gpt --reparer` reconstruit la table de secours depuis la principale (refus si
+  elles diffèrent ailleurs que dans les indicateurs des slots), puis relancer le service. **Sans ce service, le slot devient inutilisable après
   7 démarrages.**
 - **`linux-firmware` d'ALARM sans `linux-firmware-qcom`** : il faut l'installer, sinon
   `a730_sqe.fw` manque et le GPU ne démarre pas.

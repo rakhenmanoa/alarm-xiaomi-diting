@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Reconstruit la GPT de secours du disque de boot depuis la GPT principale.
+
+Après « fastboot flash boot_X », ABL met à jour les indicateurs du slot mais
+laisse la table de secours avec un CRC faux : diting-boot-successful refuse
+alors d'écrire, et ABL abandonne le slot au bout de 7 démarrages.
+
+Rien n'est écrit sans --reparer. La table principale n'est jamais modifiée.
+Refus si elle n'est pas entièrement valide, ou si les deux tables diffèrent
+ailleurs que dans les indicateurs (bits 48 à 63) d'une partition.
+
+  diting-reparer-gpt              montre l'état, en lecture seule
+  diting-reparer-gpt --reparer    réécrit la table de secours
+"""
+import os
+import struct
+import sys
+import time
+import zlib
+
+COPIES = "/var/lib/diting"
+FLAGS = 0xFFFF << 48
+
+
+def die(msg):
+    print(f"diting-reparer-gpt : {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def disk_of(partlabel):
+    part = os.path.realpath(f"/dev/disk/by-partlabel/{partlabel}")
+    sysdir = os.path.realpath(f"/sys/class/block/{os.path.basename(part)}")
+    disk = os.path.basename(os.path.dirname(sysdir))
+    with open(f"/sys/block/{disk}/queue/logical_block_size") as f:
+        return f"/dev/{disk}", int(f.read())
+
+
+def pread(fd, n, off):
+    data = os.pread(fd, n, off)
+    if len(data) != n:
+        die(f"lecture incomplète à l'octet {off}")
+    return data
+
+
+def header(fd, ss, lba, what):
+    hdr = bytearray(pread(fd, 92, lba * ss))
+    if hdr[:8] != b"EFI PART" or struct.unpack_from("<I", hdr, 12)[0] != 92:
+        die(f"{what} : pas d'en-tête GPT au bloc {lba}")
+    if crc_header(hdr) != struct.unpack_from("<I", hdr, 16)[0]:
+        die(f"{what} : CRC de l'en-tête faux, cas non prévu")
+    if struct.unpack_from("<Q", hdr, 24)[0] != lba:
+        die(f"{what} : l'en-tête ne se situe pas au bon bloc")
+    return hdr
+
+
+def crc_header(hdr):
+    return zlib.crc32(bytes(hdr[:16]) + b"\0" * 4 + bytes(hdr[20:92]))
+
+
+def name(entry):
+    return entry[56:128].decode("utf-16le", "replace").rstrip("\0")
+
+
+def main():
+    args = sys.argv[1:]
+    test = None
+    if args[:1] == ["--fichier"]:       # essais sur une image
+        test, args = args[1], args[2:]
+    if args not in ([], ["--reparer"]):
+        print(__doc__)
+        sys.exit(1)
+    write = bool(args)
+
+    if test:
+        dev, ss = test, 4096
+    else:
+        dev, ss = disk_of("boot_a")
+        if disk_of("boot_b")[0] != dev:
+            die("boot_a et boot_b sont sur deux disques")
+    fd = os.open(dev, os.O_RDWR if write else os.O_RDONLY)
+
+    ph = header(fd, ss, 1, "table principale")
+    alt = struct.unpack_from("<Q", ph, 32)[0]
+    if alt != os.lseek(fd, 0, os.SEEK_END) // ss - 1:
+        die("la table de secours n'est pas au dernier bloc du disque")
+    bh = header(fd, ss, alt, "table de secours")
+    pelba, pn, pesz, pcrc = struct.unpack_from("<QIII", ph, 72)
+    belba, bn, besz, bcrc = struct.unpack_from("<QIII", bh, 72)
+    first, last = struct.unpack_from("<QQ", ph, 40)
+    # Mêmes limites, même identifiant de disque, même taille de table
+    if (struct.unpack_from("<Q", bh, 32)[0] != 1 or ph[40:72] != bh[40:72]
+            or (pn, pesz) != (bn, besz) or pesz != 128 or not 0 < pn <= 256):
+        die("les deux en-têtes ne décrivent pas le même disque")
+    size = pn * pesz
+    if not (last < belba and belba * ss + size <= alt * ss):
+        die("emplacement inattendu de la table de secours")
+
+    pents, bents = pread(fd, size, pelba * ss), pread(fd, size, belba * ss)
+    if zlib.crc32(pents) != pcrc:
+        die("la table PRINCIPALE a un CRC faux : ne rien écrire, demander de l'aide")
+    print(f"{dev} : table principale correcte, {pn} entrées")
+    ok = zlib.crc32(bents) == bcrc
+    print("table de secours : CRC " + ("correct" if ok else "FAUX"))
+
+    serious = 0
+    for i in range(pn):
+        a, b = pents[i * 128:i * 128 + 128], bents[i * 128:i * 128 + 128]
+        if a == b:
+            continue
+        fa, fb = (struct.unpack_from("<Q", e, 48)[0] for e in (a, b))
+        only = a[:48] == b[:48] and a[56:] == b[56:] and not (fa ^ fb) & ~FLAGS
+        serious += not only
+        print(f"  n° {i + 1} {name(a)} : principale {fa:#018x}, secours {fb:#018x}"
+              + ("" if only else "  <- AUTRE DIFFÉRENCE"))
+    if serious:
+        die(f"{serious} entrée(s) diffèrent ailleurs que dans les indicateurs : rien n'est écrit")
+    if ok and pents == bents:
+        print("rien à réparer")
+        return
+    if not write:
+        print("réparable avec : sudo diting-reparer-gpt --reparer")
+        return
+
+    if not test:
+        os.makedirs(COPIES, mode=0o700, exist_ok=True)
+        copy = f"{COPIES}/gpt-secours-{time.strftime('%Y%m%d-%H%M%S')}.bin"
+        with open(copy, "wb") as f:
+            f.write(pread(fd, (alt + 1 - belba) * ss, belba * ss))
+            f.flush()
+            os.fsync(f.fileno())
+        print(f"ancienne table de secours gardée dans {copy}")
+
+    struct.pack_into("<I", bh, 88, zlib.crc32(pents))
+    struct.pack_into("<I", bh, 16, crc_header(bh))
+    # L'écriture se fait par blocs entiers, le reste du bloc est conservé
+    block = bytearray(pread(fd, ss, alt * ss))
+    block[:92] = bh
+    if os.pwrite(fd, pents, belba * ss) != size:
+        die("écriture incomplète des entrées : relancer la commande")
+    if os.pwrite(fd, block, alt * ss) != ss:
+        die("écriture incomplète de l'en-tête : relancer la commande")
+    os.fsync(fd)
+
+    bh = header(fd, ss, alt, "table de secours")
+    if (pread(fd, size, belba * ss) != pents
+            or struct.unpack_from("<I", bh, 88)[0] != zlib.crc32(pents)):
+        die("relecture différente de ce qui a été écrit")
+    print("table de secours réparée et relue")
+
+
+if __name__ == "__main__":
+    main()
