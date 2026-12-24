@@ -1,0 +1,6 @@
+#!/bin/sh
+sync
+for d in tmp run sys proc dev/pts dev ""; do
+	! grep -q " /mnt${d:+/$d} " /proc/mounts || umount "/mnt${d:+/$d}" || exit 1
+done
+echo "Système démonté."

@@ -1,0 +1,54 @@
+#!/bin/bash
+# Recovery pour l'entrée « Recovery » de U-Boot.
+#   diting-recovery installer     installe l'outil (depuis le dépôt)
+#   diting-recovery construire    crée /boot/recovery avec le noyau en cours
+#   diting-recovery etat          montre ce qui est enregistré
+set -euo pipefail
+boot="${BOOT:-/boot}" version="${PROC_VERSION:-/proc/version}"
+r="$boot/recovery"
+conf=/etc/diting/mkinitcpio-recovery.conf
+root() { [ "$(id -u)" = 0 ] || { echo "à lancer avec sudo" >&2; exit 1; }; }
+
+case "${1:-}" in
+installer)
+	root
+	ici="$(cd "$(dirname "$0")" && pwd)"
+	install -Dm644 "$ici/recovery/mkinitcpio.conf" "$conf"
+	install -Dm644 "$ici/recovery/install" /etc/initcpio/install/diting-recovery
+	install -Dm644 "$ici/recovery/hook" /etc/initcpio/hooks/diting-recovery
+	for f in monter demonter vers-fastboot; do
+		install -Dm755 "$ici/recovery/$f" "/usr/lib/diting/recovery/$f"
+	done
+	install -Dm755 "$ici/diting-recovery" /usr/local/bin/diting-recovery
+	echo "Installé. Ensuite : sudo diting-recovery construire"
+	;;
+construire)
+	root
+	noyau="$boot/vmlinuz-linux-diting"
+	dt="$boot/dtbs/qcom/sm8475-xiaomi-diting.dtb"
+	# On ne garde que le noyau qui a démarré.
+	if ! grep -aqF -- "$(cat "$version")" "$noyau"; then
+		echo "Le noyau de $boot n'est pas celui qui tourne : redémarrer dessus d'abord." >&2
+		exit 1
+	fi
+	rm -rf "$r.nouveau"
+	mkdir "$r.nouveau"
+	mkinitcpio -c "$conf" -k "$(uname -r)" -g "$r.nouveau/initramfs.img"
+	cp "$noyau" "$r.nouveau/vmlinuz"
+	cp "$dt" "$r.nouveau/diting.dtb"
+	cat "$version" > "$r.nouveau/version"
+	sync
+	rm -rf "$r.ancien"
+	[ ! -d "$r" ] || mv "$r" "$r.ancien"
+	mv "$r.nouveau" "$r"
+	sync
+	rm -rf "$r.ancien"
+	echo "Recovery enregistrée :"
+	cat "$r/version"
+	;;
+etat)
+	if [ -f "$r/version" ]; then cat "$r/version"; ls -l "$r"; else echo "aucune recovery"; fi
+	;;
+*)
+	sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 1 ;;
+esac

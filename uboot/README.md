@@ -32,6 +32,7 @@ tout récent : garder les images de retour sur le PC.
 - `patches/0007` : commande `abl_fdt`, qui complète le device tree de `/boot` avec les données d'ABL.
 - `patches/0008` : commande `banner`, le bandeau « SECOURS ».
 - `linux/` : outil, service et avertissement pour le noyau de secours, à installer sur le téléphone.
+- `linux/diting-recovery` et `linux/recovery/` : la [recovery](#recovery), console USB sans démarrer le système.
 - `diting.config`, `diting.env` : options et menu.
 
 Le device tree n'est pas dans l'image : ABL transmet celui de `vendor_boot`, le même que pour Linux.
@@ -44,6 +45,7 @@ Rien n'est lu avant un choix dans le menu, ou la fin du compte à rebours.
 |---|---|
 | Linux | par défaut au bout de 5 s : noyau, initramfs et device tree de `/boot` ; essaie le secours si un fichier manque |
 | Linux, noyau de secours | les mêmes fichiers, pris dans `/boot/secours` |
+| Recovery (console USB) | noyau et initramfs de `/boot/recovery`, sans démarrer le système |
 | Linux, device tree de vendor_boot | noyau de `/boot`, device tree d'ABL tel quel (ce qui a été validé en premier) |
 | Voir le stockage (lecture seule) | affiche la puce et ses unités, puis `/boot` et `/boot/secours` |
 
@@ -66,6 +68,35 @@ jusqu'à ce qu'on le ferme, et `diting-secours etat` le dit en ligne de commande
 U-Boot n'écrit rien, il ne peut donc pas compter les échecs : un noyau qui démarre puis se bloque demande un
 power maintenu, puis le choix du secours dans le menu. Seul un fichier absent ou illisible fait passer au
 secours tout seul.
+
+### Recovery
+
+Pour réparer le système quand Linux ne démarre plus, même avec le noyau de secours. Elle tient dans un
+initramfs : `userdata` n'est pas monté. **Pas encore essayée sur le téléphone.**
+
+Sur le téléphone, depuis le dépôt, puis après chaque mise à jour du noyau qui a bien démarré :
+
+```sh
+sudo uboot/linux/diting-recovery installer
+sudo diting-recovery construire
+```
+
+La choisir dans le menu de U-Boot, brancher le câble, puis sur le PC : `sudo screen /dev/ttyACM0 115200`.
+L'entrée du menu demande un U-Boot reconstruit (`uboot/construire.sh`) : l'essayer d'abord avec
+`fastboot boot uboot/out/boot-uboot.img`, avant de reflasher `boot_a`.
+
+La console est root sans mot de passe : toute personne avec le téléphone et un câble y a accès.
+
+| Commande | Effet |
+|---|---|
+| `monter` | monte le système sur `/mnt` ; ensuite `chroot /mnt /bin/bash` |
+| `demonter` | à faire avant de redémarrer |
+| `e2fsck -f /dev/disk/by-partlabel/userdata` | vérifie le disque, démonté |
+| `vers-fastboot` | redémarre en fastboot |
+| `reboot -f` | redémarre |
+
+Limite : les fichiers de la recovery sont eux aussi dans `userdata`. Si U-Boot ne peut plus lire ce système de
+fichiers, il reste le fastboot d'ABL.
 
 **Lecture seule** (`CONFIG_UFS_READ_ONLY`). Le verrou est dans le pilote UFS, au seul endroit par où passent
 les commandes. Seules sont acceptées : INQUIRY, TEST UNIT READY, REQUEST SENSE, READ CAPACITY, READ(10), la

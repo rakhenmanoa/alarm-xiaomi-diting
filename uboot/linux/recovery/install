@@ -1,0 +1,13 @@
+#!/bin/bash
+build() {
+	local f
+	add_file /usr/lib/diting/diting-usb-gadget /usr/lib/diting/diting-usb-gadget 755
+	for f in monter demonter vers-fastboot; do
+		add_file "/usr/lib/diting/recovery/$f" "/usr/bin/$f" 755
+	done
+	add_runscript
+}
+
+help() {
+	echo "Recovery du diting : console série et réseau par USB, sans monter le système."
+}

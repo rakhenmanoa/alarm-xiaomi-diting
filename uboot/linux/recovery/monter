@@ -1,0 +1,12 @@
+#!/bin/sh
+# Monte le système installé sur /mnt, prêt pour : chroot /mnt /bin/bash
+set -e
+mkdir -p /mnt
+mount -t ext4 /dev/disk/by-partlabel/userdata /mnt
+mount -o bind /dev /mnt/dev
+mount -t devpts devpts /mnt/dev/pts
+mount -t proc proc /mnt/proc
+mount -t sysfs sys /mnt/sys
+mount -t tmpfs run /mnt/run
+mount -t tmpfs tmp /mnt/tmp
+echo "Système monté : chroot /mnt /bin/bash, puis demonter avant de redémarrer."
