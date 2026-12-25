@@ -8,6 +8,25 @@ kernel="$1" image="$2"
 . /etc/diting/bootimg.conf
 dtb="/boot/dtbs/$KERNEL_DTB"
 
+# Bluetooth : la puce n'a pas d'adresse valide, Linux la prend dans le device
+# tree. diting-mkbootimg ne l'écrit que dans vendor_boot ; U-Boot charge le
+# fichier de /boot, remplacé à chaque mise à jour du noyau. Une erreur ici ne
+# doit pas empêcher de construire les images.
+bt=/soc@0/geniqup@8c0000/serial@894000/bluetooth
+if fdtget "$dtb" "$bt" compatible >/dev/null 2>&1 &&
+   btaddr="$(/usr/lib/diting/diting-bt-address --le-bytes 2>/dev/null)" &&
+   [ "$(fdtget -t bx "$dtb" "$bt" local-bd-address 2>/dev/null)" != "$(printf '%x %x %x %x %x %x' $(printf '0x%s ' $btaddr))" ]; then
+	# copie puis renommage : jamais de fichier à moitié écrit
+	if cp -p "$dtb" "$dtb.nouveau" &&
+	   fdtput -t bx "$dtb.nouveau" "$bt" local-bd-address $btaddr &&
+	   sync "$dtb.nouveau" && mv "$dtb.nouveau" "$dtb"; then
+		echo "==> diting : adresse Bluetooth écrite dans $dtb" >&2
+	else
+		rm -f "$dtb.nouveau"
+		echo "==> diting : adresse Bluetooth non écrite dans $dtb" >&2
+	fi
+fi
+
 # Micros : un DTB construit avec l'ancien patch 0903 (linux-diting antérieur
 # au pkgrel 14, ou DTB recompilé dans un arbre noyau pas à jour) met les deux
 # micros sur la lane SoundWire 1 : souffle sur les deux canaux à certains
