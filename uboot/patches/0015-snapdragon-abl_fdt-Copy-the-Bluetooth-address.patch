@@ -1,0 +1,66 @@
+Subject: [PATCH] snapdragon: abl_fdt: Copy the Bluetooth address
+
+The device tree of /boot has no local-bd-address, the one of vendor_boot does:
+without it, Linux leaves the controller unconfigured.
+---
+diff --git a/arch/arm/mach-snapdragon/cmd_abl_fdt.c b/arch/arm/mach-snapdragon/cmd_abl_fdt.c
+index 11c94adb..f26395d4 100644
+--- a/arch/arm/mach-snapdragon/cmd_abl_fdt.c
++++ b/arch/arm/mach-snapdragon/cmd_abl_fdt.c
+@@ -2,7 +2,8 @@
+ /*
+  * abl_fdt <addr> [arguments]: complete a device tree loaded from storage with what the
+  * Android bootloader puts in the one it hands over: memory banks, boot
+- * arguments and the other /chosen properties, properties of the root node.
++ * arguments and the other /chosen properties, properties of the root node,
++ * Bluetooth address.
+  * The optional arguments are added at the end of the boot arguments: the last
+  * root= wins.
+  */
+@@ -49,6 +50,37 @@ static int copy_props(void *to, int dst, const void *from, int src, bool over)
+ 	return n;
+ }
+ 
++/*
++ * The Bluetooth controller has no valid address of its own: Linux takes it from
++ * local-bd-address, which diting-mkbootimg writes only in the device tree of
++ * vendor_boot. Never a reason to stop the boot.
++ */
++static void copy_bd_address(void *to, const void *from)
++{
++	const char *name = "local-bd-address";
++	char path[128];
++	const void *val;
++	int node, dst, len, ret;
++
++	for (node = fdt_next_node(from, -1, NULL); node >= 0;
++	     node = fdt_next_node(from, node, NULL)) {
++		val = fdt_getprop(from, node, name, &len);
++		if (!val || len != 6)
++			continue;
++		ret = fdt_get_path(from, node, path, sizeof(path));
++		if (!ret) {
++			dst = fdt_path_offset(to, path);
++			ret = dst < 0 ? dst : fdt_setprop(to, dst, name, val, len);
++		}
++		if (ret)
++			printf("abl_fdt: Bluetooth address: %s\n", fdt_strerror(ret));
++		else
++			printf("Device tree: Bluetooth address from ABL\n");
++		return;
++	}
++	printf("abl_fdt: no Bluetooth address given by the bootloader\n");
++}
++
+ static int complete(void *to, const void *from)
+ {
+ 	int node, dst, ret, banks = 0, args, root;
+@@ -143,6 +175,8 @@ static int do_abl_fdt(struct cmd_tbl *cmdtp, int flag, int argc,
+ 		ret = fdt_open_into(fdt, fdt, fdt_totalsize(fdt) + SZ_64K);
+ 	if (!ret)
+ 		ret = complete(fdt, gd->fdt_blob);
++	if (!ret)
++		copy_bd_address(fdt, gd->fdt_blob);
+ 	if (!ret && argc > 2 && *argv[2])
+ 		ret = add_bootargs(fdt, argv[2]);
+ 	if (ret) {

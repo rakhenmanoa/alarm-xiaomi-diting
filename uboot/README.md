@@ -38,6 +38,7 @@ tout récent : garder les images de retour sur le PC.
 - `patches/0010` : USB en mode hôte (répéteur PTN3222, broches du PM8350C, commande `usb_port`).
 - `patches/0011` : arguments de démarrage supplémentaires pour `abl_fdt`.
 - `patches/0012` : commande `usb_vbus`, le 5 V du port USB-C.
+- `patches/0015` : `abl_fdt` recopie aussi l'adresse Bluetooth (`local-bd-address`).
 - `patches/0014` : alimentation L2B (3,07 V) du répéteur USB, demandée au RPMh.
 - `patches/0013` : horloge de référence et remise à zéro du PHY eUSB2, comme dans le noyau de Xiaomi.
 - `outils/icones.py` : dessine les icônes de `0009`.
@@ -64,6 +65,11 @@ Le device tree vient de `/boot/dtbs` ; `abl_fdt` y recopie ce qu'ABL a calculé 
 ligne de commande et le reste de `/chosen`, les propriétés de la racine. La ligne de commande reste donc celle
 de `vendor_boot`. Pour vérifier sous
 Linux qu'on est passé par U-Boot : `cat /proc/device-tree/chosen/u-boot,version`.
+
+`abl_fdt` recopie aussi l'adresse Bluetooth (`patches/0015`, compilé le 25 déc. 2026, **pas encore essayé sur le
+téléphone**). La puce n'en a pas de valide : `diting-mkbootimg` l'écrit (`local-bd-address`) dans le device tree de
+`vendor_boot` seulement, pas dans celui de `/boot/dtbs`. Sans elle, le Bluetooth disparaît, voir
+[pieges.md](../docs/pieges.md). Si `vendor_boot` ne la contient pas, U-Boot l'affiche et démarre quand même.
 
 ### Noyau de secours
 
