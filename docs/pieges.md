@@ -37,7 +37,7 @@ Retour au [README principal](../README.md).
   aperçu) :
   - macro (GC02M1) : redémarrée moins d'une seconde après l'arrêt, donc sans coupure d'alimentation, elle donne
     une image grise uniforme (3 fois sur 3, 0 sur 5 avec coupure). Corrigé par le patch noyau `0942` (7.4-11),
-    vérifié sur le téléphone : 0 fois sur 15 changements ;
+    vérifié sur le téléphone : 0 image grise en 3 séries de 5 configurations ;
   - frontale et macro (ISP logiciel) : la limite d'exposition était relue avec l'allongement de trame (VBLANK) du flux
     précédent, et la photo passait de 50 à 33 ms à la 4e image. libcamera `0031` ;
   - principale (S5KHP1, BPS) : VBLANK et exposition envoyés ensemble, l'exposition était bornée à l'ancienne
