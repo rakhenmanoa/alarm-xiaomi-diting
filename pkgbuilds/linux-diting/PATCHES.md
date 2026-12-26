@@ -43,3 +43,4 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0940** : garde réservées les deux zones de TrustZone retirées de sm8450.dtsi en 7.4, par prudence (le bootloader ne les donne déjà pas à Linux)
 - **0941** : le tas audio de l’ADSP (12 Mio) n’est plus prêté à Linux ; depuis la 7.4, fastrpc le donne en entier au DSP dès le démarrage, et Linux plantait en réutilisant ses pages (`synchronous external abort`)
 - **0942** : la caméra macro (GC02M1) est mise hors tension dès l’arrêt du flux ; redémarrée sans coupure, elle donnait une image grise uniforme
+- **0943** : nœud V4L2 de l'IPE (`/dev/video19`, périphérique média `qcom-camss-ipe`) : copie et mise à l'échelle NV12 après le BPS ; un fichier `/lib/firmware/ipe-params-LxH-LxH.bin` par couple de tailles

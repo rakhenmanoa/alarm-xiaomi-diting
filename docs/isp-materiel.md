@@ -709,7 +709,7 @@ reste utile pour les registres du Titan 680, que l'ELF 480 ne décrit pas.
 La mise à l'échelle est acceptée (`--sortie 1280x720`). Les bandes vont de droite à gauche.
 La fenêtre de zoom est obligatoire, sinon la bibliothèque rend `0xa0001`.
 
-**Autotest d'une image** : `extra/camss-icp/ipe.patch` (appliqué par `make extraire`)
+**Autotest d'une image** : patch noyau `0943` (appliqué par `make extraire`)
 ajoute `icp_selftest_ipe_frame=1`, avec `icp_selftest_ipe_in=640,480`, `icp_selftest_ipe_sl=` et
 `icp_selftest_ipe_iq=` (fichiers de `ipe-striping.py`, dans `/lib/firmware`). Une passe NV12 vers
 NV12, tous les modules coupés, comparaison avec l'entrée. Les paramètres `icp_selftest_ipe_*` se
@@ -732,7 +732,7 @@ Les écarts de chrominance viennent sans doute du passage 4:2:0 -> 4:4:4 -> 4:2:
 bords de couleurs vives (pas vérifié). Aucun programme CDM n'a été nécessaire pour cette passe
 neutre.
 
-**26 déc. 2026, suite : nœud V4L2 de l'IPE** (`camss-ipe.c`, dans `ipe.patch`), `/dev/video19` sur
+**26 déc. 2026, suite : nœud V4L2 de l'IPE** (`camss-ipe.c`, patch noyau `0943`), `/dev/video19` sur
 le téléphone, périphérique média `qcom-camss-ipe`. NV12 vers NV12. Les réglages et le découpage
 sont lus au démarrage du flux dans `/lib/firmware/ipe-params-LxH-LxH.bin` (entrée puis sortie),
 écrits par `ipe-striping.py … --sortie LxH --params DOSSIER`. Sans fichier pour ce couple de

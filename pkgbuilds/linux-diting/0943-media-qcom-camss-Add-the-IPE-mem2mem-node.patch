@@ -1,3 +1,26 @@
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 19:40:00 +0000
+Subject: [PATCH] media: qcom: camss: Add a mem2mem node for the IPE
+
+The IPE is the second half of the offline ISP: NV12 in, NV12 out, with a
+scaler. Video node of the qcom-camss-icp module, next to the one of the
+BPS, with its own media device (qcom-camss-ipe). The settings and the
+striping of a pair of sizes are read from
+/lib/firmware/ipe-params-WxH-WxH.bin (tools/camera/ipe-striping.py).
+All the processing modules are off for now: copy and scaling only.
+
+The icp_selftest_ipe_* parameters process one frame without the node.
+
+---
+--- a/drivers/media/platform/qcom/camss/Makefile
++++ b/drivers/media/platform/qcom/camss/Makefile
+@@ -34,5 +34,5 @@
+ 
+ obj-$(CONFIG_VIDEO_QCOM_CAMSS) += qcom-camss.o
+ 
+-qcom-camss-icp-objs += camss-icp.o camss-icp-hfi.o camss-bps.o
++qcom-camss-icp-objs += camss-icp.o camss-icp-hfi.o camss-bps.o camss-ipe.o
+ obj-$(CONFIG_VIDEO_QCOM_CAMSS_HARD_ISP) += qcom-camss-icp.o
 --- a/drivers/media/platform/qcom/camss/camss-icp.c
 +++ b/drivers/media/platform/qcom/camss/camss-icp.c
 @@ -71,10 +71,10 @@

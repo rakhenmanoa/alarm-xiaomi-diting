@@ -5,8 +5,8 @@ KDIR ?= /usr/lib/modules/$(shell uname -r)/build
 PORT ?= $(CURDIR)/../../pkgbuilds/linux-diting/ports/7.4
 PATCH ?= $(PORT)/0934-media-qcom-camss-Add-the-ICP-driver-and-its-HFI-layer.patch
 FIXUPS ?= $(PORT)/fixups.patch
-# nœud V4L2 de l'IPE (camss-ipe.c) et autotest, pas encore dans le noyau du paquet
-IPE ?= $(CURDIR)/ipe.patch
+# nœud V4L2 de l'IPE (camss-ipe.c) et autotest
+IPE ?= $(CURDIR)/../../pkgbuilds/linux-diting/0943-media-qcom-camss-Add-the-IPE-mem2mem-node.patch
 
 obj-m += qcom-camss-icp.o
 qcom-camss-icp-objs := camss-icp.o camss-icp-hfi.o camss-bps.o camss-ipe.o
@@ -20,7 +20,8 @@ extraire:
 	rm -rf .tmp && mkdir .tmp
 	-patch -f -Np1 -d .tmp --no-backup-if-mismatch < $(PATCH) >/dev/null
 	-patch -f -Np1 -d .tmp --no-backup-if-mismatch < $(FIXUPS) >/dev/null
-	patch -Np1 -d .tmp --no-backup-if-mismatch < $(IPE)
+	-patch -f -Np1 -d .tmp --no-backup-if-mismatch < $(IPE) >/dev/null
+	test -f .tmp/drivers/media/platform/qcom/camss/camss-ipe.c
 	cp .tmp/drivers/media/platform/qcom/camss/camss-icp*.[ch] .tmp/drivers/media/platform/qcom/camss/camss-bps.c .tmp/drivers/media/platform/qcom/camss/camss-ipe.c .
 	rm -rf .tmp
 

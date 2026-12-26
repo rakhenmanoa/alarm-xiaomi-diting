@@ -22,7 +22,7 @@ autres a été **réécrite ici** pour la 7.4 (`pkgbuilds/linux-diting/ports/7.4
 
 ## Ce que ce dépôt a ajouté au noyau
 
-**41 patches** (`0900` à `0942`, sans `0909` ni `0921`), décrits un par un dans
+**42 patches** (`0900` à `0943`, sans `0909` ni `0921`), décrits un par un dans
 [PATCHES.md](../pkgbuilds/linux-diting/PATCHES.md). `0910` et `0930` ne sont plus nécessaires en 7.4.
 
 | Domaine | Patches | Contenu |
@@ -30,7 +30,7 @@ autres a été **réécrite ici** pour la 7.4 (`pkgbuilds/linux-diting/ports/7.4
 | Écran et tactile | `0900`–`0902`, `0916`, `0917`, `0923`–`0925` | tactile Goodix GT9916, dalle « 42 02 0a », DSC, luminosité, HBM, reprise après erreur |
 | Son et vibreur | `0903`, `0904`, `0941` | ports des micros, pilote du vibreur, mémoire du processeur audio |
 | Caméras | `0905`–`0908`, `0911`, `0912`, `0936`, `0942` | pilotes IMX596 et GC02M1, mode 50 Mpx et gain du HP1, flash, données de phase |
-| ISP matériel | `0934`, `0935`, `0939` | pilote ICP et BPS |
+| ISP matériel | `0934`, `0935`, `0939`, `0943` | pilote ICP, BPS et IPE |
 | Capteurs et connectique | `0910`, `0913`–`0915` | capteurs, infrarouge, thermistances, USB hôte |
 | Empreintes et TrustZone | `0918`–`0920`, `0922`, `0940` | QSEECOM, alimentations du capteur, mémoire protégée |
 | Performances et énergie | `0926`–`0929`, `0931`–`0933` | bande passante du GPU et des CPU, modèle d'énergie, profils de consommation |
