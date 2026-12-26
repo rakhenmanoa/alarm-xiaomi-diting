@@ -36,6 +36,8 @@ def main():
     ap.add_argument('--zoom', help='gauche,haut,largeur,hauteur dans l\'entrée (défaut : tout)')
     ap.add_argument('-o', '--output', default='ipe-sl.bin')
     ap.add_argument('--iq-out', help='écrire aussi l\'IpeIQSettings')
+    ap.add_argument('--params', metavar='DOSSIER',
+                    help='écrire dans ce dossier ipe-params-LxH-LxH.bin, lu par le nœud V4L2 de l\'IPE')
     ap.add_argument('--iq', default='', help='paires octet,valeur dans IpeIQSettings')
     ap.add_argument('--format', type=int, default=20, help='20 LINEAR_NV12')
     ap.add_argument('--topologie', type=int, default=0, help='IpeTopologyType')
@@ -105,6 +107,12 @@ def main():
         pos = s1 + 1
     if pos != ow:
         sys.exit(f'les bandes couvrent {pos} pixels sur {ow}')
+    if a.params:	# en-tête « IPEP » de camss-ipe.c, puis IpeIQSettings et découpage
+        nom = os.path.join(a.params, f'ipe-params-{w}x{h}-{ow}x{oh}.bin')
+        debut_sl = 40 + IQ_SIZE + (-IQ_SIZE % 8)
+        blob = struct.pack('<4s9I', b'IPEP', 1, w, h, ow, oh, 40, IQ_SIZE, debut_sl, len(sl)) + iq
+        open(nom, 'wb').write(blob.ljust(debut_sl, b'\0') + sl)
+        print(f'paramètres du pilote dans {nom}')
 
 if __name__ == '__main__':
     main()
