@@ -32,6 +32,16 @@ Retour au [README principal](../README.md).
 - **Plantages au hasard en 7.4** (`synchronous external abort`) : `fastrpc` donne maintenant tout le tas audio
   à l'ADSP dès le démarrage, alors que le DTS du diting le laissait prêter à Linux (`reusable`). Corrigé par
   le patch noyau `0941`. Voir [noyau.md](noyau.md).
+- **Couleurs et exposition qui changent après une photo** : une photo reconfigure deux fois la caméra, et
+  trois défauts se voyaient à ce moment, surtout en basse lumière (mesures du 2026-12-26, aperçu → photo →
+  aperçu) :
+  - macro (GC02M1) : redémarrée moins d'une seconde après l'arrêt, donc sans coupure d'alimentation, elle donne
+    une image grise uniforme (3 fois sur 3, 0 sur 5 avec coupure). Patch noyau `0942` ; en attendant le noyau,
+    `echo 0 | sudo tee /sys/bus/i2c/devices/4-0037/power/autosuspend_delay_ms`, à refaire à chaque démarrage ;
+  - frontale et macro (ISP logiciel) : la limite d'exposition était relue avec l'allongement de trame (VBLANK) du flux
+    précédent, et la photo passait de 50 à 33 ms à la 4e image. libcamera `0031` ;
+  - principale (S5KHP1, BPS) : VBLANK et exposition envoyés ensemble, l'exposition était bornée à l'ancienne
+    limite (2584 lignes au lieu de 5190) et l'aperçu restait sombre. libcamera `0032`.
 - **Vibreur** : aucun pilote mainline pour le bloc haptique haute tension du PM8350B ; le patch noyau `0904` ajoute un pilote minimal (vibration constante, ff-memless, séquence du pilote `qcom-hv-haptics`, Vmax 2000 mV) et le nœud DT. Plasma Mobile vibre par feedbackd (`org.sigxcpu.Feedback.Haptic`) ; diting-device en dépend et installe la règle udev `90-diting-vibreur.rules` (`FEEDBACKD_TYPE=vibra`). Test : `diting-vibrate 300 100` ou `fbcli -e phone-incoming-call`. Pour tester sans recompiler le paquet : `extra/pm8350b-haptics/`.
 - **PolicyKit** : sans règle, appels et USSD sont refusés à plasma-dialer ; diting-device installe `50-diting-modemmanager.rules` (groupe wheel).
 - **Waydroid : « espace insuffisant » dans le Play Store**, stockage partagé jamais monté : le manifeste du vendor déclare le HAL OMX sans service, `mediaserver` l'attend sans fin. Correction par un overlay Waydroid, voir [waydroid-stockage-mediaserver.md](waydroid-stockage-mediaserver.md).

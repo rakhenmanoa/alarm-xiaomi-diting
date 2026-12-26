@@ -6,7 +6,7 @@ pkgname=libcamera-diting
 _tag=v0.7.0
 _ditingcommit=c68ff47db94792fb5fd608e98d1ae489c2e592b1
 pkgver=0.7.0
-pkgrel=41
+pkgrel=43
 pkgdesc="libcamera avec la prise en charge des caméras du Xiaomi diting"
 arch=(aarch64)
 url="https://libcamera.org"
@@ -45,8 +45,10 @@ source=("libcamera::git+https://github.com/libcamera-org/libcamera.git#tag=${_ta
         0027-pipeline-simple-Faster-contrast-autofocus-for-the-Qu.patch
         0028-pipeline-simple-Keep-highlights-in-the-BPS-exposure-.patch
         0029-pipeline-simple-BPS-files-per-sensor-model.patch
-        0030-pipeline-simple-Scale-the-BPS-images-with-the-Qualco.patch)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+        0030-pipeline-simple-Scale-the-BPS-images-with-the-Qualco.patch
+        0031-pipeline-simple-Keep-the-exposure-of-the-software-IS.patch
+        0032-pipeline-simple-Set-VBLANK-before-the-exposure-when-.patch)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd libcamera
@@ -100,6 +102,10 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0029-pipeline-simple-BPS-files-per-sensor-model.patch"
   # aperçu réduit par l'IPE (qcom-camss-ipe) après le BPS, si le module et ses réglages sont là
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0030-pipeline-simple-Scale-the-BPS-images-with-the-Qualco.patch"
+  # ISP logiciel : exposition et gain gardés entre aperçu et photo, limites relues au bon VBLANK
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0031-pipeline-simple-Keep-the-exposure-of-the-software-IS.patch"
+  # retour à l'aperçu avec le BPS : VBLANK réglé avant l'exposition, sinon elle est bornée
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0032-pipeline-simple-Set-VBLANK-before-the-exposure-when-.patch"
 }
 build() {
   arch-meson libcamera build \

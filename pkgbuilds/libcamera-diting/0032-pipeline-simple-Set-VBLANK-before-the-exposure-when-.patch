@@ -1,0 +1,38 @@
+From 5fa4dac2e13c3833e84349e6c8d732d097760267 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 22:20:10 +0300
+Subject: [PATCH] pipeline: simple: Set VBLANK before the exposure when the BPS
+ path restarts
+
+After a photo, the viewfinder of the S5KHP1 restarts with the exposure of
+the photo and longer frames. Both were set in one call: the exposure was
+clamped to the limit of the default frame, 2584 lines instead of 5190. The
+loop believed it had 5190 lines and never sent them again, so that the
+viewfinder stayed darker after each photo in low light.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index cf618e5..d8e2525 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1316,7 +1316,14 @@ void SimpleCameraData::bpsAeStart()
+ 			const int32_t vblank = std::max(bpsVblankMin_,
+ 							exposure + bpsExposureMargin_ -
+ 							static_cast<int32_t>(bpsSensorSize_.height));
+-			ctrls.set(V4L2_CID_VBLANK, vblank);
++			/*
++			 * Alone and first: in the same call, the exposure is
++			 * clamped to the limit of the previous VBLANK, and the
++			 * loop, which believes it is set, never sends it again.
++			 */
++			ControlList vblankCtrl(sensor_->controls());
++			vblankCtrl.set(V4L2_CID_VBLANK, vblank);
++			sensor_->setControls(&vblankCtrl);
+ 			bpsVblank_ = vblank;
+ 		}
+ 		ctrls.set(V4L2_CID_EXPOSURE, exposure);
+-- 
+2.43.0
+

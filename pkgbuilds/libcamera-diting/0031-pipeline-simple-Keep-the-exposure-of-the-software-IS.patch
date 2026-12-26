@@ -1,0 +1,163 @@
+From 2994de849e1e78b5c5f1f5020fdfb4c5c53d1a6b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 22:15:07 +0300
+Subject: [PATCH] pipeline: simple: Keep the exposure of the software ISP over
+ a reconfiguration
+
+A photo reconfigures the camera twice. The IPA starts from scratch each
+time, and read the exposure limit with the longer frames (VBLANK) left by
+the previous run in low light: on the IMX596 the limit of the 2584x1952
+mode was read as 9453 lines instead of 6278, the still capture started at
+50 ms and fell to 33 ms at the fourth image while 50 ms was reported.
+
+Set VBLANK back to the one of the mode before the format, so that the
+limits are read right, and start with the exposure time and the gain of
+the previous run, as the BPS path does.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 95 ++++++++++++++++++++++++
+ 1 file changed, 95 insertions(+)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 9a3d63b..cf618e5 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -308,6 +308,8 @@ public:
+ 	 * sensor exposure and gain directly.
+ 	 */
+ 	void bpsAeStart();
++	void resetVblank();
++	void swExposureStart();
+ 	void bpsAeProcess(const FrameBuffer *buffer);
+ 	bool bpsAe_ = false;
+ 	unsigned int bpsAeFrame_ = 0;
+@@ -534,6 +536,14 @@ private:
+ 	void setSensorControls(const ControlList &sensorControls, const ControlList &lensControls);
+ 	int32_t lastFocusPosition_ = -1;
+ 
++	/*
++	 * Software ISP: duration of a line, last exposure time (seconds) and
++	 * gain code asked by the IPA, kept over a reconfiguration.
++	 */
++	double swLineTime_ = 0.0;
++	double swLastExposureTime_ = 0.0;
++	int32_t swLastGain_ = 0;
++
+ };
+ 
+ class SimpleCameraConfiguration : public CameraConfiguration
+@@ -2427,6 +2437,79 @@ void SimpleCameraData::metadataReady(uint32_t frame, const ControlList &metadata
+ 	tryCompleteRequest(info->request);
+ }
+ 
++/*
++ * Back to the frame length of the mode. The sensor drivers only do it when the
++ * mode changes, and the range of the exposure follows VBLANK: with the longer
++ * frames of the previous run in low light, the exposure limit read at
++ * configuration time is not the one of the mode.
++ */
++void SimpleCameraData::resetVblank()
++{
++	const ControlInfoMap &infos = sensor_->controls();
++	auto vb = infos.find(V4L2_CID_VBLANK);
++	if (vb == infos.end() || vb->second.min() == vb->second.max())
++		return;
++
++	ControlList ctrls(infos);
++	ctrls.set(V4L2_CID_VBLANK, vb->second.def().get<int32_t>());
++	sensor_->setControls(&ctrls);
++}
++
++/*
++ * Software ISP: start with the exposure time and the gain of the previous run,
++ * in the lines of the new mode, longer frames included. Otherwise the images
++ * of a still capture, and the first ones of the viewfinder after it, are taken
++ * before the exposure loop has settled.
++ */
++void SimpleCameraData::swExposureStart()
++{
++	const ControlInfoMap &infos = sensor_->controls();
++	auto exp = infos.find(V4L2_CID_EXPOSURE);
++	auto gain = infos.find(V4L2_CID_ANALOGUE_GAIN);
++
++	/* Duration of a line in the current mode */
++	IPACameraSensorInfo info;
++	swLineTime_ = 0.0;
++	if (!sensor_->sensorInfo(&info) && info.pixelRate)
++		swLineTime_ = static_cast<double>(info.minLineLength) / info.pixelRate;
++
++	if (exp == infos.end() || gain == infos.end() || swLineTime_ <= 0 ||
++	    swLastExposureTime_ <= 0 || swLastGain_ <= 0)
++		return;
++
++	const int32_t exposureMin = std::max(exp->second.min().get<int32_t>(), 1);
++	const int32_t exposureMax = std::max(exp->second.max().get<int32_t>(), exposureMin);
++	int32_t extraMax = 0;
++	auto vb = infos.find(V4L2_CID_VBLANK);
++	if (vb != infos.end())
++		extraMax = vb->second.max().get<int32_t>() -
++			   vb->second.def().get<int32_t>();
++
++	const double wanted = swLastExposureTime_ / swLineTime_;
++	const int32_t exposure = std::clamp<int32_t>(std::lround(wanted), exposureMin,
++						     exposureMax + extraMax);
++	const int32_t again = std::clamp<int32_t>(std::lround(swLastGain_ * wanted / exposure),
++						  gain->second.min().get<int32_t>(),
++						  gain->second.max().get<int32_t>());
++
++	/* VBLANK first and alone, it moves the limit of the exposure */
++	if (exposure > exposureMax) {
++		ControlList vblank(infos);
++		vblank.set(V4L2_CID_VBLANK, vb->second.def().get<int32_t>() +
++						    exposure - exposureMax);
++		sensor_->setControls(&vblank);
++	}
++
++	ControlList ctrls(infos);
++	ctrls.set(V4L2_CID_EXPOSURE, exposure);
++	ctrls.set(V4L2_CID_ANALOGUE_GAIN, again);
++	sensor_->setControls(&ctrls);
++
++	LOG(SimplePipeline, Debug)
++		<< "Exposure kept: " << swLastExposureTime_ * 1e3 << " ms, "
++		<< exposure << " lines, gain " << again;
++}
++
+ void SimpleCameraData::setSensorControls(const ControlList &sensorControls, const ControlList &lensControls)
+ {
+ 	/* The lens is not handled by delayedCtrls_: move it right away */
+@@ -2440,6 +2523,13 @@ void SimpleCameraData::setSensorControls(const ControlList &sensorControls, cons
+ 		}
+ 	}
+ 
++	if (sensorControls.contains(V4L2_CID_EXPOSURE) &&
++	    sensorControls.contains(V4L2_CID_ANALOGUE_GAIN)) {
++		swLastExposureTime_ = sensorControls.get(V4L2_CID_EXPOSURE).get<int32_t>() *
++				      swLineTime_;
++		swLastGain_ = sensorControls.get(V4L2_CID_ANALOGUE_GAIN).get<int32_t>();
++	}
++
+ 	delayedCtrls_->push(sensorControls);
+ 	/*
+ 	 * Directly apply controls now if there is no frameStart signal.
+@@ -2984,6 +3074,9 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/* Before the format: the control limits are read again with it */
++	data->resetVblank();
++
+ 	const SimpleCameraData::Configuration *pipeConfig = config->pipeConfig();
+ 	V4L2SubdeviceFormat format{};
+ 	format.code = pipeConfig->code;
+@@ -3129,6 +3222,8 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 
+ 	video->bufferReady.connect(data, &SimpleCameraData::imageBufferReady);
+ 
++	if (data->swIsp_ && data->useConversion_)
++		data->swExposureStart();
+ 	data->delayedCtrls_->reset();
+ 	data->bpsAe_ = false;
+ 	data->bpsAfState_ = SimpleCameraData::BpsAfState::Off;
+-- 
+2.43.0
+
