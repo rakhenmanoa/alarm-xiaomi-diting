@@ -743,3 +743,16 @@ qui garde ses 30 i/s. Pas de recadrage ni de compression UBWC.
 
 Rechargement sans redémarrer, si le firmware répond encore : `rmmod`, capture `cam`, `insmod`
 (essayé une fois). Suite : libcamera, puis netteté et débruitage.
+
+**26 déc. 2026, suite : l'IPE dans libcamera** (patch 0030, `libcamera-diting` 0.7.0-41). Le BPS
+écrit l'image entière dans 3 tampons internes, l'IPE la réduit dans le tampon de l'application.
+Chaque mode du capteur propose en plus les tailles qui ont un `ipe-params-LxH-LxH.bin` de même
+rapport. Exposition, balance des blancs et mise au point se mesurent sur l'image réduite.
+`LIBCAMERA_QCOM_IPE=0`, ou l'absence du module, rend le fonctionnement d'avant.
+
+Grand-angle : aperçu par défaut en 1600 × 1200 au lieu de 3264 × 2448, à 30 i/s ; photo toujours
+en 3264 × 2448. Conversion NV12 -> RGBA sur un cœur (`videoconvert`, 150 images) : 101 % d'un cœur
+et ≈ 24 i/s avant, 57 % et ≈ 28 i/s démarrage compris avec l'IPE. HP1 : aperçu par défaut inchangé
+(1920 × 1080 à 60 i/s, BPS seul), 1600 × 1200 possible depuis le mode 12 Mpx à 30 i/s.
+Largeurs à choisir multiples de 64 : plasma-camera ne sait pas importer les autres. Pas encore
+jugé sur une scène éclairée (objectif masqué pendant les essais), ni dans plasma-camera.

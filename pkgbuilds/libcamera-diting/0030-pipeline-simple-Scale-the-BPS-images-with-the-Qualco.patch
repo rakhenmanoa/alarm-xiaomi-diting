@@ -1,0 +1,555 @@
+From 1e3e5ad1b403de70ff7d98e42e41b7a834c6b3e3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 21:53:55 +0300
+Subject: [PATCH] pipeline: simple: Scale the BPS images with the Qualcomm IPE
+
+The BPS only gives images of the size of its input, so that a viewfinder
+of a full size sensor mode is converted and scaled by the application.
+When the IPE is there (qcom-camss-ipe, module qcom-camss-icp), chain it
+after the BPS through internal buffers: the sensor modes also offer the
+sizes the IPE has a parameter file for. LIBCAMERA_QCOM_IPE=0 disables it.
+---
+ .../internal/converter/converter_v4l2_m2m.h   |  27 ++
+ .../converter/converter_v4l2_m2m.cpp          | 230 +++++++++++++++++-
+ src/libcamera/pipeline/simple/simple.cpp      |  73 +++++-
+ 3 files changed, 320 insertions(+), 10 deletions(-)
+
+diff --git a/include/libcamera/internal/converter/converter_v4l2_m2m.h b/include/libcamera/internal/converter/converter_v4l2_m2m.h
+index 6d2453b..4766ab0 100644
+--- a/include/libcamera/internal/converter/converter_v4l2_m2m.h
++++ b/include/libcamera/internal/converter/converter_v4l2_m2m.h
+@@ -11,6 +11,8 @@
+ #include <functional>
+ #include <map>
+ #include <memory>
++#include <set>
++#include <queue>
+ #include <string>
+ #include <tuple>
+ #include <vector>
+@@ -81,6 +83,9 @@ public:
+ 
+ 	bool supportsRequests();
+ 
++	bool setScaler(std::shared_ptr<MediaDevice> media);
++	void addScaledSize(const Size &size) { scaledSizes_.insert(size); }
++
+ private:
+ 	class V4L2M2MStream : protected Loggable
+ 	{
+@@ -114,10 +119,27 @@ private:
+ 		void captureBufferReady(FrameBuffer *buffer);
+ 		void outputBufferReady(FrameBuffer *buffer);
+ 
++		int configureScaler(const Size &inputSize, const StreamConfiguration &outputCfg);
++		int startScaler();
++		int processWaiting();
++		void intermediateReady(FrameBuffer *buffer);
++		void intermediateDone(FrameBuffer *buffer);
++		void scaledReady(FrameBuffer *buffer);
++
+ 		V4L2M2MConverter *converter_;
+ 		const Stream *stream_;
+ 		std::unique_ptr<V4L2M2MDevice> m2m_;
+ 
++		/*
++		 * Second stage: the converter writes full size images to the
++		 * intermediate buffers, the scaler reduces them.
++		 */
++		std::unique_ptr<V4L2M2MDevice> scaler_;
++		std::vector<std::unique_ptr<FrameBuffer>> intermediate_;
++		std::queue<FrameBuffer *> freeIntermediate_;
++		std::queue<FrameBuffer *> waitingInputs_;
++		bool scalerRunning_ = false;
++
+ 		unsigned int inputBufferCount_;
+ 		unsigned int outputBufferCount_;
+ 
+@@ -129,6 +151,11 @@ private:
+ 
+ 	std::unique_ptr<V4L2M2MDevice> m2m_;
+ 
++	std::shared_ptr<MediaDevice> scalerMedia_;
++	std::string scalerNode_;
++	std::unique_ptr<V4L2M2MDevice> scaler_;
++	std::set<Size> scaledSizes_;
++
+ 	std::map<const Stream *, std::unique_ptr<V4L2M2MStream>> streams_;
+ 	std::map<FrameBuffer *, unsigned int> queue_;
+ 	std::pair<Rectangle, Rectangle> inputCropBounds_;
+diff --git a/src/libcamera/converter/converter_v4l2_m2m.cpp b/src/libcamera/converter/converter_v4l2_m2m.cpp
+index 0b2b6df..8be0d28 100644
+--- a/src/libcamera/converter/converter_v4l2_m2m.cpp
++++ b/src/libcamera/converter/converter_v4l2_m2m.cpp
+@@ -128,11 +128,18 @@ int V4L2M2MConverter::V4L2M2MStream::configure(const StreamConfiguration &inputC
+ 		return -EINVAL;
+ 	}
+ 
+-	/* Set the pixel format and size on the output. */
++	/*
++	 * Set the pixel format and size on the output: the input size when the
++	 * scaler makes the final image.
++	 */
++	const bool scaled = converter_->scaler_ && outputCfg.size != inputCfg.size &&
++			    converter_->scaledSizes_.count(outputCfg.size);
++	const Size convertedSize = scaled ? inputCfg.size : outputCfg.size;
++
+ 	videoFormat = m2m_->capture()->toV4L2PixelFormat(outputCfg.pixelFormat);
+ 	format = {};
+ 	format.fourcc = videoFormat;
+-	format.size = outputCfg.size;
++	format.size = convertedSize;
+ 
+ 	LOG(Converter, Debug) << "Set output format to: " << format;
+ 	ret = m2m_->capture()->setFormat(&format);
+@@ -142,7 +149,7 @@ int V4L2M2MConverter::V4L2M2MStream::configure(const StreamConfiguration &inputC
+ 		return ret;
+ 	}
+ 
+-	if (format.fourcc != videoFormat || format.size != outputCfg.size) {
++	if (format.fourcc != videoFormat || format.size != convertedSize) {
+ 		LOG(Converter, Error)
+ 			<< "Output format not supported";
+ 		return -EINVAL;
+@@ -151,6 +158,12 @@ int V4L2M2MConverter::V4L2M2MStream::configure(const StreamConfiguration &inputC
+ 	inputBufferCount_ = inputCfg.bufferCount;
+ 	outputBufferCount_ = outputCfg.bufferCount;
+ 
++	if (scaled) {
++		ret = configureScaler(convertedSize, outputCfg);
++		if (ret < 0)
++			return ret;
++	}
++
+ 	if (converter_->features() & Feature::InputCrop) {
+ 		ret = getCropBounds(m2m_->output(), inputCropBounds_.first,
+ 				    inputCropBounds_.second);
+@@ -164,7 +177,92 @@ int V4L2M2MConverter::V4L2M2MStream::configure(const StreamConfiguration &inputC
+ int V4L2M2MConverter::V4L2M2MStream::exportBuffers(unsigned int count,
+ 						   std::vector<std::unique_ptr<FrameBuffer>> *buffers)
+ {
+-	return m2m_->capture()->exportBuffers(count, buffers);
++	return (scaler_ ? scaler_ : m2m_)->capture()->exportBuffers(count, buffers);
++}
++
++/* Open the scaler for this stream, from the converted image to the output */
++int V4L2M2MConverter::V4L2M2MStream::configureScaler(const Size &inputSize,
++						     const StreamConfiguration &outputCfg)
++{
++	V4L2DeviceFormat converted;
++	int ret = m2m_->capture()->getFormat(&converted);
++	if (ret < 0)
++		return ret;
++
++	scaler_ = std::make_unique<V4L2M2MDevice>(converter_->scalerNode_);
++	ret = scaler_->open();
++	if (ret < 0) {
++		scaler_.reset();
++		return ret;
++	}
++
++	V4L2DeviceFormat format;
++	format.fourcc = converted.fourcc;
++	format.size = inputSize;
++	format.colorSpace = converted.colorSpace;
++	format.planesCount = 1;
++	format.planes[0].bpl = converted.planes[0].bpl;
++	ret = scaler_->output()->setFormat(&format);
++	if (ret < 0)
++		return ret;
++	if (format.fourcc != converted.fourcc || format.size != inputSize ||
++	    format.planes[0].bpl != converted.planes[0].bpl) {
++		LOG(Converter, Error) << "Scaler input format not supported";
++		return -EINVAL;
++	}
++
++	format = {};
++	format.fourcc = converted.fourcc;
++	format.size = outputCfg.size;
++	ret = scaler_->capture()->setFormat(&format);
++	if (ret < 0)
++		return ret;
++	if (format.fourcc != converted.fourcc || format.size != outputCfg.size) {
++		LOG(Converter, Error) << "Scaler output format not supported";
++		return -EINVAL;
++	}
++
++	/* The converter output now feeds the scaler, not the application. */
++	m2m_->capture()->bufferReady.disconnect(this, &V4L2M2MStream::captureBufferReady);
++	m2m_->capture()->bufferReady.connect(this, &V4L2M2MStream::intermediateReady);
++	scaler_->output()->bufferReady.connect(this, &V4L2M2MStream::intermediateDone);
++	scaler_->capture()->bufferReady.connect(this, &V4L2M2MStream::scaledReady);
++
++	LOG(Converter, Info)
++		<< "Output scaled from " << inputSize << " to " << outputCfg.size
++		<< " by " << converter_->scalerNode_;
++	return 0;
++}
++
++int V4L2M2MConverter::V4L2M2MStream::startScaler()
++{
++	/* One being written, one being read, one ready in between */
++	constexpr unsigned int kIntermediateBuffers = 3;
++
++	int ret = m2m_->capture()->exportBuffers(kIntermediateBuffers, &intermediate_);
++	if (ret < 0)
++		return ret;
++	for (const auto &buffer : intermediate_)
++		freeIntermediate_.push(buffer.get());
++
++	ret = m2m_->capture()->importBuffers(intermediate_.size());
++	if (ret < 0)
++		return ret;
++	ret = scaler_->output()->importBuffers(intermediate_.size());
++	if (ret < 0)
++		return ret;
++	ret = scaler_->capture()->importBuffers(outputBufferCount_);
++	if (ret < 0)
++		return ret;
++	ret = scaler_->output()->streamOn();
++	if (ret < 0)
++		return ret;
++	ret = scaler_->capture()->streamOn();
++	if (ret < 0)
++		return ret;
++
++	scalerRunning_ = true;
++	return 0;
+ }
+ 
+ int V4L2M2MConverter::V4L2M2MStream::start()
+@@ -173,7 +271,10 @@ int V4L2M2MConverter::V4L2M2MStream::start()
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	ret = m2m_->capture()->importBuffers(outputBufferCount_);
++	if (scaler_)
++		ret = startScaler();
++	else
++		ret = m2m_->capture()->importBuffers(outputBufferCount_);
+ 	if (ret < 0) {
+ 		stop();
+ 		return ret;
+@@ -196,16 +297,45 @@ int V4L2M2MConverter::V4L2M2MStream::start()
+ 
+ void V4L2M2MConverter::V4L2M2MStream::stop()
+ {
++	scalerRunning_ = false;
+ 	m2m_->capture()->streamOff();
+ 	m2m_->output()->streamOff();
++	if (scaler_) {
++		/* Queued application buffers come back cancelled from here. */
++		scaler_->output()->streamOff();
++		scaler_->capture()->streamOff();
++		scaler_->output()->releaseBuffers();
++		scaler_->capture()->releaseBuffers();
++
++		/* Images the converter has not started on */
++		while (!waitingInputs_.empty()) {
++			FrameBuffer *input = waitingInputs_.front();
++			waitingInputs_.pop();
++			outputBufferReady(input);
++		}
++		freeIntermediate_ = {};
++	}
+ 	m2m_->capture()->releaseBuffers();
+ 	m2m_->output()->releaseBuffers();
++	intermediate_.clear();
+ }
+ 
+ int V4L2M2MConverter::V4L2M2MStream::queueBuffers(FrameBuffer *input,
+ 						  FrameBuffer *output,
+ 						  const V4L2Request *request)
+ {
++	if (scaler_) {
++		/*
++		 * The scaler takes its buffers in order: queue the final one
++		 * now, its image follows through an intermediate buffer.
++		 */
++		int r = scaler_->capture()->queueBuffer(output);
++		if (r < 0)
++			return r;
++		waitingInputs_.push(input);
++		return processWaiting();
++	}
++
+ 	int ret = m2m_->output()->queueBuffer(input, request);
+ 	if (ret < 0)
+ 		return ret;
+@@ -254,6 +384,54 @@ void V4L2M2MConverter::V4L2M2MStream::captureBufferReady(FrameBuffer *buffer)
+ 	converter_->outputBufferReady.emit(buffer);
+ }
+ 
++/* Give the converter the images that wait, while intermediate buffers are free */
++int V4L2M2MConverter::V4L2M2MStream::processWaiting()
++{
++	while (!waitingInputs_.empty() && !freeIntermediate_.empty()) {
++		int ret = m2m_->output()->queueBuffer(waitingInputs_.front());
++		if (ret < 0)
++			return ret;
++		waitingInputs_.pop();
++
++		ret = m2m_->capture()->queueBuffer(freeIntermediate_.front());
++		if (ret < 0)
++			return ret;
++		freeIntermediate_.pop();
++	}
++
++	return 0;
++}
++
++/* Full size image written by the converter: scale it */
++void V4L2M2MConverter::V4L2M2MStream::intermediateReady(FrameBuffer *buffer)
++{
++	if (!scalerRunning_)
++		return;
++
++	/*
++	 * Even an image with an error goes on, to keep one output buffer per
++	 * image in the scaler.
++	 */
++	if (scaler_->output()->queueBuffer(buffer) < 0)
++		LOG(Converter, Error) << "Cannot queue an image to the scaler";
++}
++
++/* Full size image read by the scaler: its buffer is free again */
++void V4L2M2MConverter::V4L2M2MStream::intermediateDone(FrameBuffer *buffer)
++{
++	if (!scalerRunning_)
++		return;
++
++	freeIntermediate_.push(buffer);
++	if (processWaiting() < 0)
++		LOG(Converter, Error) << "Cannot queue an image to the converter";
++}
++
++void V4L2M2MConverter::V4L2M2MStream::scaledReady(FrameBuffer *buffer)
++{
++	converter_->outputBufferReady.emit(buffer);
++}
++
+ /**
+  * \brief Apply controls
+  * \param[in] ctrls The controls to apply
+@@ -306,6 +484,42 @@ V4L2M2MConverter::V4L2M2MConverter(std::shared_ptr<MediaDevice> media)
+ 	}
+ }
+ 
++/**
++ * \brief Add a scaler after the converter
++ * \param[in] media The media device of the scaler, a memory-to-memory device
++ * that takes the output format of the converter
++ *
++ * The outputs whose size was declared with addScaledSize(), and differs from
++ * the size of the input, are then made by the scaler from the full size image
++ * of the converter.
++ *
++ * \return True if the scaler can be used
++ */
++bool V4L2M2MConverter::setScaler(std::shared_ptr<MediaDevice> media)
++{
++	for (const MediaEntity *entity : media->entities()) {
++		if (entity->function() == MEDIA_ENT_F_IO_V4L)
++			scalerNode_ = entity->deviceNode();
++	}
++	if (scalerNode_.empty())
++		return false;
++
++	scaler_ = std::make_unique<V4L2M2MDevice>(scalerNode_);
++	if (scaler_->open() < 0) {
++		scaler_.reset();
++		return false;
++	}
++
++	scalerMedia_ = std::move(media);
++	return true;
++}
++
++/**
++ * \fn libcamera::V4L2M2MConverter::addScaledSize
++ * \brief Declare an output size that the scaler can make
++ * \param[in] size The output size
++ */
++
+ /**
+  * \fn libcamera::V4L2M2MConverter::loadConfiguration
+  * \details \copydetails libcamera::Converter::loadConfiguration
+@@ -412,11 +626,13 @@ std::tuple<unsigned int, unsigned int>
+ V4L2M2MConverter::strideAndFrameSize(const PixelFormat &pixelFormat,
+ 				     const Size &size)
+ {
++	V4L2VideoDevice *capture = scaler_ && scaledSizes_.count(size)
++				 ? scaler_->capture() : m2m_->capture();
+ 	V4L2DeviceFormat format;
+-	format.fourcc = m2m_->capture()->toV4L2PixelFormat(pixelFormat);
++	format.fourcc = capture->toV4L2PixelFormat(pixelFormat);
+ 	format.size = size;
+ 
+-	int ret = m2m_->capture()->tryFormat(&format);
++	int ret = capture->tryFormat(&format);
+ 	if (ret < 0)
+ 		return std::make_tuple(0, 0);
+ 
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index b3cb803..9a3d63b 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -8,7 +8,10 @@
+ 
+ #include <algorithm>
+ #include <cstdlib>
++#include <filesystem>
++#include <cstdio>
+ #include <fstream>
++#include <system_error>
+ #include <array>
+ #include <chrono>
+ #include <cmath>
+@@ -316,6 +319,10 @@ public:
+ 	int32_t bpsGainMax_ = 1;
+ 	int32_t bpsVblank_ = -1;
+ 	Size bpsSensorSize_;
++	/* Size of the images given to the BPS: its files are named after it */
++	Size bpsInputSize_;
++	std::vector<Size> ipeSizes(const Size &input) const;
++	bool ipe_ = false;
+ 	/* This camera goes through the Qualcomm BPS */
+ 	bool bps_ = false;
+ 
+@@ -583,6 +590,7 @@ public:
+ 	std::shared_ptr<MediaDevice> converter() { return converter_; }
+ 	bool swIspEnabled() const { return swIspEnabled_; }
+ 	bool bpsConverter() const { return bpsConverter_; }
++	std::shared_ptr<MediaDevice> bpsScaler() { return bpsScaler_; }
+ 
+ protected:
+ 	int queueRequestDevice(Camera *camera, Request *request) override;
+@@ -617,6 +625,7 @@ private:
+ 	std::shared_ptr<MediaDevice> converter_;
+ 	bool swIspEnabled_;
+ 	bool bpsConverter_ = false;
++	std::shared_ptr<MediaDevice> bpsScaler_;
+ };
+ 
+ /* -----------------------------------------------------------------------------
+@@ -795,6 +804,11 @@ int SimpleCameraData::init()
+ 		} else {
+ 			converter_->inputBufferReady.connect(this, &SimpleCameraData::conversionInputDone);
+ 			converter_->outputBufferReady.connect(this, &SimpleCameraData::conversionOutputDone);
++
++			/* Qualcomm IPE after the BPS: reduced viewfinder images */
++			auto *m2m = dynamic_cast<V4L2M2MConverter *>(converter_.get());
++			if (bps_ && m2m && pipe->bpsScaler())
++				ipe_ = m2m->setScaler(pipe->bpsScaler());
+ 		}
+ 	}
+ 
+@@ -942,6 +956,19 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
+ 		}
+ 
+ 		configs_.push_back(config);
++
++		/*
++		 * Qualcomm BPS followed by the IPE: the same sensor mode also
++		 * gives each of the sizes that the IPE has parameters for.
++		 */
++		if (!ipe_ || bpsFile("bps-params", &format.size).empty())
++			continue;
++		auto *m2m = dynamic_cast<V4L2M2MConverter *>(converter_.get());
++		for (const Size &scaled : ipeSizes(format.size)) {
++			m2m->addScaledSize(scaled);
++			config.outputSizes = scaled;
++			configs_.push_back(config);
++		}
+ 	}
+ }
+ 
+@@ -1324,12 +1351,42 @@ std::string SimpleCameraData::bpsFile(const std::string &stem, const Size *size)
+ 	return {};
+ }
+ 
++/*
++ * Output sizes of the Qualcomm IPE for an input size: the IPE driver needs
++ * /lib/firmware/ipe-params-<in w>x<in h>-<out w>x<out h>.bin
++ * (tools/camera/ipe-striping.py). Reductions with the same aspect ratio only.
++ */
++std::vector<Size> SimpleCameraData::ipeSizes(const Size &input) const
++{
++	std::vector<Size> sizes;
++	std::error_code ec;
++
++	for (const auto &entry : std::filesystem::directory_iterator("/lib/firmware", ec)) {
++		const std::string name = entry.path().filename().string();
++		unsigned int iw, ih, ow, oh;
++		int end = 0;
++		if (sscanf(name.c_str(), "ipe-params-%ux%u-%ux%u.bin%n",
++			   &iw, &ih, &ow, &oh, &end) != 4 ||
++		    static_cast<size_t>(end) != name.size())
++			continue;
++		if (Size(iw, ih) != input || !ow || !oh || ow >= iw || oh >= ih)
++			continue;
++		const double a = static_cast<double>(iw) * oh;
++		const double b = static_cast<double>(ih) * ow;
++		if (std::abs(a - b) <= 0.02 * a)
++			sizes.emplace_back(ow, oh);
++	}
++
++	std::sort(sizes.begin(), sizes.end());
++	return sizes;
++}
++
+ void SimpleCameraData::bpsAwbLoad()
+ {
+ 	bpsAwb_ = false;
+ 	bpsParams_.clear();
+ 
+-	const Size &size = streams_[0].configuration().size;
++	const Size &size = bpsInputSize_;
+ 	const std::string names[] = {
+ 		bpsFile("bps-params", &size),
+ 		"/lib/firmware/bps-params.bin",
+@@ -1506,7 +1563,7 @@ void SimpleCameraData::bpsAbfLoad()
+ 	if (!bpsAbfLutOffset_)
+ 		return;
+ 
+-	const Size &size = streams_[0].configuration().size;
++	const Size &size = bpsInputSize_;
+ 	const std::string name = bpsFile("bps-abf", &size);
+ 	if (name.empty())
+ 		return;
+@@ -2586,7 +2643,10 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 			bool aspect = sameAspect(captureSize);
+ 			bool currentAspect = pipeConfig_ && sameAspect(pipeConfig_->captureSize);
+ 			if (!pipeConfig_ || (aspect && !currentAspect) ||
+-			    (aspect == currentAspect && captureSize < pipeConfig_->captureSize))
++			    (aspect == currentAspect && captureSize < pipeConfig_->captureSize) ||
++			    /* Same mode, reduced by the IPE: the closest size */
++			    (captureSize == pipeConfig_->captureSize &&
++			     maxOutputSize < pipeConfig_->outputSizes.max))
+ 				pipeConfig_ = pipeConfig;
+ 		}
+ 
+@@ -2932,6 +2992,7 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	ret = data->setupFormats(&format, V4L2Subdevice::ActiveFormat,
+ 				 config->combinedTransform());
+ 	data->bpsSensorSize_ = format.size;
++	data->bpsInputSize_ = pipeConfig->captureSize;
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -3318,6 +3379,12 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
+ 		if (converter_) {
+ 			numStreams = streams;
+ 			bpsConverter_ = bps;
++			/* IPE: optional, LIBCAMERA_QCOM_IPE=0 leaves it out */
++			const char *ipeEnv = utils::secure_getenv("LIBCAMERA_QCOM_IPE");
++			if (bps && !(ipeEnv && !strcmp(ipeEnv, "0"))) {
++				DeviceMatch scalerMatch("qcom-camss-ipe");
++				bpsScaler_ = acquireMediaDevice(enumerator, scalerMatch);
++			}
+ 			break;
+ 		}
+ 	}
+-- 
+2.43.0
+
