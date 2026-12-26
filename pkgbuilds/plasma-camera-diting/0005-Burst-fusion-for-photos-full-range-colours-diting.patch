@@ -1,0 +1,1277 @@
+From 6e0c6941bde3807e28c320a1763a0547a93364c5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 22:39:57 +0300
+Subject: [PATCH] Burst fusion for photos, full range colours (diting)
+
+A photo is a burst of 4 to 15 images, aligned and averaged (what moved is
+left out), with the shadows lifted. One image as before when the setting
+is off. The NV12 images of the Qualcomm ISP are full range: they were
+converted as 16-235, which clipped the shadows and the highlights.
+---
+ src/CMakeLists.txt                 |   4 +
+ src/camerasettings.kcfg            |   3 +
+ src/contents/ui/SettingsDialog.qml |   7 +
+ src/plasmacamera/converter.cpp     |  32 +-
+ src/plasmacamera/converter.h       |   5 +
+ src/plasmacamera/fusion.cpp        | 806 +++++++++++++++++++++++++++++
+ src/plasmacamera/fusion.h          |  56 ++
+ src/plasmacamera/worker.cpp        | 107 +++-
+ src/plasmacamera/worker.h          |  10 +
+ src/plasmacameramanager.cpp        |  15 +
+ src/plasmacameramanager.h          |   5 +
+ 11 files changed, 1048 insertions(+), 2 deletions(-)
+ create mode 100644 src/plasmacamera/fusion.cpp
+ create mode 100644 src/plasmacamera/fusion.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 0c676f7..09dab80 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -9,6 +9,7 @@ set(plasma-camera_SRCS
+     plasmacamera.cpp
+     plasmacameramanager.cpp
+     plasmacamera/converter.cpp
++    plasmacamera/fusion.cpp
+     plasmacamera/image.cpp
+     plasmacamera/path.cpp
+     plasmacamera/settings.cpp
+@@ -18,6 +19,9 @@ set(plasma-camera_SRCS
+ 
+ find_package(Qt6 REQUIRED COMPONENTS Multimedia)
+ 
++# loops on 12 MP images
++set_source_files_properties(plasmacamera/fusion.cpp plasmacamera/converter.cpp PROPERTIES COMPILE_OPTIONS -O3)
++
+ add_executable(plasma-camera ${plasma-camera_SRCS})
+ target_compile_options(plasma-camera PUBLIC -fexceptions)
+ target_link_libraries(
+diff --git a/src/camerasettings.kcfg b/src/camerasettings.kcfg
+index 9677028..5b68269 100644
+--- a/src/camerasettings.kcfg
++++ b/src/camerasettings.kcfg
+@@ -31,5 +31,8 @@
+         <entry key="outputPath" type="int">
+             <default>0</default> <!-- PlasmaCameraManager::outputPathDefault -->
+         </entry>
++        <entry key="burstFusion" type="bool">
++            <default>true</default> <!-- photos: fuse a burst (less noise, lifted shadows) -->
++        </entry>
+     </group>
+ </kcfg>
+diff --git a/src/contents/ui/SettingsDialog.qml b/src/contents/ui/SettingsDialog.qml
+index eb153d0..c730e7b 100644
+--- a/src/contents/ui/SettingsDialog.qml
++++ b/src/contents/ui/SettingsDialog.qml
+@@ -29,6 +29,13 @@ Kirigami.MenuDialog {
+             }
+         },
+ 
++        Kirigami.Action {
++            text: root.cameraManager.burstFusion ? i18n("Night and shadows (burst): on") : i18n("Night and shadows (burst): off")
++            icon.name: "weather-clear-night-symbolic"
++
++            onTriggered: root.cameraManager.burstFusion = !root.cameraManager.burstFusion
++        },
++
+         Kirigami.Action {
+             text: i18n("Video recording resolution")
+             icon.name: 'view-fullscreen-symbolic'
+diff --git a/src/plasmacamera/converter.cpp b/src/plasmacamera/converter.cpp
+index 1a25843..56c0361 100644
+--- a/src/plasmacamera/converter.cpp
++++ b/src/plasmacamera/converter.cpp
+@@ -36,6 +36,7 @@ int Converter::configure(const libcamera::PixelFormat &format, const QSize &size
+         ycbcrEncoding_ = EncodingBT2020;
+     else
+         ycbcrEncoding_ = EncodingBT601;
++    fullRange_ = colorSpace.range == libcamera::ColorSpace::Range::Full;
+ 
+     switch (format) {
+     case libcamera::formats::NV12:
+@@ -185,6 +186,11 @@ int Converter::configure(const libcamera::PixelFormat &format, const QSize &size
+     return 0;
+ }
+ 
++bool Converter::isFullRangeNV12() const
++{
++    return format_ == libcamera::formats::NV12 && fullRange_ && ycbcrEncoding_ == EncodingBT601;
++}
++
+ void Converter::convert(const Image *src, size_t size, QImage *dst)
+ {
+ 	switch (formatFamily_) {
+@@ -208,10 +214,34 @@ void Converter::convert(const Image *src, size_t size, QImage *dst)
+ 
+ void Converter::yuv_to_rgb(const int y, const int u, const int v, int *r, int *g, int *b) const
+ {
+-	const int c = y - 16;
+ 	const int d = u - 128;
+ 	const int e = v - 128;
+ 
++    if (fullRange_) {
++        /* Same matrices, luma and chroma on 0-255 */
++        const int l = (y << RGBSHIFT) + 128;
++        switch (ycbcrEncoding_) {
++        case EncodingBT709:
++            *r = CLIP((l + 403 * e) >> RGBSHIFT);
++            *g = CLIP((l - 48 * d - 120 * e) >> RGBSHIFT);
++            *b = CLIP((l + 475 * d) >> RGBSHIFT);
++            break;
++        case EncodingBT2020:
++            *r = CLIP((l + 377 * e) >> RGBSHIFT);
++            *g = CLIP((l - 42 * d - 146 * e) >> RGBSHIFT);
++            *b = CLIP((l + 482 * d) >> RGBSHIFT);
++            break;
++        default:
++            *r = CLIP((l + 359 * e) >> RGBSHIFT);
++            *g = CLIP((l - 88 * d - 183 * e) >> RGBSHIFT);
++            *b = CLIP((l + 454 * d) >> RGBSHIFT);
++            break;
++        }
++        return;
++    }
++
++	const int c = y - 16;
++
+     switch (ycbcrEncoding_) {
+     case EncodingBT709:
+         /* ITU-R BT.709 coefficients */
+diff --git a/src/plasmacamera/converter.h b/src/plasmacamera/converter.h
+index f5f7ee5..1dd1224 100644
+--- a/src/plasmacamera/converter.h
++++ b/src/plasmacamera/converter.h
+@@ -20,6 +20,10 @@ class Converter
+ public:
+     int configure(const libcamera::PixelFormat &format, const QSize &size, unsigned int stride, const libcamera::ColorSpace &colorSpace);
+ 
++    /* NV12, 0-255, BT.601: what the burst fusion takes as is */
++    bool isFullRangeNV12() const;
++    unsigned int stride() const { return stride_; }
++
+     void convert(const Image *src, size_t size, QImage *dst);
+ 
+ private:
+@@ -51,6 +55,7 @@ private:
+ 
+     FormatFamily formatFamily_;
+     YcbcrEncoding ycbcrEncoding_ = EncodingBT601;
++    bool fullRange_ = false; /* 0-255 instead of 16-235 */
+ 
+     /* NV parameters */
+     unsigned int horzSubSample_;
+diff --git a/src/plasmacamera/fusion.cpp b/src/plasmacamera/fusion.cpp
+new file mode 100644
+index 0000000..c886289
+--- /dev/null
++++ b/src/plasmacamera/fusion.cpp
+@@ -0,0 +1,806 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "fusion.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <climits>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <thread>
++
++namespace Fusion
++{
++
++namespace
++{
++
++/* Side of the blocks that move as one */
++constexpr int kTile = 64;
++/* Weight of an image that agrees with the reference */
++constexpr int kFull = 16;
++constexpr int kLumaBins = 16;
++
++using Clock = std::chrono::steady_clock;
++
++int msSince(Clock::time_point t)
++{
++    return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count());
++}
++
++/* Calls f(begin, end) on slices of [0, n) from all the cores */
++template<typename F>
++void parallel(int n, int grain, F f)
++{
++    std::atomic<int> next{0};
++    auto run = [&]() {
++        for (int i; (i = next.fetch_add(grain)) < n;) {
++            f(i, std::min(n, i + grain));
++        }
++    };
++    const int count = std::clamp<int>(std::thread::hardware_concurrency(), 1, 8);
++    std::vector<std::thread> threads;
++    for (int i = 1; i < count; i++) {
++        threads.emplace_back(run);
++    }
++    run();
++    for (auto &t : threads) {
++        t.join();
++    }
++}
++
++struct Plane {
++    int width = 0;
++    int height = 0;
++    std::vector<uint8_t> data;
++    const uint8_t *row(int y) const
++    {
++        return data.data() + static_cast<size_t>(y) * width;
++    }
++};
++
++struct Vec {
++    int x = 0;
++    int y = 0;
++};
++
++/* Mean of blocks of 4x4 */
++Plane reduce4(const uint8_t *src, int width, int height)
++{
++    Plane p;
++    p.width = width / 4;
++    p.height = height / 4;
++    p.data.resize(static_cast<size_t>(p.width) * p.height);
++    parallel(p.height, 16, [&](int a, int b) {
++        for (int y = a; y < b; y++) {
++            const uint8_t *s0 = src + static_cast<size_t>(4 * y) * width;
++            const uint8_t *s1 = s0 + width, *s2 = s1 + width, *s3 = s2 + width;
++            uint8_t *d = p.data.data() + static_cast<size_t>(y) * p.width;
++            for (int x = 0; x < p.width; x++) {
++                int sum = 8;
++                for (int k = 4 * x; k < 4 * x + 4; k++) {
++                    sum += s0[k] + s1[k] + s2[k] + s3[k];
++                }
++                d[x] = static_cast<uint8_t>(sum >> 4);
++            }
++        }
++    });
++    return p;
++}
++
++struct Pyramid {
++    Plane quarter;
++    Plane sixteenth;
++};
++
++Pyramid pyramid(const Frame &f)
++{
++    Pyramid p;
++    p.quarter = reduce4(f.y.data(), f.width, f.height);
++    p.sixteenth = reduce4(p.quarter.data.data(), p.quarter.width, p.quarter.height);
++    return p;
++}
++
++/* Mean absolute difference x 16 of a window of a against b moved by (dx, dy) */
++int distance(const uint8_t *a, const uint8_t *b, int width, int height, int x0, int y0, int w, int h, int dx, int dy, int step)
++{
++    /* Part of the window that stays inside b */
++    const int xa = std::max({x0, -dx, 0}), xb = std::min({x0 + w, width - dx, width});
++    const int ya = std::max({y0, -dy, 0}), yb = std::min({y0 + h, height - dy, height});
++    if (xb - xa < w / 2 || yb - ya < h / 2) {
++        return INT_MAX / 2;
++    }
++    int64_t sum = 0;
++    int rows = 0;
++    const int n = xb - xa;
++    for (int y = ya; y < yb; y += step, rows++) {
++        const uint8_t *p = a + static_cast<size_t>(y) * width + xa;
++        const uint8_t *q = b + static_cast<size_t>(y + dy) * width + xa + dx;
++        int row = 0;
++        for (int i = 0; i < n; i++) {
++            row += std::abs(p[i] - q[i]);
++        }
++        sum += row;
++    }
++    return static_cast<int>(sum * 16 / (static_cast<int64_t>(rows) * n));
++}
++
++/* Motion of every block, in pixels */
++std::vector<Vec> align(const Frame &ref, const Pyramid &refPyr, const Frame &img, const Pyramid &pyr, int tilesX, int tilesY)
++{
++    /* Whole image at 1/16 */
++    const Plane &r16 = refPyr.sixteenth, &i16 = pyr.sixteenth;
++    Vec global;
++    int best = INT_MAX;
++    constexpr int kRange = 8;
++    std::array<int, (2 * kRange + 1) * (2 * kRange + 1)> costs;
++    parallel(static_cast<int>(costs.size()), 17, [&](int a, int b) {
++        for (int k = a; k < b; k++) {
++            const int dx = k % (2 * kRange + 1) - kRange, dy = k / (2 * kRange + 1) - kRange;
++            const int m = kRange;
++            costs[k] = distance(r16.data.data(), i16.data.data(), r16.width, r16.height, m, m, r16.width - 2 * m, r16.height - 2 * m, dx, dy, 1) * 8
++                + std::abs(dx) + std::abs(dy);
++        }
++    });
++    for (size_t k = 0; k < costs.size(); k++) {
++        if (costs[k] < best) {
++            best = costs[k];
++            global = {static_cast<int>(k) % (2 * kRange + 1) - kRange, static_cast<int>(k) / (2 * kRange + 1) - kRange};
++        }
++    }
++
++    /* Blocks at 1/4, window twice as large as the block */
++    const Plane &r4 = refPyr.quarter, &i4 = pyr.quarter;
++    std::vector<Vec> coarse(static_cast<size_t>(tilesX) * tilesY), out(coarse.size());
++    constexpr int kSmall = kTile / 4;
++    parallel(tilesY, 1, [&](int a, int b) {
++        for (int ty = a; ty < b; ty++) {
++            for (int tx = 0; tx < tilesX; tx++) {
++                int c = INT_MAX;
++                for (int dy = -5; dy <= 5; dy++) {
++                    for (int dx = -5; dx <= 5; dx++) {
++                        const Vec v{4 * global.x + dx, 4 * global.y + dy};
++                        const int d = distance(r4.data.data(), i4.data.data(), r4.width, r4.height,
++                                               tx * kSmall - kSmall / 2, ty * kSmall - kSmall / 2, 2 * kSmall, 2 * kSmall, v.x, v.y, 1) * 4
++                            + 2 * (std::abs(dx) + std::abs(dy));
++                        if (d < c) {
++                            c = d;
++                            coarse[static_cast<size_t>(ty) * tilesX + tx] = v;
++                        }
++                    }
++                }
++            }
++        }
++    });
++
++    /* Median of the neighbours, then full resolution */
++    parallel(tilesY, 1, [&](int a, int b) {
++        for (int ty = a; ty < b; ty++) {
++            for (int tx = 0; tx < tilesX; tx++) {
++                std::array<int, 9> xs, ys;
++                int n = 0;
++                for (int j = std::max(0, ty - 1); j <= std::min(tilesY - 1, ty + 1); j++) {
++                    for (int i = std::max(0, tx - 1); i <= std::min(tilesX - 1, tx + 1); i++, n++) {
++                        xs[n] = coarse[static_cast<size_t>(j) * tilesX + i].x;
++                        ys[n] = coarse[static_cast<size_t>(j) * tilesX + i].y;
++                    }
++                }
++                std::nth_element(xs.begin(), xs.begin() + n / 2, xs.begin() + n);
++                std::nth_element(ys.begin(), ys.begin() + n / 2, ys.begin() + n);
++                const Vec starts[2] = {{xs[n / 2], ys[n / 2]}, coarse[static_cast<size_t>(ty) * tilesX + tx]};
++                const int tries = starts[0].x == starts[1].x && starts[0].y == starts[1].y ? 1 : 2;
++
++                Vec v;
++                int c = INT_MAX;
++                for (int t = 0; t < tries; t++) {
++                    for (int dy = -3; dy <= 3; dy++) {
++                        for (int dx = -3; dx <= 3; dx++) {
++                            const Vec w{4 * starts[t].x + dx, 4 * starts[t].y + dy};
++                            const int d = distance(ref.y.data(), img.y.data(), ref.width, ref.height,
++                                                   tx * kTile - kTile / 4, ty * kTile - kTile / 4, kTile * 3 / 2, kTile * 3 / 2, w.x, w.y, 3) * 4
++                                + std::abs(dx) + std::abs(dy) + 8 * t;
++                            if (d < c) {
++                                c = d;
++                                v = w;
++                            }
++                        }
++                    }
++                }
++                out[static_cast<size_t>(ty) * tilesX + tx] = v;
++            }
++        }
++    });
++    return out;
++}
++
++/* Copy n pixels of row y starting at x, the edges being repeated */
++void fetch(const uint8_t *src, int width, int height, int bpp, int x, int y, int n, uint8_t *dst)
++{
++    y = std::clamp(y, 0, height - 1);
++    const uint8_t *row = src + static_cast<size_t>(y) * width * bpp;
++    if (x >= 0 && x + n <= width) {
++        std::memcpy(dst, row + x * bpp, static_cast<size_t>(n) * bpp);
++        return;
++    }
++    for (int i = 0; i < n; i++) {
++        std::memcpy(dst + i * bpp, row + std::clamp(x + i, 0, width - 1) * bpp, bpp);
++    }
++}
++
++/* img moved onto the reference */
++void warp(const Frame &img, const std::vector<Vec> &motion, int tilesX, Frame &out)
++{
++    out.width = img.width;
++    out.height = img.height;
++    out.y.resize(img.y.size());
++    out.uv.resize(img.uv.size());
++    parallel(img.height, 32, [&](int a, int b) {
++        for (int y = a; y < b; y++) {
++            const Vec *row = &motion[static_cast<size_t>(y / kTile) * tilesX];
++            for (int x = 0; x < img.width; x += kTile) {
++                const Vec v = row[x / kTile];
++                fetch(img.y.data(), img.width, img.height, 1, x + v.x, y + v.y, std::min(kTile, img.width - x), &out.y[static_cast<size_t>(y) * img.width + x]);
++            }
++            if (y % 2) {
++                continue;
++            }
++            for (int x = 0; x < img.width; x += kTile) {
++                const Vec v = row[x / kTile];
++                fetch(img.uv.data(), img.width / 2, img.height / 2, 2, x / 2 + (v.x >> 1), y / 2 + (v.y >> 1), std::min(kTile, img.width - x) / 2,
++                      &out.uv[static_cast<size_t>(y / 2) * img.width + x]);
++            }
++        }
++    });
++}
++
++/* Difference of two planes averaged over 5x5, for the rows a to b; out(y, line) */
++template<typename F>
++void smoothDifference(const Frame &ref, const Frame &img, int a, int b, F out)
++{
++    const int w = ref.width, h = ref.height;
++    std::vector<int16_t> column(w + 5), line(w);
++    auto add = [&](int y, int sign) {
++        y = std::clamp(y, 0, h - 1);
++        const uint8_t *p = &ref.y[static_cast<size_t>(y) * w], *q = &img.y[static_cast<size_t>(y) * w];
++        int16_t *c = column.data() + 2;
++        if (sign > 0) {
++            for (int x = 0; x < w; x++) {
++                c[x] = static_cast<int16_t>(c[x] + p[x] - q[x]);
++            }
++        } else {
++            for (int x = 0; x < w; x++) {
++                c[x] = static_cast<int16_t>(c[x] - p[x] + q[x]);
++            }
++        }
++    };
++    for (int y = a - 2; y <= a + 2; y++) {
++        add(y, 1);
++    }
++    for (int y = a; y < b; y++) {
++        int16_t *c = column.data();
++        c[0] = c[1] = c[2];
++        c[w + 2] = c[w + 3] = c[w + 1];
++        for (int x = 0; x < w; x++) {
++            line[x] = static_cast<int16_t>(c[x] + c[x + 1] + c[x + 2] + c[x + 3] + c[x + 4]);
++        }
++        out(y, line.data());
++        add(y + 3, 1);
++        add(y - 2, -1);
++    }
++}
++
++/* Usual size of the 5x5 difference (sum, not mean) between two images, by luma */
++std::array<float, 256> noiseTable(const Frame &ref, const Frame &img, float *mid)
++{
++    const int w = ref.width, h = ref.height;
++    std::array<std::array<uint32_t, 512>, kLumaBins> histogram{};
++    for (int y = 16; y < h - 16; y += 24) {
++        smoothDifference(ref, img, y, y + 1, [&](int, const int16_t *line) {
++            const uint8_t *p = &ref.y[static_cast<size_t>(y) * w];
++            for (int x = 16; x < w - 16; x += 3) {
++                histogram[p[x] * kLumaBins / 256][std::min(std::abs(line[x]), 511)]++;
++            }
++        });
++    }
++    std::array<float, kLumaBins> sigma;
++    float last = 0;
++    uint32_t most = 0;
++    for (int b = 0; b < kLumaBins; b++) {
++        uint32_t total = 0, seen = 0;
++        for (uint32_t n : histogram[b]) {
++            total += n;
++        }
++        sigma[b] = -1;
++        if (total < 500) {
++            continue;
++        }
++        for (int d = 0; d < 512; d++) {
++            seen += histogram[b][d];
++            if (seen * 2 >= total) {
++                sigma[b] = std::clamp((d + 0.5f) / 0.6745f, 12.0f, 150.0f);
++                break;
++            }
++        }
++        if (total > most) {
++            most = total;
++            *mid = sigma[b];
++        }
++    }
++    for (int b = 0; b < kLumaBins; b++) {
++        if (sigma[b] >= 0) {
++            last = sigma[b];
++            break;
++        }
++    }
++    for (float &s : sigma) {
++        s = s < 0 ? last : s;
++        last = s;
++    }
++    std::array<float, 256> table;
++    for (int v = 0; v < 256; v++) {
++        const float p = std::clamp((v + 0.5f) * kLumaBins / 256 - 0.5f, 0.0f, kLumaBins - 1.0f);
++        const int i = std::min(static_cast<int>(p), kLumaBins - 2);
++        table[v] = sigma[i] + (sigma[i + 1] - sigma[i]) * (p - i);
++    }
++    return table;
++}
++
++/* Edge-preserving smoothing (guided filter) of a small image in 0..1 */
++std::vector<float> guided(const std::vector<float> &src, int w, int h, int radius, float eps)
++{
++    auto box = [&](const std::vector<float> &in) {
++        std::vector<float> tmp(in.size()), out(in.size());
++        for (int y = 0; y < h; y++) {
++            const float *s = &in[static_cast<size_t>(y) * w];
++            double sum = 0;
++            for (int x = -radius; x <= radius; x++) {
++                sum += s[std::clamp(x, 0, w - 1)];
++            }
++            for (int x = 0; x < w; x++) {
++                tmp[static_cast<size_t>(y) * w + x] = static_cast<float>(sum / (2 * radius + 1));
++                sum += s[std::min(x + radius + 1, w - 1)] - s[std::max(x - radius, 0)];
++            }
++        }
++        std::vector<double> sum(w, 0.0);
++        for (int y = -radius; y <= radius; y++) {
++            const float *s = &tmp[static_cast<size_t>(std::clamp(y, 0, h - 1)) * w];
++            for (int x = 0; x < w; x++) {
++                sum[x] += s[x];
++            }
++        }
++        for (int y = 0; y < h; y++) {
++            const float *in1 = &tmp[static_cast<size_t>(std::min(y + radius + 1, h - 1)) * w];
++            const float *out1 = &tmp[static_cast<size_t>(std::max(y - radius, 0)) * w];
++            for (int x = 0; x < w; x++) {
++                out[static_cast<size_t>(y) * w + x] = static_cast<float>(sum[x] / (2 * radius + 1));
++                sum[x] += in1[x] - out1[x];
++            }
++        }
++        return out;
++    };
++    std::vector<float> square(src.size());
++    for (size_t i = 0; i < src.size(); i++) {
++        square[i] = src[i] * src[i];
++    }
++    const std::vector<float> mean = box(src), mean2 = box(square);
++    std::vector<float> a(src.size()), b(src.size());
++    for (size_t i = 0; i < src.size(); i++) {
++        const float var = std::max(0.0f, mean2[i] - mean[i] * mean[i]);
++        a[i] = var / (var + eps);
++        b[i] = mean[i] * (1 - a[i]);
++    }
++    a = box(a);
++    b = box(b);
++    for (size_t i = 0; i < src.size(); i++) {
++        a[i] = a[i] * src[i] + b[i];
++    }
++    return a;
++}
++
++/* Tone curve on 0..1, slope k at 0, 1 stays at 1 */
++float curve(float x, float k)
++{
++    return x * k / (1 + (k - 1) * x);
++}
++
++} // namespace
++
++Frame fromNV12(const uint8_t *y, size_t yStride, const uint8_t *uv, size_t uvStride, int width, int height)
++{
++    Frame f;
++    f.width = width & ~1;
++    f.height = height & ~1;
++    f.y.resize(static_cast<size_t>(f.width) * f.height);
++    f.uv.resize(f.y.size() / 2);
++    parallel(f.height, 64, [&](int a, int b) {
++        for (int i = a; i < b; i++) {
++            std::memcpy(&f.y[static_cast<size_t>(i) * f.width], y + i * yStride, f.width);
++            if (i % 2 == 0) {
++                std::memcpy(&f.uv[static_cast<size_t>(i / 2) * f.width], uv + i / 2 * uvStride, f.width);
++            }
++        }
++    });
++    return f;
++}
++
++Frame fromRGB32(const uint8_t *rgb, size_t stride, int width, int height, int r, int b)
++{
++    Frame f;
++    f.width = width & ~1;
++    f.height = height & ~1;
++    f.y.resize(static_cast<size_t>(f.width) * f.height);
++    f.uv.resize(f.y.size() / 2);
++    parallel(f.height / 2, 32, [&](int from, int to) {
++        for (int j = from; j < to; j++) {
++            for (int k = 0; k < 2; k++) {
++                const uint8_t *s = rgb + (2 * j + k) * stride;
++                uint8_t *d = &f.y[static_cast<size_t>(2 * j + k) * f.width];
++                for (int x = 0; x < f.width; x++) {
++                    d[x] = static_cast<uint8_t>((77 * s[4 * x + r] + 150 * s[4 * x + 1] + 29 * s[4 * x + b] + 128) >> 8);
++                }
++            }
++            const uint8_t *s0 = rgb + static_cast<size_t>(2 * j) * stride, *s1 = s0 + stride;
++            uint8_t *d = &f.uv[static_cast<size_t>(j) * f.width];
++            for (int x = 0; x < f.width; x += 2) {
++                const int p = 4 * x, q = p + 4;
++                const int cr = s0[p + r] + s0[q + r] + s1[p + r] + s1[q + r];
++                const int cg = s0[p + 1] + s0[q + 1] + s1[p + 1] + s1[q + 1];
++                const int cb = s0[p + b] + s0[q + b] + s1[p + b] + s1[q + b];
++                d[x] = static_cast<uint8_t>(std::clamp((-43 * cr - 85 * cg + 128 * cb + 131584) >> 10, 0, 255));
++                d[x + 1] = static_cast<uint8_t>(std::clamp((128 * cr - 107 * cg - 21 * cb + 131584) >> 10, 0, 255));
++            }
++        }
++    });
++    return f;
++}
++
++float meanLuma(const uint8_t *y, size_t stride, int width, int height, int step)
++{
++    uint64_t sum = 0, n = 0;
++    for (int j = 0; j < height; j += step) {
++        for (int i = 0; i < width; i += step, n++) {
++            sum += y[j * stride + i];
++        }
++    }
++    return n ? static_cast<float>(sum) / n : 0;
++}
++
++Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, const Options &options)
++{
++    Stats stats;
++    if (frames.empty()) {
++        return stats;
++    }
++    const int w = frames[0].width, h = frames[0].height, cw = w / 2, ch = h / 2;
++    const int tilesX = (w + kTile - 1) / kTile, tilesY = (h + kTile - 1) / kTile;
++
++    std::vector<Pyramid> pyramids;
++    for (const Frame &f : frames) {
++        pyramids.push_back(pyramid(f));
++    }
++
++    /* Reference: the sharpest of the first three (hand shake) */
++    double sharpest = -1;
++    for (size_t k = 0; k < std::min<size_t>(3, frames.size()); k++) {
++        const Plane &p = pyramids[k].quarter;
++        double g = 0;
++        for (int y = 1; y < p.height; y += 2) {
++            const uint8_t *r = p.row(y), *u = p.row(y - 1);
++            int64_t row = 0;
++            for (int x = 1; x < p.width; x++) {
++                const int gx = r[x] - r[x - 1], gy = r[x] - u[x];
++                row += gx * gx + gy * gy;
++            }
++            g += row;
++        }
++        if (g > sharpest * 1.02) {
++            sharpest = g;
++            stats.reference = static_cast<int>(k);
++        }
++    }
++    const Frame &ref = frames[stats.reference];
++    stats.mean = meanLuma(ref.y.data(), w, w, h, 4);
++
++    std::vector<uint16_t> sumY(ref.y.size()), sumUV(ref.uv.size()), countUV(ref.uv.size() / 2);
++    std::vector<uint8_t> count(ref.y.size(), kFull);
++    parallel(h, 64, [&](int a, int b) {
++        for (size_t i = static_cast<size_t>(a) * w; i < static_cast<size_t>(b) * w; i++) {
++            sumY[i] = ref.y[i] * kFull;
++        }
++        for (size_t i = static_cast<size_t>(a / 2) * w; i < static_cast<size_t>(b / 2) * w; i++) {
++            sumUV[i] = ref.uv[i] * kFull;
++        }
++        for (size_t i = static_cast<size_t>(a / 2) * cw; i < static_cast<size_t>(b / 2) * cw; i++) {
++            countUV[i] = kFull;
++        }
++    });
++
++    std::array<float, 256> sigma;
++    sigma.fill(25);
++    float middle = 25;
++    bool measured = false;
++    Frame moved;
++    stats.frames = 1;
++    for (size_t k = 0; k < frames.size() && stats.frames < 15; k++) {
++        if (static_cast<int>(k) == stats.reference || frames[k].width != w || frames[k].height != h) {
++            continue;
++        }
++        auto t = Clock::now();
++        const std::vector<Vec> motion = align(ref, pyramids[stats.reference], frames[k], pyramids[k], tilesX, tilesY);
++        stats.msAlign += msSince(t);
++
++        t = Clock::now();
++        warp(frames[k], motion, tilesX, moved);
++        if (!measured) {
++            sigma = noiseTable(ref, moved, &middle);
++            measured = true;
++        }
++
++        /* Full weight up to 2 sigma, none beyond 4 (sums over 5x5) */
++        std::array<int16_t, 256> scale;
++        for (int v = 0; v < 256; v++) {
++            scale[v] = static_cast<int16_t>(std::lround(256 * kFull / (2 * sigma[v])));
++        }
++
++        /*
++         * Same test on the means of 4x4, the worst of the neighbours: the
++         * 5x5 difference goes through zero on the contours of what moved,
++         * which would leave a ghost of them.
++         */
++        const Plane &r4 = pyramids[stats.reference].quarter;
++        const Plane m4 = reduce4(moved.y.data(), w, h);
++        std::vector<uint8_t> still(m4.data.size());
++        parallel(m4.height, 16, [&](int a, int b) {
++            std::vector<uint8_t> worst(m4.width);
++            for (int y = a; y < b; y++) {
++                std::fill(worst.begin(), worst.end(), 0);
++                for (int j = -1; j <= 1; j++) {
++                    const uint8_t *p = r4.row(std::clamp(y + j, 0, m4.height - 1)), *q = m4.row(std::clamp(y + j, 0, m4.height - 1));
++                    for (int i = -1; i <= 1; i++) {
++                        for (int x = 1; x < m4.width - 1; x++) {
++                            worst[x] = std::max(worst[x], static_cast<uint8_t>(std::abs(p[x + i] - q[x + i])));
++                        }
++                    }
++                }
++                const uint8_t *p = r4.row(y);
++                uint8_t *d = &still[static_cast<size_t>(y) * m4.width];
++                for (int x = 0; x < m4.width; x++) {
++                    /* Full weight up to 3 sigma, none beyond 5 */
++                    const float unit = std::max(sigma[p[x]] / 20, 0.8f);
++                    d[x] = static_cast<uint8_t>(std::lround(kFull * std::clamp((5 * unit - worst[x]) / (2 * unit), 0.0f, 1.0f)));
++                }
++            }
++        });
++
++        parallel((h + 63) / 64, 1, [&](int a, int b) {
++            std::vector<int16_t> slope(w);
++            std::vector<uint8_t> limit(w);
++            std::vector<uint8_t> weights(static_cast<size_t>(w) * 2);
++            const int from = a * 64, to = std::min(h, b * 64);
++            smoothDifference(ref, moved, from, to, [&](int y, const int16_t *line) {
++                const size_t o = static_cast<size_t>(y) * w;
++                const uint8_t *p = &ref.y[o], *q = &moved.y[o];
++                uint8_t *weight = &weights[static_cast<size_t>(y % 2) * w];
++                for (int x = 0; x < w; x++) {
++                    slope[x] = scale[p[x]];
++                }
++                const uint8_t *sr = &still[static_cast<size_t>(std::min(y / 4, m4.height - 1)) * m4.width];
++                for (int x = 0; x < w; x++) {
++                    limit[x] = sr[std::min(x / 4, m4.width - 1)];
++                }
++                uint16_t *s = &sumY[o];
++                uint8_t *c = &count[o];
++                for (int x = 0; x < w; x++) {
++                    const int d = 2 * kFull - ((std::abs(static_cast<int>(line[x])) * slope[x]) >> 8);
++                    weight[x] = static_cast<uint8_t>(std::min(std::max(d, 0), static_cast<int>(limit[x])));
++                }
++                for (int x = 0; x < w; x++) {
++                    s[x] = static_cast<uint16_t>(s[x] + weight[x] * q[x]);
++                    c[x] = static_cast<uint8_t>(c[x] + weight[x]);
++                }
++                if (y % 2 == 0) {
++                    return;
++                }
++                const size_t oc = static_cast<size_t>(y / 2) * w;
++                const uint8_t *w0 = &weights[0], *w1 = &weights[w];
++                uint16_t *su = &sumUV[oc], *cu = &countUV[oc / 2];
++                const uint8_t *mu = &moved.uv[oc], *ru = &ref.uv[oc];
++                for (int x = 0; x < cw; x++) {
++                    int m = (w0[2 * x] + w0[2 * x + 1] + w1[2 * x] + w1[2 * x + 1]) >> 2;
++                    /* A change of colour at the same luma is a motion too */
++                    const int dc = std::abs(mu[2 * x] - ru[2 * x]) + std::abs(mu[2 * x + 1] - ru[2 * x + 1]);
++                    m = dc > 40 ? 0 : m;
++                    su[2 * x] = static_cast<uint16_t>(su[2 * x] + m * mu[2 * x]);
++                    su[2 * x + 1] = static_cast<uint16_t>(su[2 * x + 1] + m * mu[2 * x + 1]);
++                    cu[x] = static_cast<uint16_t>(cu[x] + m);
++                }
++            });
++        });
++        stats.msMerge += msSince(t);
++        stats.frames++;
++    }
++    /* Difference of two images, sum of 25 pixels: rough, the noise is correlated */
++    stats.noise = middle / (5 * std::sqrt(2.0f));
++    {
++        uint64_t total = 0, n = 0;
++        for (size_t i = 0; i < count.size(); i += 97, n++) {
++            total += count[i];
++        }
++        stats.used = static_cast<float>(total) / n / kFull;
++    }
++
++    auto t = Clock::now();
++
++    /* Base layer at 1/8, and its curve */
++    const int bw = w / 8, bh = h / 8;
++    std::vector<float> base(static_cast<size_t>(bw) * bh);
++    parallel(bh, 8, [&](int a, int b) {
++        for (int y = a; y < b; y++) {
++            for (int x = 0; x < bw; x++) {
++                float sum = 0;
++                for (int j = 0; j < 8; j++) {
++                    const size_t o = static_cast<size_t>(8 * y + j) * w + 8 * x;
++                    for (int i = 0; i < 8; i++) {
++                        sum += static_cast<float>(sumY[o + i]) / count[o + i];
++                    }
++                }
++                base[static_cast<size_t>(y) * bw + x] = sum / (64 * 255);
++            }
++        }
++    });
++
++    /*
++     * Black point: without light the noise alone gives a dark grey, which must
++     * not be lifted with the shadows.
++     */
++    float black = 0;
++    if (options.tone) {
++        std::vector<float> sorted;
++        for (size_t i = 0; i < base.size(); i += 5) {
++            sorted.push_back(base[i]);
++        }
++        std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 100, sorted.end());
++        black = 0.7f * std::min(sorted[sorted.size() / 100], 0.15f);
++        for (float &v : base) {
++            v = std::max(0.0f, (v - black) / (1 - black));
++        }
++    }
++    const float black255 = 255 * black, stretch = 1 / (1 - black);
++
++    double mean = 0;
++    for (float v : base) {
++        mean += v;
++    }
++    mean /= std::max<size_t>(base.size(), 1);
++    const float target = static_cast<float>(mean + 0.6 * std::max(0.0, 0.42 - mean));
++    const float most = 1 + 0.55f * std::sqrt(std::max(stats.used, 1.0f));
++    float k = 1;
++    for (; options.tone && k < most; k += 0.05f) {
++        double m = 0;
++        for (size_t i = 0; i < base.size(); i += 7) {
++            m += curve(base[i], k);
++        }
++        if (m * 7 / base.size() >= target) {
++            break;
++        }
++    }
++    stats.lift = k;
++    std::vector<float> gain = guided(base, bw, bh, std::max(4, bw / 32), 0.004f);
++    for (float &v : gain) {
++        v = std::clamp(v, 0.004f, 1.0f);
++        v = curve(v, k) / v;
++    }
++
++    /* Chroma: average with the close neighbours only, the eye does not miss it */
++    std::vector<uint8_t> chroma(sumUV.size()), smooth(sumUV.size());
++    parallel(ch, 32, [&](int a, int b) {
++        for (int y = a; y < b; y++) {
++            const size_t o = static_cast<size_t>(y) * w;
++            for (int x = 0; x < cw; x++) {
++                const int c = countUV[o / 2 + x];
++                chroma[o + 2 * x] = static_cast<uint8_t>((sumUV[o + 2 * x] + c / 2) / c);
++                chroma[o + 2 * x + 1] = static_cast<uint8_t>((sumUV[o + 2 * x + 1] + c / 2) / c);
++            }
++        }
++    });
++    const int near = std::clamp(static_cast<int>(std::lround(1.5f * stats.noise)), 2, 10);
++    parallel(ch, 16, [&](int a, int b) {
++        std::vector<int16_t> su(cw), sv(cw), sn(cw);
++        for (int y = a; y < b; y++) {
++            std::fill(su.begin(), su.end(), 0);
++            std::fill(sv.begin(), sv.end(), 0);
++            std::fill(sn.begin(), sn.end(), 0);
++            const uint8_t *c = &chroma[static_cast<size_t>(y) * w];
++            for (int j = -2; j <= 2; j++) {
++                const uint8_t *n = &chroma[static_cast<size_t>(std::clamp(y + j, 0, ch - 1)) * w];
++                for (int i = -2; i <= 2; i++) {
++                    for (int x = 2; x < cw - 2; x++) {
++                        const int u = n[2 * (x + i)], v = n[2 * (x + i) + 1];
++                        const int16_t ok = (std::abs(u - c[2 * x]) + std::abs(v - c[2 * x + 1])) <= 2 * near;
++                        su[x] = static_cast<int16_t>(su[x] + ok * u);
++                        sv[x] = static_cast<int16_t>(sv[x] + ok * v);
++                        sn[x] = static_cast<int16_t>(sn[x] + ok);
++                    }
++                }
++            }
++            uint8_t *d = &smooth[static_cast<size_t>(y) * w];
++            for (int x = 0; x < cw; x++) {
++                if (sn[x] == 0) {
++                    d[2 * x] = c[2 * x];
++                    d[2 * x + 1] = c[2 * x + 1];
++                } else {
++                    d[2 * x] = static_cast<uint8_t>((su[x] + sn[x] / 2) / sn[x]);
++                    d[2 * x + 1] = static_cast<uint8_t>((sv[x] + sn[x] / 2) / sn[x]);
++                }
++            }
++        }
++    });
++
++    /* Sharpening, not of what is left of the noise; tone; RGB */
++    const float core = stats.noise / std::sqrt(std::max(stats.used, 1.0f));
++    parallel(h, 32, [&](int a, int b) {
++        std::vector<float> rows[3], out(w), ratio(w), fixed(w);
++        for (auto &r : rows) {
++            r.resize(w);
++        }
++        auto load = [&](int y) {
++            const int c = std::clamp(y, 0, h - 1);
++            const size_t o = static_cast<size_t>(c) * w;
++            float *r = rows[(y + 3) % 3].data();
++            for (int x = 0; x < w; x++) {
++                r[x] = static_cast<float>(sumY[o + x]) / count[o + x];
++            }
++        };
++        load(a - 1);
++        load(a);
++        for (int y = a; y < b; y++) {
++            load(y + 1);
++            const float *u = rows[(y + 2) % 3].data(), *m = rows[(y + 3) % 3].data(), *l = rows[(y + 4) % 3].data();
++            out[0] = m[0];
++            out[w - 1] = m[w - 1];
++            for (int x = 1; x < w - 1; x++) {
++                /* A pixel alone above or below its neighbours: hot or dead */
++                const float high = std::max({u[x - 1], u[x], u[x + 1], m[x - 1], m[x + 1], l[x - 1], l[x], l[x + 1]}) + 2 * core;
++                const float low = std::min({u[x - 1], u[x], u[x + 1], m[x - 1], m[x + 1], l[x - 1], l[x], l[x + 1]}) - 2 * core;
++                fixed[x] = std::min(std::max(m[x], low), high);
++            }
++            for (int x = 1; x < w - 1; x++) {
++                const float blur = (u[x - 1] + 2 * u[x] + u[x + 1] + 2 * m[x - 1] + 4 * m[x] + 2 * m[x + 1] + l[x - 1] + 2 * l[x] + l[x + 1]) / 16;
++                const float d = fixed[x] - blur;
++                const float s = std::max(std::abs(d) - core, 0.0f);
++                out[x] = fixed[x] + options.sharpen * (d < 0 ? -s : s);
++            }
++
++            const float py = std::clamp((y + 0.5f) / 8 - 0.5f, 0.0f, bh - 1.001f);
++            const int iy = static_cast<int>(py);
++            const float fy = py - iy;
++            const float *g0 = &gain[static_cast<size_t>(iy) * bw], *g1 = &gain[static_cast<size_t>(std::min(iy + 1, bh - 1)) * bw];
++            for (int x = 0; x < w; x++) {
++                const float px = std::min(std::max((x + 0.5f) / 8 - 0.5f, 0.0f), bw - 1.001f);
++                const int ix = static_cast<int>(px);
++                const float fx = px - ix;
++                const float top = g0[ix] + (g0[ix + 1] - g0[ix]) * fx, bottom = g1[ix] + (g1[ix + 1] - g1[ix]) * fx;
++                ratio[x] = top + (bottom - top) * fy;
++            }
++
++            const uint8_t *c = &smooth[static_cast<size_t>(y / 2) * w];
++            uint8_t *d = dst + y * dstStride;
++            for (int x = 0; x < w; x++) {
++                const float r = ratio[x], s = 1 + (r - 1) * 0.8f;
++                const float cb = (c[x & ~1] - 128) * s, cr = (c[x | 1] - 128) * s, l1 = (out[x] - black255) * stretch * r + 0.5f;
++                d[4 * x] = static_cast<uint8_t>(std::min(std::max(l1 + 1.772f * cb, 0.0f), 255.0f));
++                d[4 * x + 1] = static_cast<uint8_t>(std::min(std::max(l1 - 0.344f * cb - 0.714f * cr, 0.0f), 255.0f));
++                d[4 * x + 2] = static_cast<uint8_t>(std::min(std::max(l1 + 1.402f * cr, 0.0f), 255.0f));
++                d[4 * x + 3] = 255;
++            }
++        }
++    });
++    stats.msTone = msSince(t);
++    return stats;
++}
++
++}
+diff --git a/src/plasmacamera/fusion.h b/src/plasmacamera/fusion.h
+new file mode 100644
+index 0000000..f4c0151
+--- /dev/null
++++ b/src/plasmacamera/fusion.h
+@@ -0,0 +1,56 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++/*
++ * Burst fusion (diting): several images of the same scene are aligned block by
++ * block on a reference one and averaged, pixels that moved being left out. The
++ * noise goes down with the number of images, which leaves room to lift the
++ * shadows of a dark scene.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace Fusion
++{
++
++/* NV12, full range BT.601, without padding, even dimensions */
++struct Frame {
++    int width = 0;
++    int height = 0;
++    std::vector<uint8_t> y;
++    std::vector<uint8_t> uv;
++};
++
++struct Options {
++    bool tone = true; /* lift the shadows */
++    float sharpen = 0.6f;
++};
++
++struct Stats {
++    int frames = 0; /* images used */
++    int reference = 0; /* index of the reference */
++    float mean = 0; /* mean luma of the reference */
++    float noise = 0; /* noise of one image, in levels, mid-tones */
++    float used = 0; /* mean number of images averaged per pixel */
++    float lift = 1; /* slope of the tone curve in the shadows */
++    int msAlign = 0;
++    int msMerge = 0;
++    int msTone = 0;
++};
++
++Frame fromNV12(const uint8_t *y, size_t yStride, const uint8_t *uv, size_t uvStride, int width, int height);
++
++/* 4 bytes per pixel, r and b being the positions of red and blue (green is 1) */
++Frame fromRGB32(const uint8_t *rgb, size_t stride, int width, int height, int r, int b);
++
++/* Mean luma, on a grid */
++float meanLuma(const uint8_t *y, size_t stride, int width, int height, int step = 1);
++
++/* Fuse the images (at least one) into dst, bytes B G R X */
++Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, const Options &options = Options());
++
++}
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 95561bf..48e86e5 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -3,6 +3,9 @@
+ 
+ #include "worker.h"
+ 
++#include "camerasettings.h"
++
++#include <algorithm>
+ #include <cmath>
+ 
+ static const QMap<libcamera::PixelFormat, QImage::Format> NATIVE_FORMATS{
+@@ -25,9 +28,27 @@ static const QMap<libcamera::PixelFormat, QImage::Format> NATIVE_FORMATS{
+ static constexpr unsigned int kViewfinderMaxWidth = 2048;
+ static constexpr int kStillFrames = 3;
+ 
++/*
++ * Burst: starts when the brightness is stable (the still configuration can
++ * expose longer than the viewfinder), at the latest at frame kSettleFrames.
++ * The darker the scene, the more images.
++ */
++static constexpr int kSettleFrames = 14;
++
++static int burstLength(float mean)
++{
++    return mean < 45 ? 15 : mean < 90 ? 8 : 4;
++}
++
+ Worker::Worker() = default;
+ 
+-Worker::~Worker() = default;
++Worker::~Worker()
++{
++    if (m_fusionThread) {
++        m_fusionThread->wait();
++        delete m_fusionThread;
++    }
++}
+ 
+ void Worker::init()
+ {
+@@ -100,6 +121,10 @@ void Worker::capture()
+ {
+     m_stillCaptureFrames.clear();
+     m_stillFrame = 0;
++    m_burst = CameraSettings::self()->burstFusion();
++    m_burstLength = 0;
++    m_burstMean = -1;
++    m_burstFrames.clear();
+ 
+     if (m_state != State::Running) {
+         return;
+@@ -230,6 +255,10 @@ void Worker::requestComplete(libcamera::Request *request)
+ 
+ void Worker::processRequestDataAndEmit()
+ {
++    if (m_burst && m_stillConfig && m_mode == CaptureMode::StillImage && collectBurst()) {
++        return;
++    }
++
+     // Populates m_image
+     processRequestData();
+ 
+@@ -268,6 +297,82 @@ void Worker::processRequestDataAndEmit()
+     Q_EMIT viewFinderFrame(std::move(m_image));
+ }
+ 
++bool Worker::collectBurst()
++{
++    const bool nv12 = !getNativeFormats().contains(m_format) && m_converter.isFullRangeNV12();
++    const bool rgb = m_format == libcamera::formats::ABGR8888 || m_format == libcamera::formats::XBGR8888;
++    if (!nv12 && !rgb) {
++        m_burst = false;
++        return false;
++    }
++
++    libcamera::Request *request;
++    {
++        const QMutexLocker lock(&m_doneMutex);
++        if (m_doneQueue.isEmpty()) {
++            return true;
++        }
++        request = m_doneQueue.dequeue();
++    }
++
++    if (request->buffers().count(m_stream)) {
++        libcamera::FrameBuffer *buffer = request->buffers().at(m_stream);
++        Image *image = m_mappedBuffers[buffer].get();
++        const uint8_t *data = image->data(0).data();
++        const int width = m_size.width(), height = m_size.height();
++        const size_t stride = nv12 ? m_converter.stride() : buffer->metadata().planes()[0].bytesused / height;
++
++        m_stillFrame++;
++        if (!m_burstLength) {
++            // On the green for the RGB formats, close enough
++            const float mean = nv12 ? Fusion::meanLuma(data, stride, width, height, 32)
++                                    : Fusion::meanLuma(data + 1, stride, (width - 1) * 4, height, 32);
++            const bool stable = m_burstMean >= 0 && std::abs(mean - m_burstMean) <= 0.5f + 0.02f * mean;
++            if ((m_stillFrame > kStillFrames + 1 && stable) || m_stillFrame >= kSettleFrames) {
++                m_burstLength = burstLength(mean);
++            }
++            m_burstMean = mean;
++        }
++        if (m_burstLength) {
++            m_burstFrames.push_back(nv12 ? Fusion::fromNV12(data, stride, image->data(1).data(), stride, width, height)
++                                         : Fusion::fromRGB32(data, stride, width, height, 0, 2));
++        }
++    }
++
++    {
++        const QMutexLocker lock(&m_freeMutex);
++        m_freeQueue.enqueue(request);
++    }
++
++    if (m_burstLength && static_cast<int>(m_burstFrames.size()) >= m_burstLength) {
++        setMode(CaptureMode::None);
++        fuseBurst();
++        QMetaObject::invokeMethod(this, [this]() {
++            switchConfiguration(false);
++        }, Qt::QueuedConnection);
++    }
++    return true;
++}
++
++void Worker::fuseBurst()
++{
++    if (m_fusionThread) {
++        m_fusionThread->wait();
++        delete m_fusionThread;
++    }
++    m_fusionThread = QThread::create([this, frames = std::move(m_burstFrames)]() {
++        QImage image(frames[0].width, frames[0].height, QImage::Format_RGB32);
++        const Fusion::Stats s = Fusion::merge(frames, image.bits(), image.bytesPerLine());
++        qInfo().nospace() << "Burst fusion: " << s.frames << " images, " << s.used << " used per pixel, mean " << s.mean << ", noise " << s.noise
++                          << ", shadows x" << s.lift << ", " << s.msAlign << " + " << s.msMerge << " + " << s.msTone << " ms";
++        QQueue<QImage> result;
++        result.enqueue(std::move(image));
++        Q_EMIT stillCaptureFrames(result);
++    });
++    m_burstFrames.clear();
++    m_fusionThread->start();
++}
++
+ void Worker::processRequestData()
+ {
+     libcamera::Request *request;
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index 4f15a1d..7ef1742 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -17,6 +17,7 @@
+ #include <libcamera/framebuffer.h>
+ 
+ #include "converter.h"
++#include "fusion.h"
+ #include "image.h"
+ #include "settings.h"
+ 
+@@ -121,6 +122,8 @@ private:
+     int createRequests();
+ 
+     void requestComplete(libcamera::Request *request);
++    bool collectBurst(); // true when the frame was for the burst of a photo
++    void fuseBurst();
+     void processRequestData(); // convert buffers to QImage stored at m_image
+ 
+     bool m_error = false;
+@@ -147,6 +150,13 @@ private:
+     bool m_stillConfig = false; // camera configured for the StillCapture role
+     int m_stillFrame = 0;
+ 
++    // Burst of a photo, fused in m_fusionThread
++    bool m_burst = false;
++    int m_burstLength = 0; // 0 until the exposure has settled
++    float m_burstMean = -1;
++    std::vector<Fusion::Frame> m_burstFrames;
++    QThread *m_fusionThread = nullptr;
++
+     libcamera::Stream *m_stream{};
+     libcamera::FrameBufferAllocator *m_allocator{};
+     std::map<libcamera::FrameBuffer *, std::unique_ptr<Image>> m_mappedBuffers;
+diff --git a/src/plasmacameramanager.cpp b/src/plasmacameramanager.cpp
+index 3ae9705..425bade 100644
+--- a/src/plasmacameramanager.cpp
++++ b/src/plasmacameramanager.cpp
+@@ -241,6 +241,21 @@ void PlasmaCameraManager::setOutputPath(const OutputPath outputPath)
+     }
+ }
+ 
++bool PlasmaCameraManager::burstFusion() const
++{
++    return CameraSettings::self()->burstFusion();
++}
++
++void PlasmaCameraManager::setBurstFusion(bool enabled)
++{
++    if (enabled == burstFusion()) {
++        return;
++    }
++    CameraSettings::self()->setBurstFusion(enabled);
++    CameraSettings::self()->save();
++    Q_EMIT burstFusionChanged();
++}
++
+ void PlasmaCameraManager::setQuality(const Quality quality)
+ {
+     if (m_quality != quality) {
+diff --git a/src/plasmacameramanager.h b/src/plasmacameramanager.h
+index c890c17..90497d3 100644
+--- a/src/plasmacameramanager.h
++++ b/src/plasmacameramanager.h
+@@ -22,6 +22,7 @@ class PlasmaCameraManager : public QObject
+ {
+     Q_OBJECT
+     // error handling
++    Q_PROPERTY(bool burstFusion READ burstFusion WRITE setBurstFusion NOTIFY burstFusionChanged)
+     Q_PROPERTY(Error error READ error NOTIFY errorChanged)
+     Q_PROPERTY(QString errorString READ errorString NOTIFY errorChanged)
+ 
+@@ -111,6 +112,9 @@ public:
+     };
+     Q_ENUM(OutputPath)
+ 
++    bool burstFusion() const;
++    void setBurstFusion(bool enabled);
++
+     Error error() const;
+     QString errorString() const;
+ 
+@@ -158,6 +162,7 @@ Q_SIGNALS:
+ 
+     void fileFormatChanged();
+     void filenamePatternChanged();
++    void burstFusionChanged();
+     void outputPathChanged();
+     void qualityChanged();
+ 
+-- 
+2.43.0
+

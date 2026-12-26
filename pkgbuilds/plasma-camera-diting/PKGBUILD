@@ -5,7 +5,7 @@
 pkgname=plasma-camera-diting
 _tag=v26.08.2
 pkgver=26.08.2
-pkgrel=6
+pkgrel=7
 pkgdesc="Appareil photo de Plasma Mobile, aperçu réduit et photos en pleine résolution (Xiaomi diting)"
 arch=(aarch64)
 url="https://invent.kde.org/plasma-mobile/plasma-camera"
@@ -19,8 +19,9 @@ source=("plasma-camera::git+https://github.com/KDE/plasma-camera.git#tag=${_tag}
         0001-Reduced-viewfinder-full-resolution-still-capture-dit.patch
         0002-Tap-to-focus-diting.patch
         0003-Manual-focus-slider-diting.patch
-        0004-JPEG-quality-100-diting.patch)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+        0004-JPEG-quality-100-diting.patch
+        0005-Burst-fusion-for-photos-full-range-colours-diting.patch)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd plasma-camera
@@ -32,6 +33,9 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0003-Manual-focus-slider-diting.patch"
   # Photos en qualité JPEG 100 (50 en dur dans plasma-camera)
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0004-JPEG-quality-100-diting.patch"
+  # photo = rafale de 4 à 15 images alignées et moyennées, ombres remontées (réglage dans
+  # l'appli) ; couleurs du BPS converties en pleine plage (0-255)
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0005-Burst-fusion-for-photos-full-range-colours-diting.patch"
 }
 
 build() {
