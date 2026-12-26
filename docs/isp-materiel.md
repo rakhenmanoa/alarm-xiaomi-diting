@@ -686,3 +686,31 @@ Fabrication (chaque mode : 3264 × 2448 et 3264 × 1836, recadré en 0,306,3264,
 Pas d'autofocus (pas de moteur de mise au point) : la boucle se coupe d'elle-même. L'aperçu
 reste en 3264 × 2448 (aucun mode de 2048 pixels de large ou moins).
 
+
+## IPE : préparation d'une première image (26 déc. 2026)
+
+**Quel ELF lire.** Pour les tailles des blocs échangés, `CAMERA_ICP_480.elf`
+(`CICP.FW.5.0-00006`) : elles sont égales à celles de la bibliothèque de découpage, et le code de
+`CAMERA_ICP.mbn` (le firmware chargé) contient bien 848, 1324, 2120 et 11400.
+`CAMERA_ICP.elf` (`CICP.FW.1.0-00118`) a un découpage plus ancien (832, 1292, 2056, 11176) ; il
+reste utile pour les registres du Titan 680, que l'ELF 480 ne décrit pas.
+
+| Structure | `CAMERA_ICP.elf` | `CAMERA_ICP_480.elf` et bibliothèque |
+|---|---|---|
+| `IpeFrameProcessData` | 35 100 | 35 100 |
+| `IpeIQSettings` | 6 180 | 6 180 |
+| `IpeStripingLibOutMultiFrame` (en-tête) | 11 176 | 11 400 |
+| `IpeStripingLibOutPass` | 1 292 | 1 324 |
+| `IpeStripingLibOutStripe` | 2 056 | 2 120 |
+| `BpsStripingLibOutStripe` | 832 | 848 |
+
+**Le découpage de l'IPE se calcule** : `tools/camera/ipe-striping.py LIB.so 1920 1080` donne
+6 bandes de 320 pixels de sortie (4 pixels de marge de chaque côté), 13 bandes en 4096 × 3072.
+La mise à l'échelle est acceptée (`--sortie 1280x720`). Les bandes vont de droite à gauche.
+La fenêtre de zoom est obligatoire, sinon la bibliothèque rend `0xa0001`.
+
+**Autotest d'une image** : `extra/camss-icp/ipe-autotest.patch` (appliqué par `make extraire`)
+ajoute `icp_selftest_ipe_frame=1`, avec `icp_selftest_ipe_in=640,480`, `icp_selftest_ipe_sl=` et
+`icp_selftest_ipe_iq=` (fichiers de `ipe-striping.py`, dans `/lib/firmware`). Une passe NV12 vers
+NV12, tous les modules coupés, comparaison avec l'entrée. Compilé pour arm64 contre un noyau
+7.4, pas encore essayé sur le téléphone.

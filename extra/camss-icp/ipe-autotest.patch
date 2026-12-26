@@ -1,0 +1,369 @@
+--- a/drivers/media/platform/qcom/camss/camss-icp.c
++++ b/drivers/media/platform/qcom/camss/camss-icp.c
+@@ -93,6 +93,40 @@
+ module_param(icp_selftest_frame, bool, 0444);
+ MODULE_PARM_DESC(icp_selftest_frame, "Also ask the BPS to process one test frame");
+ 
++static bool icp_selftest_ipe_frame;
++module_param(icp_selftest_ipe_frame, bool, 0444);
++MODULE_PARM_DESC(icp_selftest_ipe_frame, "Also ask the IPE to process one NV12 frame (needs icp_selftest_ipe_sl and _iq)");
++
++static uint icp_selftest_ipe_in[2] = { 1920, 1080 };
++module_param_array(icp_selftest_ipe_in, uint, NULL, 0444);
++MODULE_PARM_DESC(icp_selftest_ipe_in, "Width,height of the IPE input");
++
++static uint icp_selftest_ipe_out[2];
++module_param_array(icp_selftest_ipe_out, uint, NULL, 0444);
++MODULE_PARM_DESC(icp_selftest_ipe_out, "Width,height of the IPE output (default: the input size)");
++
++static char *icp_selftest_ipe_sl;
++module_param(icp_selftest_ipe_sl, charp, 0444);
++MODULE_PARM_DESC(icp_selftest_ipe_sl, "Firmware file holding the IPE striping output (tools/camera/ipe-striping.py)");
++
++static char *icp_selftest_ipe_iq;
++module_param(icp_selftest_ipe_iq, charp, 0444);
++MODULE_PARM_DESC(icp_selftest_ipe_iq, "Firmware file holding the IPE IQ settings (ipe-striping.py --iq-out)");
++
++static char *icp_selftest_ipe_file;
++module_param(icp_selftest_ipe_file, charp, 0444);
++MODULE_PARM_DESC(icp_selftest_ipe_file, "Firmware file holding the NV12 input of the IPE (default: a ramp)");
++
++static uint icp_selftest_ipe_iq_patch[64];
++static int icp_selftest_ipe_iq_patch_num;
++module_param_array(icp_selftest_ipe_iq_patch, uint, &icp_selftest_ipe_iq_patch_num, 0444);
++MODULE_PARM_DESC(icp_selftest_ipe_iq_patch, "Pairs of byte offset,value written in the IPE IQ settings");
++
++static uint icp_selftest_ipe_frame_patch[64];
++static int icp_selftest_ipe_frame_patch_num;
++module_param_array(icp_selftest_ipe_frame_patch, uint, &icp_selftest_ipe_frame_patch_num, 0444);
++MODULE_PARM_DESC(icp_selftest_ipe_frame_patch, "Pairs of byte offset,value written in the IPE frame data");
++
+ static uint icp_selftest_iq_patch[64];
+ static int icp_selftest_iq_patch_num;
+ module_param_array(icp_selftest_iq_patch, uint, &icp_selftest_iq_patch_num, 0444);
+@@ -838,9 +872,10 @@
+ #define ICP_SELFTEST_PAD	16
+ 
+ /* Keep a copy of the NV12 output for debugfs */
+-static void icp_selftest_keep(struct camss_icp *icp, const void *y, const void *uv)
++static void icp_selftest_keep(struct camss_icp *icp, const void *y, const void *uv,
++			      u32 w, u32 h)
+ {
+-	size_t ysz = (size_t)ICP_SELFTEST_W * ICP_SELFTEST_H;
++	size_t ysz = (size_t)w * h;
+ 	u8 *buf = kvmalloc(ysz * 3 / 2, GFP_KERNEL);
+ 
+ 	if (!buf)
+@@ -855,7 +890,7 @@
+ 		debugfs_create_blob("bps-out.nv12", 0400, icp_debugfs, &icp_out_blob);
+ 	}
+ 	dev_info(icp->dev, "selftest: output kept in debugfs qcom-camss-icp/bps-out.nv12 (%ux%u NV12)\n",
+-		 ICP_SELFTEST_W, ICP_SELFTEST_H);
++		 w, h);
+ }
+ 
+ /*
+@@ -1038,7 +1073,7 @@
+ 			   ICP_SELFTEST_H / 2 + ICP_SELFTEST_PAD);
+ 	dev_info(icp->dev, "selftest: output Y %*ph, UV %*ph\n", 8, out,
+ 		 8, out + y_size);
+-	icp_selftest_keep(icp, out, out + y_size);
++	icp_selftest_keep(icp, out, out + y_size, ICP_SELFTEST_W, ICP_SELFTEST_H);
+ out:
+ 	if (cdm)
+ 		dma_free_coherent(icp->dev, cdm_size, cdm, cdm_dma);
+@@ -1048,6 +1083,197 @@
+ 		dma_free_coherent(icp->dev, in_size, in, in_dma);
+ }
+ 
++/* Offsets of the IPE payloads in the shared memory region, clear of the BPS ones */
++#define ICP_SELFTEST_IPE_FRAME	0x40000
++#define ICP_SELFTEST_IPE_IQ	0x4a000
++#define ICP_SELFTEST_IPE_CDM	0x4c000
++#define ICP_SELFTEST_IPE_SL	0x50000
++#define ICP_SELFTEST_IPE_SL_MAX	0x40000
++/* IpeStripingLibOutMultiFrame: header size and u16 stripe count */
++#define ICP_IPE_SL_HEADER	11400
++#define ICP_IPE_SL_NUM_STRIPES	50
++
++/* Copy a firmware file to dst, which holds between min and max bytes of it */
++static int icp_selftest_load(struct camss_icp *icp, const char *what, const char *name,
++			     void *dst, size_t min, size_t max)
++{
++	const struct firmware *fw;
++	int ret;
++
++	if (!name || !*name) {
++		dev_err(icp->dev, "selftest: no %s file given\n", what);
++		return -EINVAL;
++	}
++	ret = request_firmware(&fw, name, icp->dev);
++	if (ret) {
++		dev_err(icp->dev, "selftest: %s file %s: %d\n", what, name, ret);
++		return ret;
++	}
++	if (fw->size < min || fw->size > max) {
++		dev_err(icp->dev, "selftest: %s file %s: %zu bytes, expected %zu to %zu\n",
++			what, name, fw->size, min, max);
++		ret = -EINVAL;
++	} else {
++		memcpy(dst, fw->data, fw->size);
++		dev_info(icp->dev, "selftest: %s from %s (%zu bytes)\n", what, name, fw->size);
++	}
++	release_firmware(fw);
++	return ret;
++}
++
++/*
++ * Ask the IPE to process one NV12 frame in a single full resolution pass:
++ * input image FULL, output image DISPLAY, no reduced image nor reference.
++ */
++static void icp_selftest_ipe_run(struct camss_icp *icp, u64 ctx, u32 handle,
++				 u32 scratch_size, u32 cdm_size)
++{
++	u32 w = icp_selftest_ipe_in[0], h = icp_selftest_ipe_in[1];
++	u32 ow = icp_selftest_ipe_out[0], oh = icp_selftest_ipe_out[1];
++	size_t in_y = (size_t)w * (h + ICP_SELFTEST_PAD);
++	size_t in_size = in_y + (size_t)w * (h / 2 + ICP_SELFTEST_PAD);
++	size_t out_y = (size_t)ow * (oh + ICP_SELFTEST_PAD);
++	size_t out_size = out_y + (size_t)ow * (oh / 2 + ICP_SELFTEST_PAD);
++	u8 *in = NULL, *out = NULL, *cdm = NULL, *scratch = NULL;
++	dma_addr_t in_dma, out_dma, cdm_dma, scratch_dma;
++	u32 frame_iova, iq_iova, prog_iova, sl_iova, reply[3] = {};
++	struct hfi_ipe_frame_process *frame;
++	struct hfi_ipe_frame_set *set;
++	void *iq, *prog, *sl;
++	size_t i, n;
++	u32 x, y;
++	int ret;
++
++	cdm_size = PAGE_ALIGN(max_t(u32, cdm_size, SZ_512K));
++	scratch_size = PAGE_ALIGN(max_t(u32, scratch_size, SZ_4K));
++	if (cdm_size > SZ_8M || scratch_size > SZ_64M) {
++		dev_err(icp->dev, "selftest: unlikely IPE buffer sizes %u and %u\n",
++			cdm_size, scratch_size);
++		return;
++	}
++
++	frame = icp_hfi_shmem(&icp->hfi, ICP_SELFTEST_IPE_FRAME, sizeof(*frame), &frame_iova);
++	iq = icp_hfi_shmem(&icp->hfi, ICP_SELFTEST_IPE_IQ, HFI_IPE_IQ_SETTINGS_SIZE, &iq_iova);
++	prog = icp_hfi_shmem(&icp->hfi, ICP_SELFTEST_IPE_CDM, SZ_4K, &prog_iova);
++	sl = icp_hfi_shmem(&icp->hfi, ICP_SELFTEST_IPE_SL, ICP_SELFTEST_IPE_SL_MAX, &sl_iova);
++	if (!frame || !iq || !prog || !sl)
++		return;
++
++	memset(sl, 0, ICP_SELFTEST_IPE_SL_MAX);
++	if (icp_selftest_load(icp, "IPE striping", icp_selftest_ipe_sl, sl,
++			      ICP_IPE_SL_HEADER, ICP_SELFTEST_IPE_SL_MAX) ||
++	    icp_selftest_load(icp, "IPE IQ settings", icp_selftest_ipe_iq, iq,
++			      HFI_IPE_IQ_SETTINGS_SIZE, HFI_IPE_IQ_SETTINGS_SIZE))
++		return;
++	icp_selftest_apply(iq, HFI_IPE_IQ_SETTINGS_SIZE, icp_selftest_ipe_iq_patch,
++			   icp_selftest_ipe_iq_patch_num);
++
++	in = dma_alloc_coherent(icp->dev, in_size, &in_dma, GFP_KERNEL);
++	out = dma_alloc_coherent(icp->dev, out_size, &out_dma, GFP_KERNEL);
++	cdm = dma_alloc_coherent(icp->dev, cdm_size, &cdm_dma, GFP_KERNEL);
++	scratch = dma_alloc_coherent(icp->dev, scratch_size, &scratch_dma, GFP_KERNEL);
++	if (!in || !out || !cdm || !scratch) {
++		dev_err(icp->dev, "selftest: IPE buffers allocation failed\n");
++		goto out;
++	}
++
++	/* luma ramp in both directions, neutral then coloured chroma */
++	for (y = 0; y < h; y++)
++		for (x = 0; x < w; x++)
++			in[(size_t)y * w + x] = 16 + (x * 160 / w) + (y * 64 / h);
++	for (y = 0; y < h / 2; y++)
++		for (x = 0; x < w; x++)
++			in[in_y + (size_t)y * w + x] = x & 1 ? 112 + y * 64 / h : 128;
++	if (icp_selftest_ipe_file && *icp_selftest_ipe_file) {
++		size_t size = (size_t)w * h * 3 / 2;
++		u8 *nv12 = kvmalloc(size, GFP_KERNEL);
++
++		if (!nv12)
++			goto out;
++		ret = icp_selftest_load(icp, "IPE input", icp_selftest_ipe_file, nv12, size, size);
++		if (!ret) {
++			memcpy(in, nv12, (size_t)w * h);
++			memcpy(in + in_y, nv12 + (size_t)w * h, (size_t)w * h / 2);
++		}
++		kvfree(nv12);
++		if (ret)
++			goto out;
++	}
++	memset(out, 0xa5, out_size);
++	memset(cdm, 0, cdm_size);
++	memset(scratch, 0, scratch_size);
++	memset(prog, 0, SZ_4K);		/* CDMProgramArray with no program */
++
++	memset(frame, 0, sizeof(*frame));
++	frame->striping_lib_out_addr = sl_iova;
++	frame->iq_settings_addr = iq_iova;
++	frame->cdm_buffer_addr = lower_32_bits(cdm_dma);
++	frame->cdm_buffer_size = cdm_size;
++	frame->max_num_cores = 1;
++	frame->cdm_program_array_base = prog_iova;
++	frame->request_id = 1;
++	frame->op_mode = HFI_IPE_OP_NON_REAL_TIME;
++	frame->num_frame_sets = 1;
++	set = &frame->frame_sets[0];
++	set->buffers[HFI_IPE_INPUT_IMAGE_FULL].buf_ptr[0] = lower_32_bits(in_dma);
++	set->buffers[HFI_IPE_INPUT_IMAGE_FULL].buf_ptr[1] = lower_32_bits(in_dma) + in_y;
++	set->buffers[HFI_IPE_OUTPUT_IMAGE_DISPLAY].buf_ptr[0] = lower_32_bits(out_dma);
++	set->buffers[HFI_IPE_OUTPUT_IMAGE_DISPLAY].buf_ptr[1] = lower_32_bits(out_dma) + out_y;
++	set->buffers[HFI_IPE_SCRATCH_BUFFER].buf_ptr[0] = lower_32_bits(scratch_dma);
++	icp_selftest_apply((u32 *)frame, sizeof(*frame), icp_selftest_ipe_frame_patch,
++			   icp_selftest_ipe_frame_patch_num);
++
++	dev_info(icp->dev, "selftest: IPE frame %ux%u to %ux%u, %u stripes: in %pad out %pad cdm %pad (%u) scratch %pad (%u)\n",
++		 w, h, ow, oh, *(u16 *)(sl + ICP_IPE_SL_NUM_STRIPES), &in_dma, &out_dma,
++		 &cdm_dma, cdm_size, &scratch_dma, scratch_size);
++
++	ret = icp_hfi_async_indirect(&icp->hfi, HFI_IPEBPS_CMD_OPCODE_IPE_FRAME_PROCESS,
++				     ctx, handle, frame_iova, reply, 5000);
++
++	/* let the debug queue drain before reading the buffers */
++	msleep(100);
++	icp_hfi_flush_debug_queue(&icp->hfi);
++
++	for (i = 0, n = 0; i < cdm_size; i++)
++		n += !!cdm[i];
++	dev_info(icp->dev, "selftest: %zu of %u CDM buffer bytes written by the firmware\n",
++		 n, cdm_size);
++	for (i = 0, n = 0; i < out_size; i++)
++		n += out[i] != 0xa5;
++	dev_info(icp->dev, "selftest: IPE frame process: %d (fw rc 0x%x), %zu of %zu output bytes written\n",
++		 ret, reply[0], n, out_size);
++	icp_selftest_plane(icp, "Y", out, ow, oh + ICP_SELFTEST_PAD);
++	icp_selftest_plane(icp, "UV", out + out_y, ow, oh / 2 + ICP_SELFTEST_PAD);
++	dev_info(icp->dev, "selftest: input Y %*ph, UV %*ph\n", 8, in, 8, in + in_y);
++	dev_info(icp->dev, "selftest: output Y %*ph, UV %*ph\n", 8, out, 8, out + out_y);
++	if (ow == w && oh == h) {
++		size_t bad_y = 0, bad_uv = 0, len = (size_t)w * h;
++
++		for (i = 0; i < len; i++)
++			bad_y += abs((int)in[i] - out[i]) > 2;
++		for (i = 0; i < len / 2; i++)
++			bad_uv += abs((int)in[in_y + i] - out[out_y + i]) > 2;
++		dev_info(icp->dev, "selftest: samples off by more than 2: %zu of %zu Y, %zu of %zu UV\n",
++			 bad_y, len, bad_uv, len / 2);
++	}
++	icp_selftest_keep(icp, out, out + out_y, ow, oh);
++
++	/* no answer: the engine may still use the buffers, leave them mapped */
++	if (ret) {
++		dev_err(icp->dev, "selftest: IPE buffers left allocated after the failure\n");
++		return;
++	}
++out:
++	if (scratch)
++		dma_free_coherent(icp->dev, scratch_size, scratch, scratch_dma);
++	if (cdm)
++		dma_free_coherent(icp->dev, cdm_size, cdm, cdm_dma);
++	if (out)
++		dma_free_coherent(icp->dev, out_size, out, out_dma);
++	if (in)
++		dma_free_coherent(icp->dev, in_size, in, in_dma);
++}
++
+ /*
+  * Create a firmware session per engine, describe a 1920x1080 input and
+  * output to it, then destroy it. The results go to the log.
+@@ -1067,6 +1293,19 @@
+ 	u32 *cfg;
+ 	int i, ret;
+ 
++	if (!icp_selftest_ipe_out[0] || !icp_selftest_ipe_out[1]) {
++		icp_selftest_ipe_out[0] = icp_selftest_ipe_in[0];
++		icp_selftest_ipe_out[1] = icp_selftest_ipe_in[1];
++	}
++	for (i = 0; i < 2; i++) {
++		if (icp_selftest_ipe_in[i] < 64 || icp_selftest_ipe_in[i] > 8192 ||
++		    icp_selftest_ipe_out[i] < 64 || icp_selftest_ipe_out[i] > 8192 ||
++		    (icp_selftest_ipe_in[i] | icp_selftest_ipe_out[i]) & 1) {
++			dev_err(icp->dev, "selftest: bad IPE image size\n");
++			return;
++		}
++	}
++
+ 	cfg = kzalloc(ICP_SELFTEST_MAX_BYTES, GFP_KERNEL);
+ 	if (!cfg)
+ 		return;
+@@ -1091,10 +1330,15 @@
+ 			icp_selftest_image(cfg, HFI_BPS_OUTPUT_IMAGE_FULL,
+ 					   icp_selftest_bps_out, icp_selftest_w, icp_selftest_h);
+ 		} else {
+-			icp_selftest_image(cfg, HFI_IPE_INPUT_IMAGE_FULL,
+-					   icp_selftest_ipe_fmt, 1920, 1080);
+-			icp_selftest_image(cfg, HFI_IPE_OUTPUT_IMAGE_DISPLAY,
+-					   icp_selftest_ipe_fmt, 1920, 1080);
++			struct hfi_ipe_config_io *io = (void *)cfg;
++
++			icp_selftest_image(cfg, HFI_IPE_INPUT_IMAGE_FULL, icp_selftest_ipe_fmt,
++					   icp_selftest_ipe_in[0], icp_selftest_ipe_in[1]);
++			icp_selftest_image(cfg, HFI_IPE_OUTPUT_IMAGE_DISPLAY, icp_selftest_ipe_fmt,
++					   icp_selftest_ipe_out[0], icp_selftest_ipe_out[1]);
++			/* as described to the striping library */
++			io->ica_max_upscaling_q16 = 0x10000;
++			io->max_batch_size = 1;
+ 		}
+ 
+ 		icp_selftest_apply(cfg, size, icp_selftest_patch,
+@@ -1116,6 +1360,8 @@
+ 
+ 		if (!ret && is_bps && icp_selftest_frame)
+ 			icp_selftest_bps_frame(icp, ctx, handle, reply[1]);
++		if (!ret && !reply[0] && !is_bps && icp_selftest_ipe_frame)
++			icp_selftest_ipe_run(icp, ctx, handle, reply[1], reply[2]);
+ 
+ 		ret = icp_hfi_destroy_handle(&icp->hfi, engines[i].type, ctx,
+ 					     handle, 1000);
+--- a/drivers/media/platform/qcom/camss/camss-icp-hfi.h
++++ b/drivers/media/platform/qcom/camss/camss-icp-hfi.h
+@@ -553,6 +553,45 @@
+ static_assert(sizeof(struct hfi_bps_config_io) == 1240);
+ static_assert(sizeof(struct hfi_ipe_config_io) == 8336);
+ 
++#define HFI_IPE_IQ_SETTINGS_SIZE		6180
++#define HFI_IPE_MAX_BATCH			16
++#define HFI_IPE_SCRATCH_BUFFER			16
++#define HFI_IPE_OP_NON_REAL_TIME		1
++
++struct hfi_ipe_frame_set {
++	struct hfi_frame_buffers buffers[HFI_IPE_IO_IMAGES_MAX];
++	u32 cdm_ica1;
++	u32 cdm_ica2;
++	u8 ica_geometry[608];
++} __packed;
++
++/* IpeFrameProcessData */
++struct hfi_ipe_frame_process {
++	u32 striping_lib_out_addr;
++	u32 iq_settings_addr;
++	u32 ubwc_stats_buffer_addr;
++	u32 ubwc_stats_buffer_size;
++	u32 cdm_buffer_addr;
++	u32 cdm_buffer_size;
++	u32 max_num_cores;
++	u32 target_time_ns;
++	u32 cdm_program_array_base;
++	u32 cdm_program_arrays[33];	/* one per pass and module */
++	u32 request_id;
++	u64 timestamp;
++	u32 op_mode;
++	u32 num_frame_sets;
++	struct hfi_ipe_frame_set frame_sets[HFI_IPE_MAX_BATCH];
++	u32 reconfig_io_valid;
++	struct hfi_ipe_config_io reconfig_io;
++	u32 extra_pass_run_mask;
++	u8 extra_pass[3][280];
++} __packed;
++
++static_assert(sizeof(struct hfi_ipe_frame_set) == 1608);
++static_assert(offsetof(struct hfi_ipe_frame_process, frame_sets) == 188);
++static_assert(sizeof(struct hfi_ipe_frame_process) == 35100);
++
+ /* Same layout as the downstream struct hfi_cmd_ipebps_async */
+ struct hfi_cmd_async {
+ 	struct hfi_pkt_hdr hdr;

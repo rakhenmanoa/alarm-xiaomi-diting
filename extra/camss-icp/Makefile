@@ -5,6 +5,8 @@ KDIR ?= /usr/lib/modules/$(shell uname -r)/build
 PORT ?= $(CURDIR)/../../pkgbuilds/linux-diting/ports/7.4
 PATCH ?= $(PORT)/0934-media-qcom-camss-Add-the-ICP-driver-and-its-HFI-layer.patch
 FIXUPS ?= $(PORT)/fixups.patch
+# envoi d'une image à l'IPE dans l'autotest, pas encore dans le noyau du paquet
+IPE ?= $(CURDIR)/ipe-autotest.patch
 
 obj-m += qcom-camss-icp.o
 qcom-camss-icp-objs := camss-icp.o camss-icp-hfi.o camss-bps.o
@@ -18,6 +20,7 @@ extraire:
 	rm -rf .tmp && mkdir .tmp
 	-patch -f -Np1 -d .tmp --no-backup-if-mismatch < $(PATCH) >/dev/null
 	-patch -f -Np1 -d .tmp --no-backup-if-mismatch < $(FIXUPS) >/dev/null
+	patch -Np1 -d .tmp --no-backup-if-mismatch < $(IPE)
 	cp .tmp/drivers/media/platform/qcom/camss/camss-icp*.[ch] .tmp/drivers/media/platform/qcom/camss/camss-bps.c .
 	rm -rf .tmp
 
