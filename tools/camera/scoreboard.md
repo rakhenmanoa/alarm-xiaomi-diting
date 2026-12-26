@@ -64,7 +64,7 @@ reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
 | Mappage de tons (GTM, LTM) | ⬜ | |
 | Sorties réduites DS4 / DS16 | ⬜ | pour un aperçu léger depuis le 12 Mpx, comme sous Android |
 | Statistiques matérielles (BG, BHIST) | ⬜ | pour remplacer la mesure sur l'image sortie |
-| IPE (débruitage, netteté, mise à l'échelle) | ⬜ | session déjà créée par l'autotest, structures à décrire |
+| IPE (débruitage, netteté, mise à l'échelle) | 🟡 | image NV12 traitée par l'autotest (26 déc. 2026), copie et réduction : 12 Mpx -> 1440 × 1080 en ≈ 11 ms ; pas encore de nœud V4L2, de netteté ni de débruitage |
 | JPEG matériel | ⬜ | |
 
 ## ISP matériel dans libcamera (par défaut, `LIBCAMERA_QCOM_BPS=0` pour le couper)

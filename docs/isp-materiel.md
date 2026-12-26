@@ -712,5 +712,22 @@ La fenêtre de zoom est obligatoire, sinon la bibliothèque rend `0xa0001`.
 **Autotest d'une image** : `extra/camss-icp/ipe-autotest.patch` (appliqué par `make extraire`)
 ajoute `icp_selftest_ipe_frame=1`, avec `icp_selftest_ipe_in=640,480`, `icp_selftest_ipe_sl=` et
 `icp_selftest_ipe_iq=` (fichiers de `ipe-striping.py`, dans `/lib/firmware`). Une passe NV12 vers
-NV12, tous les modules coupés, comparaison avec l'entrée. Compilé pour arm64 contre un noyau
-7.4, pas encore essayé sur le téléphone.
+NV12, tous les modules coupés, comparaison avec l'entrée. Les paramètres `icp_selftest_ipe_*` se
+changent dans `/sys/module/qcom_camss_icp/parameters`, et écrire dans `icp_selftest_run` relance
+l'autotest sans recharger le module.
+
+**26 déc. 2026 : l'IPE traite des images sur le téléphone**, dès le premier envoi (`fw rc 0x0`,
+`TopStatus 0x20`, `WrStatus 0x101`). Durée de la commande `FRAME_PROCESS` vue du noyau, horloges
+IPE à 480 MHz :
+
+| Entrée -> sortie | Bandes | Durée | Résultat |
+|---|---|---|---|
+| 640 × 480 -> 640 × 480 | 2 | — | aucun écart de plus de 2 niveaux |
+| 1920 × 1080 -> 1920 × 1080 | 6 | 3,7 à 4,4 ms | luminance identique ; 0,8 % de la chrominance s'écarte de plus de 2 niveaux sur la mire |
+| 1920 × 1080 -> 1280 × 720 | 6 | 3,8 ms | mire nette, pas de cassure visible entre bandes |
+| 4096 × 3072 -> 4096 × 3072 | 13 | 11,0 ms | luminance identique, 47 écarts de chrominance |
+| 4096 × 3072 -> 1440 × 1080 | 13 | 10,1 à 10,9 ms | mire nette, pas de cassure visible entre bandes |
+
+Les écarts de chrominance viennent sans doute du passage 4:2:0 -> 4:4:4 -> 4:2:0 de l'IPE sur les
+bords de couleurs vives (pas vérifié). Aucun programme CDM n'a été nécessaire pour cette passe
+neutre. Suite : nœud V4L2 mémoire à mémoire pour l'IPE, puis netteté et débruitage.

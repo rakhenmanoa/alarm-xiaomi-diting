@@ -1,41 +1,50 @@
 --- a/drivers/media/platform/qcom/camss/camss-icp.c
 +++ b/drivers/media/platform/qcom/camss/camss-icp.c
+@@ -74,7 +74,7 @@
+ MODULE_PARM_DESC(icp_m2m, "Register the BPS V4L2 memory to memory device");
+ 
+ static uint icp_selftest_engines = 3;
+-module_param(icp_selftest_engines, uint, 0444);
++module_param(icp_selftest_engines, uint, 0644);
+ MODULE_PARM_DESC(icp_selftest_engines, "Engines of the selftest: 1 BPS, 2 IPE, 3 both");
+ 
+ static uint icp_selftest_desc_size = 96;
 @@ -93,6 +93,40 @@
  module_param(icp_selftest_frame, bool, 0444);
  MODULE_PARM_DESC(icp_selftest_frame, "Also ask the BPS to process one test frame");
  
 +static bool icp_selftest_ipe_frame;
-+module_param(icp_selftest_ipe_frame, bool, 0444);
++module_param(icp_selftest_ipe_frame, bool, 0644);
 +MODULE_PARM_DESC(icp_selftest_ipe_frame, "Also ask the IPE to process one NV12 frame (needs icp_selftest_ipe_sl and _iq)");
 +
 +static uint icp_selftest_ipe_in[2] = { 1920, 1080 };
-+module_param_array(icp_selftest_ipe_in, uint, NULL, 0444);
++module_param_array(icp_selftest_ipe_in, uint, NULL, 0644);
 +MODULE_PARM_DESC(icp_selftest_ipe_in, "Width,height of the IPE input");
 +
 +static uint icp_selftest_ipe_out[2];
-+module_param_array(icp_selftest_ipe_out, uint, NULL, 0444);
++module_param_array(icp_selftest_ipe_out, uint, NULL, 0644);
 +MODULE_PARM_DESC(icp_selftest_ipe_out, "Width,height of the IPE output (default: the input size)");
 +
 +static char *icp_selftest_ipe_sl;
-+module_param(icp_selftest_ipe_sl, charp, 0444);
++module_param(icp_selftest_ipe_sl, charp, 0644);
 +MODULE_PARM_DESC(icp_selftest_ipe_sl, "Firmware file holding the IPE striping output (tools/camera/ipe-striping.py)");
 +
 +static char *icp_selftest_ipe_iq;
-+module_param(icp_selftest_ipe_iq, charp, 0444);
++module_param(icp_selftest_ipe_iq, charp, 0644);
 +MODULE_PARM_DESC(icp_selftest_ipe_iq, "Firmware file holding the IPE IQ settings (ipe-striping.py --iq-out)");
 +
 +static char *icp_selftest_ipe_file;
-+module_param(icp_selftest_ipe_file, charp, 0444);
++module_param(icp_selftest_ipe_file, charp, 0644);
 +MODULE_PARM_DESC(icp_selftest_ipe_file, "Firmware file holding the NV12 input of the IPE (default: a ramp)");
 +
 +static uint icp_selftest_ipe_iq_patch[64];
 +static int icp_selftest_ipe_iq_patch_num;
-+module_param_array(icp_selftest_ipe_iq_patch, uint, &icp_selftest_ipe_iq_patch_num, 0444);
++module_param_array(icp_selftest_ipe_iq_patch, uint, &icp_selftest_ipe_iq_patch_num, 0644);
 +MODULE_PARM_DESC(icp_selftest_ipe_iq_patch, "Pairs of byte offset,value written in the IPE IQ settings");
 +
 +static uint icp_selftest_ipe_frame_patch[64];
 +static int icp_selftest_ipe_frame_patch_num;
-+module_param_array(icp_selftest_ipe_frame_patch, uint, &icp_selftest_ipe_frame_patch_num, 0444);
++module_param_array(icp_selftest_ipe_frame_patch, uint, &icp_selftest_ipe_frame_patch_num, 0644);
 +MODULE_PARM_DESC(icp_selftest_ipe_frame_patch, "Pairs of byte offset,value written in the IPE frame data");
 +
  static uint icp_selftest_iq_patch[64];
@@ -63,19 +72,21 @@
  }
  
  /*
-@@ -1038,7 +1073,7 @@
+@@ -1038,8 +1073,203 @@
  			   ICP_SELFTEST_H / 2 + ICP_SELFTEST_PAD);
  	dev_info(icp->dev, "selftest: output Y %*ph, UV %*ph\n", 8, out,
  		 8, out + y_size);
 -	icp_selftest_keep(icp, out, out + y_size);
 +	icp_selftest_keep(icp, out, out + y_size, ICP_SELFTEST_W, ICP_SELFTEST_H);
- out:
- 	if (cdm)
- 		dma_free_coherent(icp->dev, cdm_size, cdm, cdm_dma);
-@@ -1048,6 +1083,197 @@
- 		dma_free_coherent(icp->dev, in_size, in, in_dma);
- }
- 
++out:
++	if (cdm)
++		dma_free_coherent(icp->dev, cdm_size, cdm, cdm_dma);
++	if (out)
++		dma_free_coherent(icp->dev, out_size, out, out_dma);
++	if (in)
++		dma_free_coherent(icp->dev, in_size, in, in_dma);
++}
++
 +/* Offsets of the IPE payloads in the shared memory region, clear of the BPS ones */
 +#define ICP_SELFTEST_IPE_FRAME	0x40000
 +#define ICP_SELFTEST_IPE_IQ	0x4a000
@@ -134,6 +145,8 @@
 +	struct hfi_ipe_frame_set *set;
 +	void *iq, *prog, *sl;
 +	size_t i, n;
++	ktime_t start;
++	s64 us;
 +	u32 x, y;
 +	int ret;
 +
@@ -220,8 +233,10 @@
 +		 w, h, ow, oh, *(u16 *)(sl + ICP_IPE_SL_NUM_STRIPES), &in_dma, &out_dma,
 +		 &cdm_dma, cdm_size, &scratch_dma, scratch_size);
 +
++	start = ktime_get();
 +	ret = icp_hfi_async_indirect(&icp->hfi, HFI_IPEBPS_CMD_OPCODE_IPE_FRAME_PROCESS,
 +				     ctx, handle, frame_iova, reply, 5000);
++	us = ktime_us_delta(ktime_get(), start);
 +
 +	/* let the debug queue drain before reading the buffers */
 +	msleep(100);
@@ -233,8 +248,8 @@
 +		 n, cdm_size);
 +	for (i = 0, n = 0; i < out_size; i++)
 +		n += out[i] != 0xa5;
-+	dev_info(icp->dev, "selftest: IPE frame process: %d (fw rc 0x%x), %zu of %zu output bytes written\n",
-+		 ret, reply[0], n, out_size);
++	dev_info(icp->dev, "selftest: IPE frame process: %d (fw rc 0x%x) in %lld us, %zu of %zu output bytes written\n",
++		 ret, reply[0], us, n, out_size);
 +	icp_selftest_plane(icp, "Y", out, ow, oh + ICP_SELFTEST_PAD);
 +	icp_selftest_plane(icp, "UV", out + out_y, ow, oh / 2 + ICP_SELFTEST_PAD);
 +	dev_info(icp->dev, "selftest: input Y %*ph, UV %*ph\n", 8, in, 8, in + in_y);
@@ -256,24 +271,17 @@
 +		dev_err(icp->dev, "selftest: IPE buffers left allocated after the failure\n");
 +		return;
 +	}
-+out:
+ out:
 +	if (scratch)
 +		dma_free_coherent(icp->dev, scratch_size, scratch, scratch_dma);
-+	if (cdm)
-+		dma_free_coherent(icp->dev, cdm_size, cdm, cdm_dma);
-+	if (out)
-+		dma_free_coherent(icp->dev, out_size, out, out_dma);
-+	if (in)
-+		dma_free_coherent(icp->dev, in_size, in, in_dma);
-+}
-+
- /*
-  * Create a firmware session per engine, describe a 1920x1080 input and
-  * output to it, then destroy it. The results go to the log.
-@@ -1067,6 +1293,19 @@
+ 	if (cdm)
+ 		dma_free_coherent(icp->dev, cdm_size, cdm, cdm_dma);
+ 	if (out)
+@@ -1067,6 +1297,20 @@
  	u32 *cfg;
  	int i, ret;
  
++	/* 0,0: same size as the input */
 +	if (!icp_selftest_ipe_out[0] || !icp_selftest_ipe_out[1]) {
 +		icp_selftest_ipe_out[0] = icp_selftest_ipe_in[0];
 +		icp_selftest_ipe_out[1] = icp_selftest_ipe_in[1];
@@ -290,7 +298,7 @@
  	cfg = kzalloc(ICP_SELFTEST_MAX_BYTES, GFP_KERNEL);
  	if (!cfg)
  		return;
-@@ -1091,10 +1330,15 @@
+@@ -1091,10 +1335,15 @@
  			icp_selftest_image(cfg, HFI_BPS_OUTPUT_IMAGE_FULL,
  					   icp_selftest_bps_out, icp_selftest_w, icp_selftest_h);
  		} else {
@@ -310,7 +318,7 @@
  		}
  
  		icp_selftest_apply(cfg, size, icp_selftest_patch,
-@@ -1116,6 +1360,8 @@
+@@ -1116,6 +1365,8 @@
  
  		if (!ret && is_bps && icp_selftest_frame)
  			icp_selftest_bps_frame(icp, ctx, handle, reply[1]);
@@ -319,6 +327,58 @@
  
  		ret = icp_hfi_destroy_handle(&icp->hfi, engines[i].type, ctx,
  					     handle, 1000);
+@@ -1126,6 +1377,29 @@
+ 	kfree(cfg);
+ }
+ 
++/* Writing to this parameter runs the selftest again, with the current parameters */
++static struct camss_icp *icp_selftest_dev;
++static DEFINE_MUTEX(icp_selftest_lock);
++
++static int icp_selftest_run_set(const char *val, const struct kernel_param *kp)
++{
++	int ret = -ENODEV;
++
++	mutex_lock(&icp_selftest_lock);
++	if (icp_selftest_dev && icp_selftest_dev->hfi.ready) {
++		icp_run_selftest(icp_selftest_dev);
++		ret = 0;
++	}
++	mutex_unlock(&icp_selftest_lock);
++	return ret;
++}
++
++static const struct kernel_param_ops icp_selftest_run_ops = {
++	.set = icp_selftest_run_set,
++};
++module_param_cb(icp_selftest_run, &icp_selftest_run_ops, NULL, 0200);
++MODULE_PARM_DESC(icp_selftest_run, "Write anything to run the selftest again (camera idle)");
++
+ static int camss_icp_probe(struct platform_device *pdev)
+ {
+ 	struct dev_pm_domain_attach_data pd_data = { .pd_flags = PD_FLAG_DEV_LINK_ON };
+@@ -1239,6 +1513,10 @@
+ 		}
+ 	}
+ 
++	mutex_lock(&icp_selftest_lock);
++	icp_selftest_dev = icp;
++	mutex_unlock(&icp_selftest_lock);
++
+ 	return 0;
+ 
+ err_rpm:
+@@ -1256,6 +1534,10 @@
+ 	const struct camss_icp_resources *icp_res;
+ 	int i;
+ 
++	mutex_lock(&icp_selftest_lock);
++	icp_selftest_dev = NULL;
++	mutex_unlock(&icp_selftest_lock);
++
+ 	camss_bps_unregister(icp->bps);
+ 
+ 	debugfs_remove_recursive(icp_debugfs);
 --- a/drivers/media/platform/qcom/camss/camss-icp-hfi.h
 +++ b/drivers/media/platform/qcom/camss/camss-icp-hfi.h
 @@ -553,6 +553,45 @@
