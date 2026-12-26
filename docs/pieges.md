@@ -36,8 +36,8 @@ Retour au [README principal](../README.md).
   trois défauts se voyaient à ce moment, surtout en basse lumière (mesures du 2026-12-26, aperçu → photo →
   aperçu) :
   - macro (GC02M1) : redémarrée moins d'une seconde après l'arrêt, donc sans coupure d'alimentation, elle donne
-    une image grise uniforme (3 fois sur 3, 0 sur 5 avec coupure). Patch noyau `0942` ; en attendant le noyau,
-    `echo 0 | sudo tee /sys/bus/i2c/devices/4-0037/power/autosuspend_delay_ms`, à refaire à chaque démarrage ;
+    une image grise uniforme (3 fois sur 3, 0 sur 5 avec coupure). Corrigé par le patch noyau `0942` (7.4-11),
+    vérifié sur le téléphone : 0 fois sur 15 changements ;
   - frontale et macro (ISP logiciel) : la limite d'exposition était relue avec l'allongement de trame (VBLANK) du flux
     précédent, et la photo passait de 50 à 33 ms à la 4e image. libcamera `0031` ;
   - principale (S5KHP1, BPS) : VBLANK et exposition envoyés ensemble, l'exposition était bornée à l'ancienne
