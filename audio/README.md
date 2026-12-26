@@ -184,7 +184,7 @@ L'audio des appels tourne entièrement dans l'ADSP (modem ↔ VCPM ↔ codecs), 
 | `diting-voice-call` + `.service` | Suit les appels de ModemManager (D-Bus). Pendant un appel : route RX (MultiMedia3) vers les haut-parleurs et les micros (TX codec DMA 3) vers TX (MultiMedia4), puis lance `diting-voice-pcm`. Un appel entrant sonne par le chemin média jusqu'au décroché. |
 | `diting-voice-pcm` | Garde ouvertes les deux sessions « hostless » (MultiMedia3 Voice, MultiMedia4 Voice), ce qui démarre les graphes par DPCM. |
 | `diting-callaudio` + `org.mobian_project.CallAudio.service` | Remplace callaudiod (interface D-Bus utilisée par plasma-dialer) : écouteur / haut-parleur par « Top MUX », sourdine ; les touches de volume règlent le niveau des amplis pendant l'appel. |
-| `diting-audiopd.service` + règle udev | Lance `adsprpcd audiopd` à l'apparition de `/dev/fastrpc-adsp` (modules dynamiques de l'appel). `/dev/dma_heap` est masqué : ses tampons en cache corrompaient les requêtes du DSP. |
+| `diting-audiopd.service` + règle udev | Lance `adsprpcd audiopd` à l'apparition de `/dev/fastrpc-adsp` (modules dynamiques de l'appel). `/dev/dma_heap` est masqué : ses tampons en cache corrompaient les requêtes du DSP. Laissé en marche à l'extinction (`10-arret.conf` de `diting-device`), sinon l'arrêt attend l'ADSP. |
 | `diting-speaker-protection` + `.service` + règle udev | Charge le firmware de protection CSPL sur les deux amplis avec la **calibration d'usine** (`crus_calr.bin`), et fixe les niveaux média d'Android (numérique 817, analogique 17). Relancé à chaque apparition de la carte son. |
 | `diting-dsp.conf` | `softdep qcom_q6v5_pas pre: qcom_pd_mapper` : sans lui, batterie, charge et carte son apparaissaient après 50 à 300 s, ou pas du tout. |
 
