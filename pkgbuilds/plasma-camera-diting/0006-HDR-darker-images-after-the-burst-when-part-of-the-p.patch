@@ -1,0 +1,514 @@
+From 4b0c7b1892e5dc08bfe6ca73b19c1682579ad40e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 06:40:13 +0300
+Subject: [PATCH] HDR: darker images after the burst when part of the photo is
+ white (diting)
+
+Three images 3 stops darker, asked for with AeEnable and ExposureValue,
+give what is white in the burst; the tone curve keeps them below white.
+---
+ src/plasmacamera/fusion.cpp | 228 +++++++++++++++++++++++++++++++-----
+ src/plasmacamera/fusion.h   |  11 ++
+ src/plasmacamera/worker.cpp |  56 ++++++++-
+ src/plasmacamera/worker.h   |   4 +
+ 4 files changed, 263 insertions(+), 36 deletions(-)
+
+diff --git a/src/plasmacamera/fusion.cpp b/src/plasmacamera/fusion.cpp
+index c886289..3b9d46c 100644
+--- a/src/plasmacamera/fusion.cpp
++++ b/src/plasmacamera/fusion.cpp
+@@ -401,10 +401,35 @@ std::vector<float> guided(const std::vector<float> &src, int w, int h, int radiu
+     return a;
+ }
+ 
+-/* Tone curve on 0..1, slope k at 0, 1 stays at 1 */
+-float curve(float x, float k)
++/* Tone curve, slope k at 0, white becomes 1 */
++float curve(float x, float k, float white)
+ {
+-    return x * k / (1 + (k - 1) * x);
++    return x * k / (1 + (k - 1 / white) * x);
++}
++
++/*
++ * Curve of the images of the ISP (tools/camera/bps-gamma.py: sRGB and an S
++ * curve of 25 %), carried on above white with the same slope.
++ */
++float encode(float linear)
++{
++    const float y = linear <= 0.0031308f ? 12.92f * linear : 1.055f * std::pow(linear, 1 / 2.4f) - 0.055f;
++    return y <= 1 ? 0.75f * y + 0.25f * y * y * (3 - 2 * y) : 1 + 0.75f * (y - 1);
++}
++
++/* Level of a dark image -> level the normal ones would have, 1 = white */
++std::array<float, 256> darkTable(float stops)
++{
++    std::array<float, 256> table;
++    const float scale = std::pow(2.0f, stops);
++    float linear = 0;
++    for (int v = 0; v < 256; v++) {
++        while (linear < 1 && encode(linear) * 255 < v) {
++            linear += 1.0f / 8192;
++        }
++        table[v] = encode(linear * scale);
++    }
++    return table;
+ }
+ 
+ } // namespace
+@@ -469,23 +494,36 @@ float meanLuma(const uint8_t *y, size_t stride, int width, int height, int step)
+     return n ? static_cast<float>(sum) / n : 0;
+ }
+ 
++float clippedShare(const uint8_t *y, size_t stride, int width, int height, int step)
++{
++    uint64_t bright = 0, n = 0;
++    for (int j = 0; j < height; j += step) {
++        for (int i = 0; i < width; i += step, n++) {
++            bright += y[j * stride + i] >= 240;
++        }
++    }
++    return n ? static_cast<float>(bright) / n : 0;
++}
++
+ Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, const Options &options)
+ {
+     Stats stats;
+-    if (frames.empty()) {
++    const int dark = std::max(0, options.darkFrames);
++    const size_t normal = frames.size() - std::min<size_t>(dark, frames.size());
++    if (!normal) {
+         return stats;
+     }
+     const int w = frames[0].width, h = frames[0].height, cw = w / 2, ch = h / 2;
+     const int tilesX = (w + kTile - 1) / kTile, tilesY = (h + kTile - 1) / kTile;
+ 
+     std::vector<Pyramid> pyramids;
+-    for (const Frame &f : frames) {
+-        pyramids.push_back(pyramid(f));
++    for (size_t k = 0; k < normal; k++) {
++        pyramids.push_back(pyramid(frames[k]));
+     }
+ 
+     /* Reference: the sharpest of the first three (hand shake) */
+     double sharpest = -1;
+-    for (size_t k = 0; k < std::min<size_t>(3, frames.size()); k++) {
++    for (size_t k = 0; k < std::min<size_t>(3, normal); k++) {
+         const Plane &p = pyramids[k].quarter;
+         double g = 0;
+         for (int y = 1; y < p.height; y += 2) {
+@@ -525,7 +563,7 @@ Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, co
+     bool measured = false;
+     Frame moved;
+     stats.frames = 1;
+-    for (size_t k = 0; k < frames.size() && stats.frames < 15; k++) {
++    for (size_t k = 0; k < normal && stats.frames < 15; k++) {
+         if (static_cast<int>(k) == stats.reference || frames[k].width != w || frames[k].height != h) {
+             continue;
+         }
+@@ -635,6 +673,142 @@ Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, co
+ 
+     auto t = Clock::now();
+ 
++    /* Luma of the fusion, kUnit = white of one image, and its chroma */
++    constexpr float kUnit = 16320; /* 64 per level */
++    std::vector<uint16_t> luma(sumY.size());
++    std::vector<uint8_t> chroma(sumUV.size());
++    parallel(h, 64, [&](int a, int b) {
++        for (size_t i = static_cast<size_t>(a) * w; i < static_cast<size_t>(b) * w; i++) {
++            luma[i] = static_cast<uint16_t>(static_cast<float>(sumY[i]) * 64 / count[i] + 0.5f);
++        }
++        for (size_t i = static_cast<size_t>(a / 2) * cw; i < static_cast<size_t>(b / 2) * cw; i++) {
++            const int c = countUV[i];
++            chroma[2 * i] = static_cast<uint8_t>((sumUV[2 * i] + c / 2) / c);
++            chroma[2 * i + 1] = static_cast<uint8_t>((sumUV[2 * i + 1] + c / 2) / c);
++        }
++    });
++
++    if (normal < frames.size()) {
++        const std::array<float, 256> table = darkTable(options.darkStops);
++        std::vector<uint16_t> darkY(ref.y.size()), darkUV(ref.uv.size());
++        Frame first;
++        int used = 0;
++        std::vector<uint8_t> blind(static_cast<size_t>(tilesX) * tilesY);
++        for (int ty = 0; ty < tilesY; ty++) {
++            for (int tx = 0; tx < tilesX; tx++) {
++                const int x0 = tx * kTile, y0 = ty * kTile;
++                blind[static_cast<size_t>(ty) * tilesX + tx] =
++                    clippedShare(&ref.y[static_cast<size_t>(y0) * w + x0], w, std::min(kTile, w - x0), std::min(kTile, h - y0), 4) > 0.2f;
++            }
++        }
++        for (size_t k = normal; k < frames.size(); k++) {
++            const Frame &f = frames[k];
++            if (f.width != w || f.height != h) {
++                continue;
++            }
++            /* Same exposure as the reference, clipped like it, to align them */
++            Frame shown;
++            shown.width = w;
++            shown.height = h;
++            shown.y.resize(f.y.size());
++            std::array<uint8_t, 256> lut;
++            for (int v = 0; v < 256; v++) {
++                lut[v] = static_cast<uint8_t>(std::lround(255 * std::min(table[v], 1.0f)));
++            }
++            parallel(h, 64, [&](int a, int b) {
++                for (size_t i = static_cast<size_t>(a) * w; i < static_cast<size_t>(b) * w; i++) {
++                    shown.y[i] = lut[f.y[i]];
++                }
++            });
++            const std::vector<Vec> found = align(ref, pyramids[stats.reference], shown, pyramid(shown), tilesX, tilesY);
++            std::vector<Vec> motion = found;
++            /* White blocks have nothing to align on: median of the nearest others */
++            for (int ty = 0; ty < tilesY; ty++) {
++                for (int tx = 0; tx < tilesX; tx++) {
++                    if (!blind[static_cast<size_t>(ty) * tilesX + tx]) {
++                        continue;
++                    }
++                    std::vector<int> xs, ys;
++                    for (int ring = 1; ring < std::max(tilesX, tilesY) && xs.size() < 9; ring++) {
++                        for (int j = std::max(0, ty - ring); j <= std::min(tilesY - 1, ty + ring); j++) {
++                            for (int i = std::max(0, tx - ring); i <= std::min(tilesX - 1, tx + ring); i++) {
++                                const size_t t = static_cast<size_t>(j) * tilesX + i;
++                                if (std::max(std::abs(i - tx), std::abs(j - ty)) == ring && !blind[t]) {
++                                    xs.push_back(found[t].x);
++                                    ys.push_back(found[t].y);
++                                }
++                            }
++                        }
++                    }
++                    if (!xs.empty()) {
++                        std::nth_element(xs.begin(), xs.begin() + xs.size() / 2, xs.end());
++                        std::nth_element(ys.begin(), ys.begin() + ys.size() / 2, ys.end());
++                        motion[static_cast<size_t>(ty) * tilesX + tx] = {xs[xs.size() / 2], ys[ys.size() / 2]};
++                    }
++                }
++            }
++            warp(f, motion, tilesX, moved);
++            if (!used++) {
++                first = moved;
++            }
++            /* What moved between the dark images: the first one */
++            parallel(h, 64, [&](int a, int b) {
++                for (size_t i = static_cast<size_t>(a) * w; i < static_cast<size_t>(b) * w; i++) {
++                    darkY[i] = static_cast<uint16_t>(darkY[i] + (std::abs(moved.y[i] - first.y[i]) < 14 ? moved.y[i] : first.y[i]));
++                }
++                for (size_t i = static_cast<size_t>(a / 2) * w; i < static_cast<size_t>(b / 2) * w; i++) {
++                    darkUV[i] = static_cast<uint16_t>(darkUV[i] + (std::abs(moved.uv[i] - first.uv[i]) < 14 ? moved.uv[i] : first.uv[i]));
++                }
++            });
++        }
++
++        if (used) {
++            /* From the fusion to the dark images between these two levels */
++            constexpr float kFrom = 200 * 64, kTo = 240 * 64;
++            auto expand = [&](float level) {
++                const int v = std::clamp(static_cast<int>(level), 0, 254);
++                return table[v] + (table[v + 1] - table[v]) * (level - v);
++            };
++            std::atomic<uint64_t> taken{0};
++            parallel(ch, 16, [&](int a, int b) {
++                uint64_t n = 0;
++                for (int y = a; y < b; y++) {
++                    for (int x = 0; x < cw; x++) {
++                        const size_t o = static_cast<size_t>(2 * y) * w + 2 * x;
++                        const size_t four[4] = {o, o + 1, o + w, o + w + 1};
++                        float share = 0, bright = 0, level = 0;
++                        for (size_t i : four) {
++                            const float m = std::clamp((luma[i] - kFrom) / (kTo - kFrom), 0.0f, 1.0f);
++                            if (m <= 0) {
++                                continue;
++                            }
++                            const float d = static_cast<float>(darkY[i]) / used, e = expand(d);
++                            /* Never darker than what the normal images show */
++                            const float v = std::max(e * kUnit, std::min<float>(luma[i], kTo));
++                            luma[i] = static_cast<uint16_t>(std::min(luma[i] + (v - luma[i]) * m, 65000.0f));
++                            share += m / 4;
++                            bright += e / 4;
++                            level += d / 1020;
++                        }
++                        if (share <= 0 || level <= 0) {
++                            continue;
++                        }
++                        n++;
++                        /* The chroma follows the luma */
++                        const size_t c = static_cast<size_t>(y) * w + 2 * x;
++                        const float s = std::min(bright / level, 6.0f);
++                        for (int i = 0; i < 2; i++) {
++                            const float v = 128 + (static_cast<float>(darkUV[c + i]) / used - 128) * s;
++                            chroma[c + i] = static_cast<uint8_t>(std::clamp(chroma[c + i] + (v - chroma[c + i]) * share + 0.5f, 0.0f, 255.0f));
++                        }
++                    }
++                }
++                taken += n;
++            });
++            stats.recovered = static_cast<float>(taken) / (static_cast<float>(cw) * ch);
++        }
++    }
++
+     /* Base layer at 1/8, and its curve */
+     const int bw = w / 8, bh = h / 8;
+     std::vector<float> base(static_cast<size_t>(bw) * bh);
+@@ -645,10 +819,10 @@ Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, co
+                 for (int j = 0; j < 8; j++) {
+                     const size_t o = static_cast<size_t>(8 * y + j) * w + 8 * x;
+                     for (int i = 0; i < 8; i++) {
+-                        sum += static_cast<float>(sumY[o + i]) / count[o + i];
++                        sum += luma[o + i];
+                     }
+                 }
+-                base[static_cast<size_t>(y) * bw + x] = sum / (64 * 255);
++                base[static_cast<size_t>(y) * bw + x] = sum / (64 * kUnit);
+             }
+         }
+     });
+@@ -657,23 +831,27 @@ Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, co
+      * Black point: without light the noise alone gives a dark grey, which must
+      * not be lifted with the shadows.
+      */
+-    float black = 0;
++    float black = 0, white = 1;
+     if (options.tone) {
+         std::vector<float> sorted;
+         for (size_t i = 0; i < base.size(); i += 5) {
+             sorted.push_back(base[i]);
+         }
+-        std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 100, sorted.end());
+-        black = 0.7f * std::min(sorted[sorted.size() / 100], 0.15f);
++        const size_t low = sorted.size() / 100, high = sorted.size() * 995 / 1000;
++        std::nth_element(sorted.begin(), sorted.begin() + low, sorted.end());
++        black = 0.8f * std::min(sorted[low], 0.2f);
++        std::nth_element(sorted.begin(), sorted.begin() + high, sorted.end());
+         for (float &v : base) {
+             v = std::max(0.0f, (v - black) / (1 - black));
+         }
++        white = std::max(1.0f, 1.05f * (sorted[high] - black) / (1 - black));
+     }
++    stats.white = white;
+     const float black255 = 255 * black, stretch = 1 / (1 - black);
+ 
+     double mean = 0;
+     for (float v : base) {
+-        mean += v;
++        mean += std::min(v, 1.0f);
+     }
+     mean /= std::max<size_t>(base.size(), 1);
+     const float target = static_cast<float>(mean + 0.6 * std::max(0.0, 0.42 - mean));
+@@ -682,7 +860,7 @@ Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, co
+     for (; options.tone && k < most; k += 0.05f) {
+         double m = 0;
+         for (size_t i = 0; i < base.size(); i += 7) {
+-            m += curve(base[i], k);
++            m += curve(base[i], k, white);
+         }
+         if (m * 7 / base.size() >= target) {
+             break;
+@@ -691,22 +869,12 @@ Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, co
+     stats.lift = k;
+     std::vector<float> gain = guided(base, bw, bh, std::max(4, bw / 32), 0.004f);
+     for (float &v : gain) {
+-        v = std::clamp(v, 0.004f, 1.0f);
+-        v = curve(v, k) / v;
++        v = std::clamp(v, 0.004f, white);
++        v = curve(v, k, white) / v;
+     }
+ 
+     /* Chroma: average with the close neighbours only, the eye does not miss it */
+-    std::vector<uint8_t> chroma(sumUV.size()), smooth(sumUV.size());
+-    parallel(ch, 32, [&](int a, int b) {
+-        for (int y = a; y < b; y++) {
+-            const size_t o = static_cast<size_t>(y) * w;
+-            for (int x = 0; x < cw; x++) {
+-                const int c = countUV[o / 2 + x];
+-                chroma[o + 2 * x] = static_cast<uint8_t>((sumUV[o + 2 * x] + c / 2) / c);
+-                chroma[o + 2 * x + 1] = static_cast<uint8_t>((sumUV[o + 2 * x + 1] + c / 2) / c);
+-            }
+-        }
+-    });
++    std::vector<uint8_t> smooth(sumUV.size());
+     const int near = std::clamp(static_cast<int>(std::lround(1.5f * stats.noise)), 2, 10);
+     parallel(ch, 16, [&](int a, int b) {
+         std::vector<int16_t> su(cw), sv(cw), sn(cw);
+@@ -752,7 +920,7 @@ Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, co
+             const size_t o = static_cast<size_t>(c) * w;
+             float *r = rows[(y + 3) % 3].data();
+             for (int x = 0; x < w; x++) {
+-                r[x] = static_cast<float>(sumY[o + x]) / count[o + x];
++                r[x] = luma[o + x] / 64.0f;
+             }
+         };
+         load(a - 1);
+@@ -771,7 +939,7 @@ Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, co
+             for (int x = 1; x < w - 1; x++) {
+                 const float blur = (u[x - 1] + 2 * u[x] + u[x + 1] + 2 * m[x - 1] + 4 * m[x] + 2 * m[x + 1] + l[x - 1] + 2 * l[x] + l[x + 1]) / 16;
+                 const float d = fixed[x] - blur;
+-                const float s = std::max(std::abs(d) - core, 0.0f);
++                const float s = std::min(std::max(std::abs(d) - core, 0.0f), 14.0f); /* no halo on strong edges */
+                 out[x] = fixed[x] + options.sharpen * (d < 0 ? -s : s);
+             }
+ 
+diff --git a/src/plasmacamera/fusion.h b/src/plasmacamera/fusion.h
+index f4c0151..ae124a6 100644
+--- a/src/plasmacamera/fusion.h
++++ b/src/plasmacamera/fusion.h
+@@ -28,6 +28,12 @@ struct Frame {
+ struct Options {
+     bool tone = true; /* lift the shadows */
+     float sharpen = 0.6f;
++    /*
++     * The last darkFrames images are darkStops darker: they give what is white
++     * in the others (HDR).
++     */
++    int darkFrames = 0;
++    float darkStops = 3;
+ };
+ 
+ struct Stats {
+@@ -37,6 +43,8 @@ struct Stats {
+     float noise = 0; /* noise of one image, in levels, mid-tones */
+     float used = 0; /* mean number of images averaged per pixel */
+     float lift = 1; /* slope of the tone curve in the shadows */
++    float white = 1; /* brightest level kept, 1 = white of one image */
++    float recovered = 0; /* share of the image taken from the dark images */
+     int msAlign = 0;
+     int msMerge = 0;
+     int msTone = 0;
+@@ -50,6 +58,9 @@ Frame fromRGB32(const uint8_t *rgb, size_t stride, int width, int height, int r,
+ /* Mean luma, on a grid */
+ float meanLuma(const uint8_t *y, size_t stride, int width, int height, int step = 1);
+ 
++/* Share of the image near white, on a grid */
++float clippedShare(const uint8_t *y, size_t stride, int width, int height, int step = 1);
++
+ /* Fuse the images (at least one) into dst, bytes B G R X */
+ Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, const Options &options = Options());
+ 
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 48e86e5..d772bf8 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -35,6 +35,16 @@ static constexpr int kStillFrames = 3;
+  */
+ static constexpr int kSettleFrames = 14;
+ 
++/*
++ * HDR: when more than kClipped of the image is white, kDarkFrames images
++ * kDarkStops darker follow the burst. They come a few frames after having been
++ * asked for, given up after kDarkWait.
++ */
++static constexpr float kClipped = 0.004f;
++static constexpr int kDarkFrames = 3;
++static constexpr float kDarkStops = 3;
++static constexpr int kDarkWait = 16;
++
+ static int burstLength(float mean)
+ {
+     return mean < 45 ? 15 : mean < 90 ? 8 : 4;
+@@ -125,6 +135,10 @@ void Worker::capture()
+     m_burstLength = 0;
+     m_burstMean = -1;
+     m_burstFrames.clear();
++    m_dark = false;
++    m_darkFrames = 0;
++    m_darkWait = 0;
++    m_darkMean = -1;
+ 
+     if (m_state != State::Running) {
+         return;
+@@ -230,6 +244,10 @@ void Worker::requestNextFrame()
+ 
+     // Load our settings onto the camera request's controls
+     m_settings.set(request->controls());
++    if (m_dark) {
++        request->controls().set(libcamera::controls::AeEnable, false);
++        request->controls().set(libcamera::controls::ExposureValue, -kDarkStops);
++    }
+ 
+     // Queue request in camera for frame
+     m_camera->queueRequest(request);
+@@ -323,7 +341,16 @@ bool Worker::collectBurst()
+         const size_t stride = nv12 ? m_converter.stride() : buffer->metadata().planes()[0].bytesused / height;
+ 
+         m_stillFrame++;
+-        if (!m_burstLength) {
++        if (m_dark) {
++            // Dark images, once the exposure has changed and is stable
++            const float mean = Fusion::meanLuma(data, stride, width, height, 32);
++            if (m_darkFrames || (mean < 0.85f * m_burstMean && m_darkMean >= 0 && std::abs(mean - m_darkMean) <= 0.5f + 0.03f * mean)) {
++                m_burstFrames.push_back(Fusion::fromNV12(data, stride, image->data(1).data(), stride, width, height));
++                m_darkFrames++;
++            }
++            m_darkMean = mean;
++            m_darkWait++;
++        } else if (!m_burstLength) {
+             // On the green for the RGB formats, close enough
+             const float mean = nv12 ? Fusion::meanLuma(data, stride, width, height, 32)
+                                     : Fusion::meanLuma(data + 1, stride, (width - 1) * 4, height, 32);
+@@ -333,7 +360,7 @@ bool Worker::collectBurst()
+             }
+             m_burstMean = mean;
+         }
+-        if (m_burstLength) {
++        if (m_burstLength && !m_dark) {
+             m_burstFrames.push_back(nv12 ? Fusion::fromNV12(data, stride, image->data(1).data(), stride, width, height)
+                                          : Fusion::fromRGB32(data, stride, width, height, 0, 2));
+         }
+@@ -344,7 +371,21 @@ bool Worker::collectBurst()
+         m_freeQueue.enqueue(request);
+     }
+ 
+-    if (m_burstLength && static_cast<int>(m_burstFrames.size()) >= m_burstLength) {
++    bool complete = m_burstLength && static_cast<int>(m_burstFrames.size()) >= m_burstLength;
++    if (complete && !m_dark && nv12 && m_camera->controls().count(&libcamera::controls::AeEnable)
++        && m_camera->controls().count(&libcamera::controls::ExposureValue)) {
++        const Fusion::Frame &f = m_burstFrames.back();
++        if (Fusion::clippedShare(f.y.data(), f.width, f.width, f.height, 16) > kClipped) {
++            m_dark = true;
++            m_burstMean = Fusion::meanLuma(f.y.data(), f.width, f.width, f.height, 32);
++        }
++    }
++    if (m_dark) {
++        complete = m_darkFrames >= kDarkFrames || m_darkWait >= kDarkWait;
++    }
++
++    if (complete) {
++        m_dark = false;
+         setMode(CaptureMode::None);
+         fuseBurst();
+         QMetaObject::invokeMethod(this, [this]() {
+@@ -360,11 +401,14 @@ void Worker::fuseBurst()
+         m_fusionThread->wait();
+         delete m_fusionThread;
+     }
+-    m_fusionThread = QThread::create([this, frames = std::move(m_burstFrames)]() {
++    Fusion::Options options;
++    options.darkFrames = m_darkFrames;
++    options.darkStops = kDarkStops;
++    m_fusionThread = QThread::create([this, options, frames = std::move(m_burstFrames)]() {
+         QImage image(frames[0].width, frames[0].height, QImage::Format_RGB32);
+-        const Fusion::Stats s = Fusion::merge(frames, image.bits(), image.bytesPerLine());
++        const Fusion::Stats s = Fusion::merge(frames, image.bits(), image.bytesPerLine(), options);
+         qInfo().nospace() << "Burst fusion: " << s.frames << " images, " << s.used << " used per pixel, mean " << s.mean << ", noise " << s.noise
+-                          << ", shadows x" << s.lift << ", " << s.msAlign << " + " << s.msMerge << " + " << s.msTone << " ms";
++                          << ", shadows x" << s.lift << ", HDR " << options.darkFrames << " images, " << 100 * s.recovered << " % recovered, white " << s.white << ", " << s.msAlign << " + " << s.msMerge << " + " << s.msTone << " ms";
+         QQueue<QImage> result;
+         result.enqueue(std::move(image));
+         Q_EMIT stillCaptureFrames(result);
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index 7ef1742..ef9e49e 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -154,6 +154,10 @@ private:
+     bool m_burst = false;
+     int m_burstLength = 0; // 0 until the exposure has settled
+     float m_burstMean = -1;
++    bool m_dark = false; // HDR: the requests ask for darker images
++    int m_darkFrames = 0;
++    int m_darkWait = 0;
++    float m_darkMean = -1;
+     std::vector<Fusion::Frame> m_burstFrames;
+     QThread *m_fusionThread = nullptr;
+ 
+-- 
+2.43.0
+

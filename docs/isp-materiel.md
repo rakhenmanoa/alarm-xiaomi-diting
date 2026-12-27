@@ -539,6 +539,28 @@ dedans. La balance des blancs de libcamera linéarisait la sortie avec la puissa
 jaune. Patch libcamera 0023 : elle inverse la table gamma du bloc, divise la chrominance par le
 gain de la CST et avance par pas amortis (exposant 0,35, ±10 %) ; gains stables à ±1 %.
 
+### Noir retiré à moitié (27 déc. 2026)
+
+Voile gris sur les photos arrière : à pose et gain divisés par 64 (`tools/camera/noirs.cpp`), le noir sortait encore à
+37 (HP1) et 55 (S5K4H7) au lieu de 0. Deux causes :
+
+- le champ `0x3e68` du BLS est à l'échelle **N = 18** (noir10 × 256, comme le noir préservé de la balance des
+  blancs) : la valeur 8192 (N = 17) ne retirait que 32 sur 64. Mesuré avec 8192, 12288, 14336, 16384 : noir à 37, 16,
+  1, 0. La mesure du 25 nov. qui concluait à N = 17 est à oublier, et le « bruit des ombres » du 28 nov. était ce
+  reste de noir ;
+- les blocs du S5K4H7 avaient encore l'ancienne table gamma en puissance 1/2,2.
+
+Correction sans refaire les blocs (à lancer pour chaque `bps-params-*.bin`, garder l'original) :
+
+```sh
+tools/camera/bps-gamma.py g.bin 2.2 --srgb --coupe 0 --contraste 0.25
+tools/camera/bps-retouche.py ORIGINAL.bin NOUVEAU.bin --noir 64 --gamma g.bin --saturation 1.2
+```
+
+La boucle d'exposition de libcamera supposait un noir à 48 : patch 0034, noir à 0, et en contre-jour une moyenne d'au
+moins 62 au lieu de s'arrêter dès que 2 % de l'image est blanche. Patch 0033 : `AeEnable` et `ExposureValue`
+(exposition figée puis corrigée, pour les images sombres du HDR ; sert aussi au réglage d'exposition de plasma-camera).
+
 ### Matrice de couleurs selon l'éclairage (28 nov. 2026)
 
 `tools/camera/bps-ccm-table.py TUNED.bin bps-ccm.bin` précalcule les matrices CC 1.3 du fichier

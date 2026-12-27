@@ -25,18 +25,22 @@ static S mes(const FrameBuffer *b) {
 			s.y += .299 * r + .587 * g + .114 * bl; s.u += 128 - .169 * r - .331 * g + .5 * bl; s.v += 128 + .5 * r - .419 * g - .081 * bl; }
 		else { s.y += p[j * st + i]; const uint8_t *q = p + st * h + (j / 2) * st + (i & ~1); s.u += q[0]; s.v += q[1]; } }
 	s.y /= n; s.u /= n; s.v /= n; return s; }
-static int N;
+static int N, sombres, attente; static bool sombre; static float base, precs = -1; constexpr int S = 3;
 static void fini(Request *r) {
 	if (r->status() == Request::RequestCancelled) return;
 	for (auto &[s, b] : r->buffers()) { const uint8_t *p = maps[b]; const int w = sc->size.width, h = sc->size.height, st = sc->stride;
 		float m = rgb ? Fusion::meanLuma(p + 1, st, (w - 1) * 4, h, 32) : Fusion::meanLuma(p, st, w, h, 32);
 		if (still) { if (!stable && seen > 3 && std::abs(m - prec) <= .5f + .02f * m) stable = true; if (seen > 14) stable = true; }
+		if (sombre) { attente++; if (attente <= 18) printf("sombre %d: %.1f (base %.1f)\n", attente, m, base);
+			if (sombres || (m < .85f * base && precs >= 0 && std::abs(m - precs) <= .5f + .03f * m)) { raf.push_back(Fusion::fromNV12(p, st, p + (size_t)st * h, st, w, h)); sombres++; } precs = m; }
 		prec = m;
-		if (still && stable && (int)raf.size() < N) { auto t = std::chrono::steady_clock::now();
+		if (still && stable && !sombre && (int)raf.size() < N) { auto t = std::chrono::steady_clock::now();
 			raf.push_back(rgb ? Fusion::fromRGB32(p, st, w, h, 0, 2) : Fusion::fromNV12(p, st, p + (size_t)st * h, st, w, h));
 			tcopie += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); if (raf.size() == 1) printf("depart image %d moyenne %.1f\n", seen, m); } }
+	if (still && !sombre && (int)raf.size() == N && !rgb && cam->controls().count(&controls::ExposureValue)) { sombre = true; base = prec; const auto &f = raf.back(); printf("part brulee %.2f %%\n", 100 * Fusion::clippedShare(f.y.data(), f.width, f.width, f.height, 16)); }
 	r->reuse(Request::ReuseBuffers);
-	bool go; { std::lock_guard l(mu); ++seen; go = still ? (int)raf.size() < N : seen < want; if (!go) { fin = true; cv.notify_all(); } }
+	if (sombre) { r->controls().set(controls::AeEnable, false); r->controls().set(controls::ExposureValue, -3.0f); }
+	bool go; { std::lock_guard l(mu); ++seen; go = still ? (int)raf.size() < N || (sombre && sombres < S && attente < 18) : seen < want; if (!go) { fin = true; cv.notify_all(); } }
 	if (go) cam->queueRequest(r); }
 static int passe(const char *nom, bool st_, int n) {
 	still = st_; fin = false;
@@ -59,5 +63,6 @@ int main(int c, char **v) {
 	cam->release(); cam.reset(); cm.stop(); if (raf.empty()) return 1;
 	const int w = raf[0].width, h = raf[0].height; std::vector<uint8_t> o((size_t)w * h * 4); std::string n = v[2];
 	Fusion::Options op; op.tone = false; op.sharpen = 0; std::vector<Fusion::Frame> une{ raf[0] }; Fusion::merge(une, o.data(), w * 4, op); ecrire((n + "-1.raw").c_str(), o);
-	auto s = Fusion::merge(raf, o.data(), w * 4); ecrire((n + "-n.raw").c_str(), o); printf("TAILLE %dx%d\n", w, h);
+	std::vector<Fusion::Frame> claires(raf.begin(), raf.begin() + N); Fusion::merge(claires, o.data(), w * 4); ecrire((n + "-s.raw").c_str(), o);
+	Fusion::Options hdr; hdr.darkFrames = sombres; auto s = Fusion::merge(raf, o.data(), w * 4, hdr); printf("sombres %d blanc %.2f recupere %.2f %%\n", sombres, s.white, 100 * s.recovered); ecrire((n + "-n.raw").c_str(), o); printf("TAILLE %dx%d\n", w, h);
 	printf("fusion: %d images ref %d moyenne %.1f bruit %.2f utilisees %.1f ombres x%.2f ; %d + %d + %d ms\n", s.frames, s.reference, s.mean, s.noise, s.used, s.lift, s.msAlign, s.msMerge, s.msTone); }

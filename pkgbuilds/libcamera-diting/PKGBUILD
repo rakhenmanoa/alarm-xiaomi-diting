@@ -6,7 +6,7 @@ pkgname=libcamera-diting
 _tag=v0.7.0
 _ditingcommit=c68ff47db94792fb5fd608e98d1ae489c2e592b1
 pkgver=0.7.0
-pkgrel=43
+pkgrel=46
 pkgdesc="libcamera avec la prise en charge des caméras du Xiaomi diting"
 arch=(aarch64)
 url="https://libcamera.org"
@@ -47,8 +47,10 @@ source=("libcamera::git+https://github.com/libcamera-org/libcamera.git#tag=${_ta
         0029-pipeline-simple-BPS-files-per-sensor-model.patch
         0030-pipeline-simple-Scale-the-BPS-images-with-the-Qualco.patch
         0031-pipeline-simple-Keep-the-exposure-of-the-software-IS.patch
-        0032-pipeline-simple-Set-VBLANK-before-the-exposure-when-.patch)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+        0032-pipeline-simple-Set-VBLANK-before-the-exposure-when-.patch
+        0033-pipeline-simple-AeEnable-and-ExposureValue-for-the-B.patch
+        0034-pipeline-simple-BPS-exposure-loop-with-the-black-at-.patch)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd libcamera
@@ -106,6 +108,10 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0031-pipeline-simple-Keep-the-exposure-of-the-software-IS.patch"
   # retour à l'aperçu avec le BPS : VBLANK réglé avant l'exposition, sinon elle est bornée
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0032-pipeline-simple-Set-VBLANK-before-the-exposure-when-.patch"
+  # réglages AeEnable et ExposureValue avec le BPS (images sombres du HDR)
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0033-pipeline-simple-AeEnable-and-ExposureValue-for-the-B.patch"
+  # boucle d'exposition du BPS avec un noir à 0 (blocs corrigés, tools/camera/bps-retouche.py)
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0034-pipeline-simple-BPS-exposure-loop-with-the-black-at-.patch"
 }
 build() {
   arch-meson libcamera build \

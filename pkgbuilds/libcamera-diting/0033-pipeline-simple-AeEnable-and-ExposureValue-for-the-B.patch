@@ -1,0 +1,172 @@
+From 1064754fa0782c3c109285b54003ddcdfa16f125 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 06:40:13 +0300
+Subject: [PATCH] pipeline: simple: AeEnable and ExposureValue for the BPS path
+
+With the loop on, ExposureValue moves its target. With AeEnable false the
+exposure, the white balance and the focus are frozen, and ExposureValue
+applies to the frozen exposure: exposure brackets for HDR photos.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 94 ++++++++++++++++++++----
+ 1 file changed, 78 insertions(+), 16 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index d8e2525..12f6c68 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -311,6 +311,17 @@ public:
+ 	void resetVblank();
+ 	void swExposureStart();
+ 	void bpsAeProcess(const FrameBuffer *buffer);
++	/*
++	 * AeEnable and ExposureValue. With the loop on, the value moves its
++	 * target; with the loop off, everything is frozen (exposure, white
++	 * balance, focus) and the value applies to the frozen exposure, for
++	 * brackets.
++	 */
++	void bpsAeControls(const ControlList &controls);
++	void bpsAeSend(double total);
++	bool bpsAeFrozen_ = false;
++	double bpsEv_ = 0.0;
++	double bpsEvSent_ = 0.0;
+ 	bool bpsAe_ = false;
+ 	unsigned int bpsAeFrame_ = 0;
+ 	int32_t bpsExposure_ = 0;
+@@ -819,6 +830,14 @@ int SimpleCameraData::init()
+ 			auto *m2m = dynamic_cast<V4L2M2MConverter *>(converter_.get());
+ 			if (bps_ && m2m && pipe->bpsScaler())
+ 				ipe_ = m2m->setScaler(pipe->bpsScaler());
++
++			if (bps_)
++				controlInfo_ = ControlInfoMap(
++					ControlInfoMap::Map{
++						{ &controls::AeEnable, ControlInfo(false, true, true) },
++						{ &controls::ExposureValue, ControlInfo(-6.0f, 4.0f, 0.0f) },
++					},
++					controls::controls);
+ 		}
+ 	}
+ 
+@@ -1298,6 +1317,8 @@ void SimpleCameraData::bpsAeStart()
+ 			      bpsGainMin_, bpsGainMax_);
+ 	bpsAeFrame_ = 0;
+ 	bpsAe_ = true;
++	bpsAeFrozen_ = false;
++	bpsEvSent_ = 0.0;
+ 
+ 	/* Share of the image allowed near white, in percent */
+ 	bpsAeClip_ = 0.04;
+@@ -1812,8 +1833,56 @@ void SimpleCameraData::bpsAbfUpdate()
+ 		<< " (sensor gain " << gain << ")";
+ }
+ 
++void SimpleCameraData::bpsAeControls(const ControlList &controls)
++{
++	if (!bpsAe_)
++		return;
++
++	bpsEv_ = std::clamp<double>(controls.get(controls::ExposureValue).value_or(0.0f), -6.0, 4.0);
++	const bool frozen = !controls.get(controls::AeEnable).value_or(true);
++	const double sent = frozen ? bpsEv_ : 0.0;
++
++	/* A change of the frozen exposure, or back to the one of the loop */
++	if (sent != bpsEvSent_) {
++		bpsEvSent_ = sent;
++		bpsAeSend(static_cast<double>(bpsExposure_) * bpsGain_ * std::pow(2.0, sent));
++	}
++	/* Do not measure the images still taken with the other exposure */
++	if (bpsAeFrozen_ && !frozen)
++		bpsAeFrame_ = 1;
++	bpsAeFrozen_ = frozen;
++}
++
++/* Set exposure x gain, the longest exposure first; the loop is not told */
++void SimpleCameraData::bpsAeSend(double total)
++{
++	const int32_t exposure = static_cast<int32_t>(std::clamp<double>(total / bpsGainMin_,
++									 bpsExposureMin_, bpsExposureMax_));
++	const int32_t gain = static_cast<int32_t>(std::clamp<double>(total / exposure,
++								     bpsGainMin_, bpsGainMax_));
++
++	ControlList ctrls(sensor_->controls());
++	if (bpsVblank_ >= 0) {
++		const int32_t vblank = std::max(bpsVblankMin_,
++						exposure + bpsExposureMargin_ -
++						static_cast<int32_t>(bpsSensorSize_.height));
++		if (vblank != bpsVblank_) {
++			ctrls.set(V4L2_CID_VBLANK, vblank);
++			bpsVblank_ = vblank;
++		}
++	}
++	ctrls.set(V4L2_CID_EXPOSURE, exposure);
++	ctrls.set(V4L2_CID_ANALOGUE_GAIN, gain);
++	setSensorControls(ctrls, ControlList());
++	LOG(SimplePipeline, Debug)
++		<< "BPS exposure loop: sent exposure " << exposure << ", gain " << gain;
++}
++
+ void SimpleCameraData::bpsAeProcess(const FrameBuffer *buffer)
+ {
++	if (bpsAeFrozen_)
++		return;
++
+ 	if (bpsAfState_ != BpsAfState::Off)
+ 		bpsAfProcess(buffer);
+ 	bpsAeMeasure(buffer);
+@@ -2359,7 +2428,8 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 	 */
+ 	constexpr double kBlack = 48.0;
+ 	constexpr double kTarget = 115.0;
+-	double ratio = (kTarget - kBlack) / std::max(mean - kBlack, 1.0);
++	const double target = kBlack + (kTarget - kBlack) * std::pow(2.0, bpsEv_ / 2.2);
++	double ratio = (target - kBlack) / std::max(mean - kBlack, 1.0);
+ 	double factor = std::sqrt(std::pow(ratio, 2.2));
+ 	factor = std::clamp(factor, 0.5, 2.0);
+ 	/*
+@@ -2367,9 +2437,10 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 	 * darker while too much of it is, down to a mean that still shows the
+ 	 * shadows. A bit of sky may stay white.
+ 	 */
+-	if (brightRatio > 0.5 * bpsAeClip_ && factor > 1.0)
++	const bool protect = bpsEv_ <= 0.0; /* a positive value asks for more light */
++	if (protect && brightRatio > 0.5 * bpsAeClip_ && factor > 1.0)
+ 		factor = 1.0;
+-	if (brightRatio > bpsAeClip_ && mean > 80.0)
++	if (protect && brightRatio > bpsAeClip_ && mean > 80.0)
+ 		factor = std::min(factor, brightRatio > 2 * bpsAeClip_ ? 0.8 : 0.9);
+ 
+ 	LOG(SimplePipeline, Debug)
+@@ -2395,19 +2466,7 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 	bpsExposure_ = exposure;
+ 	bpsGain_ = gain;
+ 
+-	ControlList ctrls(sensor_->controls());
+-	if (bpsVblank_ >= 0) {
+-		const int32_t vblank = std::max(bpsVblankMin_,
+-						exposure + bpsExposureMargin_ -
+-						static_cast<int32_t>(bpsSensorSize_.height));
+-		if (vblank != bpsVblank_) {
+-			ctrls.set(V4L2_CID_VBLANK, vblank);
+-			bpsVblank_ = vblank;
+-		}
+-	}
+-	ctrls.set(V4L2_CID_EXPOSURE, exposure);
+-	ctrls.set(V4L2_CID_ANALOGUE_GAIN, gain);
+-	setSensorControls(ctrls, ControlList());
++	bpsAeSend(static_cast<double>(exposure) * gain);
+ 	if (bpsLineTime_ > 0) {
+ 		bpsLastExposureTime_ = exposure * bpsLineTime_;
+ 		bpsLastGain_ = gain;
+@@ -3348,6 +3407,9 @@ int SimplePipelineHandler::queueRequestDevice(Camera *camera, Request *request)
+ 		}
+ 	}
+ 
++	if (data->bps_)
++		data->bpsAeControls(request->controls());
++
+ 	data->frameInfo_.create(request, metadataRequired);
+ 	if (data->useConversion_) {
+ 		data->conversionQueue_.push({ request, std::move(buffers) });
+-- 
+2.43.0
+

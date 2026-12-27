@@ -1,0 +1,75 @@
+From c596f6252089c94b2f38b80c155a000b1bf87ce7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 06:50:58 +0300
+Subject: [PATCH] pipeline: simple: BPS exposure loop with the black at 0
+
+The black level was only half subtracted by the parameter blocks (BLS
+value on 17 bits instead of 18): black came out at 37 to 55, and the loop
+measured above 48. With the right blocks it is at 0.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 28 +++++++++++-------------
+ 1 file changed, 13 insertions(+), 15 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 12f6c68..8e8c5bb 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -2372,8 +2372,7 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 
+ 	/*
+ 	 * White balance, grey world on the processed image: mean linear R, G,
+-	 * B of the mid tones (BT.601 full range NV12, black of the BPS gamma
+-	 * at about 48), then half steps of the gains towards a neutral mean.
++	 * B of the mid tones (BT.601 full range NV12, black at 0), then half steps of the gains towards a neutral mean.
+ 	 * The colour matrix keeps grey grey, so this converges on the gains.
+ 	 */
+ 	if (bpsAwb_ && map.planes().size() >= 2 &&
+@@ -2392,7 +2391,7 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 			const uint8_t *cl = uv + static_cast<size_t>(j / 2) * stride;
+ 			for (unsigned int i = stepX / 2; i < width; i += stepX) {
+ 				const double Y = line[i];
+-				if (Y < 70 || Y > 235)
++				if (Y < 45 || Y > 235)
+ 					continue;
+ 				const double U = (cl[(i & ~1u)] - 128.0) * chroma;
+ 				const double V = (cl[(i & ~1u) + 1] - 128.0) * chroma;
+@@ -2422,25 +2421,24 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 	}
+ 
+ 	/*
+-	 * Target in the gamma-encoded output; the BPS gamma table keeps about
+-	 * 48 for black, so measure above it. Half steps in the linear domain
+-	 * keep the loop steady.
++	 * Target in the gamma-encoded output, black at 0. Half steps in the
++	 * linear domain keep the loop steady.
+ 	 */
+-	constexpr double kBlack = 48.0;
+-	constexpr double kTarget = 115.0;
+-	const double target = kBlack + (kTarget - kBlack) * std::pow(2.0, bpsEv_ / 2.2);
+-	double ratio = (target - kBlack) / std::max(mean - kBlack, 1.0);
++	constexpr double kTarget = 100.0;
++	double ratio = kTarget * std::pow(2.0, bpsEv_ / 2.2) / std::max(mean, 1.0);
+ 	double factor = std::sqrt(std::pow(ratio, 2.2));
+ 	factor = std::clamp(factor, 0.5, 2.0);
+ 	/*
+-	 * Highlights: no brighter once part of the image is near white, and
+-	 * darker while too much of it is, down to a mean that still shows the
+-	 * shadows. A bit of sky may stay white.
++	 * Highlights: once part of the image is near white, no brighter than a
++	 * mean that still shows the shadows, and darker while too much of it
++	 * is. Against the light, the room matters more than the window, that
++	 * a bracket can bring back.
+ 	 */
+ 	const bool protect = bpsEv_ <= 0.0; /* a positive value asks for more light */
++	constexpr double kFloor = 62.0;
+ 	if (protect && brightRatio > 0.5 * bpsAeClip_ && factor > 1.0)
+-		factor = 1.0;
+-	if (protect && brightRatio > bpsAeClip_ && mean > 80.0)
++		factor = std::clamp(std::sqrt(std::pow(kFloor / std::max(mean, 1.0), 2.2)), 1.0, factor);
++	if (protect && brightRatio > bpsAeClip_ && mean > kFloor + 10.0)
+ 		factor = std::min(factor, brightRatio > 2 * bpsAeClip_ ? 0.8 : 0.9);
+ 
+ 	LOG(SimplePipeline, Debug)
+-- 
+2.43.0
+

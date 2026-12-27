@@ -16,18 +16,17 @@ DumpRegConfig (camera.qcom.so, sauvegarde HyperOS) :
                                   égal sur les quatre canaux, crée du bruit coloré dans les ombres
                                   (rouge, turquoise) ; 0x8000 écrase les ombres, 0x1ffff tout.
 N est l'échelle interne du décalage ; le noir mesuré sur 10 bits est multiplié par 2^(N-10).
-Mesuré sur le téléphone le 25 nov. 2026 (HP1, photo de test, gamma sans noir) : le décalage doit
-être donné à l'échelle N = 17 (noir de 67 sur 10 bits -> 8576) ; à N = 14 il est sans effet, à N = 18
-il est deux fois trop fort.
+Échelle N = 18 (noir de 64 sur 10 bits -> 16384), mesurée le 27 déc. 2026 à lumière presque nulle ;
+N = 17, retenu en novembre, ne retirait que la moitié du noir.
 Le noir mesuré sur 10 bits est multiplié par 2^(N-10). L'interrupteur est l'octet 1060 de
 BpsIQSettings (--iq 1060,1, et le découpage doit être recalculé avec cet interrupteur).
 
-Usage : bps-bls.py NOIR10 [N=17] [SEUIL10] [S0,S1,S2,S3]   (affiche la liste adresse,valeur pour --regs)
+Usage : bps-bls.py NOIR10 [N=18] [SEUIL10] [S0,S1,S2,S3]   (affiche la liste adresse,valeur pour --regs)
         NOIR10 : niveau de noir sur 10 bits (ex. 67)"""
 import sys
 
 noir10 = float(sys.argv[1])
-n = int(sys.argv[2]) if len(sys.argv) > 2 else 17
+n = int(sys.argv[2]) if len(sys.argv) > 2 else 18
 full = 1 << n
 noir = min(round(noir10 * (full >> 10)), full - 1)
 gain = max(0, min(0x1ffff, int(full / (full - noir) * 2048)))   # Q11
