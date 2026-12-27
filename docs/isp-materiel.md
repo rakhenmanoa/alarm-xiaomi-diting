@@ -708,6 +708,14 @@ l'éclaircissement des ombres de la fusion porte à 50. `plasma-camera-diting` 0
 teintes roses à 8 pixels au plus d'un pixel blanc ou d'un point saturé isolé (sombre des quatre
 côtés) ; un objet rose, même pâle et très éclairé, ne change pas.
 
+L'aperçu et le 50 Mpx (0021) suivent la même règle dans la conversion NV12 vers RVB : 0,4 ms de plus par
+image en 1080p, 2,8 ms si un tiers de l'image est blanc.
+
+**Réglette d'exposition (libcamera 0042)** : en pièce sombre la boucle, déjà au maximum du capteur,
+rattrapait toute correction négative, et une positive n'avait plus de marge. La correction part
+maintenant de ce que le capteur peut donner ; une correction positive allonge la pose jusqu'à 1/15 s
+(moyenne de l'image de 28 à 85 en 1×, de 40 à 98 au zoom, contre 47 figé). L'aperçu ralentit d'autant.
+
 **Récupération de canal, à ne pas réessayer telle quelle** : le constructeur la règle avec les poids
 16, 16, 16 (`0x388c`), le seuil 262143 divisé par la marge (`0x3890`, bits 13-31), l'étendue 12 et une
 marge de 1,5 (gains divisés d'autant). Avec le découpage actuel, le BPS se bloque (délai dépassé) et il
