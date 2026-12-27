@@ -1,0 +1,124 @@
+From 0d9d680cc244dd006b2b596db947c11ac835be97 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 08:12:20 +0300
+Subject: [PATCH] libcamera: simple: BPS exposure correction at once (diting)
+
+Apply the exposure value directly instead of through half steps, do not start
+a focus search for it, and do not let the protection of the highlights undo
+a negative one.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 57 +++++++++++++++++++++---
+ 1 file changed, 52 insertions(+), 5 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index ffcecf4..c8ccb8c 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -322,6 +322,8 @@ public:
+ 	bool bpsAeFrozen_ = false;
+ 	double bpsEv_ = 0.0;
+ 	double bpsEvSent_ = 0.0;
++	double bpsEvLoop_ = 0.0; /* value the exposure of the loop stands for */
++	double bpsAeBase_ = 100.0; /* mean the scene settles at without correction */
+ 	bool bpsAe_ = false;
+ 	unsigned int bpsAeFrame_ = 0;
+ 	int32_t bpsExposure_ = 0;
+@@ -1918,6 +1920,11 @@ void SimpleCameraData::bpsAbfUpdate()
+ 		<< " (sensor gain " << gain << ")";
+ }
+ 
++namespace {
++/* Images for the exposure to settle after a correction */
++constexpr unsigned int kBpsAfEvWait = 12;
++} /* namespace */
++
+ void SimpleCameraData::bpsAeControls(const ControlList &controls)
+ {
+ 	if (!bpsAe_)
+@@ -1927,6 +1934,34 @@ void SimpleCameraData::bpsAeControls(const ControlList &controls)
+ 	const bool frozen = !controls.get(controls::AeEnable).value_or(true);
+ 	const double sent = frozen ? bpsEv_ : 0.0;
+ 
++	/*
++	 * A correction asked by the user: at once, the loop only refines. The
++	 * scene did not change, so take a new focus reference instead of a
++	 * search.
++	 */
++	if (!frozen && bpsEv_ != bpsEvLoop_) {
++		const double total = static_cast<double>(bpsExposure_) * bpsGain_ *
++				     std::pow(2.0, bpsEv_ - bpsEvLoop_);
++		bpsEvLoop_ = bpsEv_;
++		bpsExposure_ = static_cast<int32_t>(std::clamp<double>(total / bpsGainMin_,
++								       bpsExposureMin_, bpsExposureMax_));
++		bpsGain_ = static_cast<int32_t>(std::clamp<double>(total / bpsExposure_,
++								   bpsGainMin_, bpsGainMax_));
++		if (sent == bpsEvSent_)
++			bpsAeSend(static_cast<double>(bpsExposure_) * bpsGain_);
++		if (bpsLineTime_ > 0) {
++			bpsLastExposureTime_ = bpsExposure_ * bpsLineTime_;
++			bpsLastGain_ = bpsGain_;
++		}
++		bpsAeFrame_ = 1;
++		if (bpsAfState_ == BpsAfState::Locked) {
++			bpsAfNeedRef_ = true;
++			bpsAfWait_ = std::max(bpsAfWait_, kBpsAfEvWait);
++			bpsAfChanged_ = 0;
++			bpsAfSteady_ = 0;
++		}
++	}
++
+ 	/* A change of the frozen exposure, or back to the one of the loop */
+ 	if (sent != bpsEvSent_) {
+ 		bpsEvSent_ = sent;
+@@ -2495,11 +2530,17 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 	const unsigned int stepY = std::max(height / 48, 1u);
+ 	uint64_t sum = 0;
+ 	unsigned int count = 0, bright = 0;
++	/*
++	 * With a negative correction, count what would be near white without
++	 * it: the protection of the highlights must not undo the correction.
++	 */
++	const double evScale = std::pow(2.0, bpsEv_ / 2.2);
++	const uint8_t brightLevel = static_cast<uint8_t>(245.0 * std::min(evScale, 1.0));
+ 	for (unsigned int j = stepY / 2; j < height; j += stepY) {
+ 		const uint8_t *line = y + static_cast<size_t>(j) * stride;
+ 		for (unsigned int i = stepX / 2; i < width; i += stepX) {
+ 			sum += line[i];
+-			bright += line[i] >= 245;
++			bright += line[i] >= brightLevel;
+ 			count++;
+ 		}
+ 	}
+@@ -2564,7 +2605,10 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 	 * linear domain keep the loop steady.
+ 	 */
+ 	constexpr double kTarget = 100.0;
+-	double ratio = kTarget * std::pow(2.0, bpsEv_ / 2.2) / std::max(mean, 1.0);
++	const bool protect = bpsEv_ <= 0.0; /* a positive value asks for more light */
++	/* The scene as it would be without the correction */
++	const double scene = std::max(mean / evScale, 1.0);
++	double ratio = (protect ? kTarget : bpsAeBase_) / scene;
+ 	double factor = std::sqrt(std::pow(ratio, 2.2));
+ 	factor = std::clamp(factor, 0.5, 2.0);
+ 	/*
+@@ -2573,11 +2617,14 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 	 * is. Against the light, the room matters more than the window, that
+ 	 * a bracket can bring back.
+ 	 */
+-	const bool protect = bpsEv_ <= 0.0; /* a positive value asks for more light */
+ 	constexpr double kFloor = 62.0;
++	/* A positive correction starts from the protected exposure too */
++	if (protect)
++		bpsAeBase_ = brightRatio > 0.5 * bpsAeClip_ ?
++			     std::clamp(scene, kFloor, kTarget) : kTarget;
+ 	if (protect && brightRatio > 0.5 * bpsAeClip_ && factor > 1.0)
+-		factor = std::clamp(std::sqrt(std::pow(kFloor / std::max(mean, 1.0), 2.2)), 1.0, factor);
+-	if (protect && brightRatio > bpsAeClip_ && mean > kFloor + 10.0)
++		factor = std::clamp(std::sqrt(std::pow(kFloor / scene, 2.2)), 1.0, factor);
++	if (protect && brightRatio > bpsAeClip_ && scene > kFloor + 10.0)
+ 		factor = std::min(factor, brightRatio > 2 * bpsAeClip_ ? 0.8 : 0.9);
+ 
+ 	LOG(SimplePipeline, Debug)
+-- 
+2.43.0
+

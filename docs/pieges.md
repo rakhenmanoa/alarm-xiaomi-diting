@@ -54,3 +54,18 @@ Retour au [README principal](../README.md).
   GCC 16.
 - Après un échec de `makepkg`, relancez avec **`-C`** : les fichiers créés par les patches restent
   sinon dans `src/`.
+
+## Commandes de plasma-camera qui semblent ne pas répondre
+
+Ce n'était pas le rendu : 5 ms par image sur le GPU à sa fréquence minimale
+(`QSG_RENDER_TIMING=1`), sur un écran virtuel. Les causes trouvées :
+
+- la molette d'exposition envoyait sa valeur au premier contact, et partait
+  de -2 : remplacée par un curseur qui part de la valeur de la caméra ;
+- un changement d'exposition passait pour un changement de scène et lançait
+  une recherche de mise au point ;
+- la protection des hautes lumières annulait une correction négative ;
+- une fenêtre de mise au point identique ne relance pas de recherche : l'appli
+  la change d'un rien quand on retouche le même point ;
+- le bouton de zoom disparaissait pendant le calcul d'une photo : la demande
+  est maintenant gardée et appliquée après.

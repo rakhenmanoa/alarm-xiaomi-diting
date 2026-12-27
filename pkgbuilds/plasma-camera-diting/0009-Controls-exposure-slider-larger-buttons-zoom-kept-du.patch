@@ -1,0 +1,431 @@
+From c36513da70c499b456069b423fea4f459c7c8d2c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 08:12:19 +0300
+Subject: [PATCH] Controls: exposure slider, larger buttons, zoom kept during a
+ photo (diting)
+
+The tumbler of the exposure sent -2 at the first touch. Touches beside the
+buttons moved the focus, the zoom button vanished while a photo was computed,
+the same point touched twice did not focus again.
+---
+ src/contents/ui/camera/CameraControls.qml     |  5 ++
+ .../ui/camera/CameraExtraControls.qml         | 43 ++++++---
+ src/contents/ui/camera/CameraPage.qml         |  3 +-
+ .../ui/camera/ExposureSelectStrip.qml         | 89 +++++++++----------
+ src/contents/ui/camera/FocusSelectStrip.qml   |  6 +-
+ src/plasmacamera.cpp                          | 21 ++++-
+ src/plasmacamera.h                            |  3 +
+ src/plasmacamera/settings.cpp                 |  5 +-
+ src/plasmacamera/settings.h                   |  1 +
+ 9 files changed, 110 insertions(+), 66 deletions(-)
+
+diff --git a/src/contents/ui/camera/CameraControls.qml b/src/contents/ui/camera/CameraControls.qml
+index 70bc658..538751f 100644
+--- a/src/contents/ui/camera/CameraControls.qml
++++ b/src/contents/ui/camera/CameraControls.qml
+@@ -31,6 +31,11 @@ Rectangle {
+     height: controlsLayout.implicitHeight
+     color: Qt.rgba(0, 0, 0, 0.3)
+ 
++    // A touch beside a button is not a touch on the viewfinder
++    MouseArea {
++        anchors.fill: parent
++    }
++
+     ColumnLayout {
+         id: controlsLayout
+         width: parent.width
+diff --git a/src/contents/ui/camera/CameraExtraControls.qml b/src/contents/ui/camera/CameraExtraControls.qml
+index 24bdb37..fa7c1e2 100644
+--- a/src/contents/ui/camera/CameraExtraControls.qml
++++ b/src/contents/ui/camera/CameraExtraControls.qml
+@@ -16,6 +16,7 @@ Rectangle {
+     required property bool audioRecordingEnabled
+     required property bool audioRecordingEnabledShown
+     required property bool exposureValueEnabled
++    required property real exposureValue
+     required property bool manualFocusEnabled
+     required property bool zoomEnabled
+     required property bool zoomActive
+@@ -28,9 +29,17 @@ Rectangle {
+     signal manualFocusAutoRequested()
+     signal zoomRequested(zoom: bool)
+ 
++    // Large enough for a thumb
++    readonly property real buttonSize: Kirigami.Units.gridUnit * 3
++
+     height: controlsLayout.implicitHeight
+     color: Qt.rgba(0, 0, 0, 0.3)
+ 
++    // A touch beside a button is not a touch on the viewfinder
++    MouseArea {
++        anchors.fill: parent
++    }
++
+     ColumnLayout {
+         id: controlsLayout
+         spacing: Kirigami.Units.smallSpacing
+@@ -46,26 +55,27 @@ Rectangle {
+ 
+             spacing: Kirigami.Units.largeSpacing
+             Layout.fillWidth: true
+-            Layout.topMargin: Kirigami.Units.largeSpacing
+-            Layout.bottomMargin: Kirigami.Units.largeSpacing
++            Layout.topMargin: Kirigami.Units.smallSpacing
++            Layout.bottomMargin: Kirigami.Units.smallSpacing
+ 
+             Item { Layout.fillWidth: true }
+ 
+             QQC2.ToolButton {
+                 id: audioRecordingButton
++                Layout.preferredWidth: root.buttonSize
++                Layout.preferredHeight: root.buttonSize
+                 icon.name: root.audioRecordingEnabled ? 'microphone-sensitivity-high-symbolic' : 'microphone-sensitivity-muted-symbolic'
+                 icon.color: 'white'
+                 text: root.audioRecordingEnabled ? i18n("Microphone is enabled") : i18n("Microphone is disabled")
+                 display: QQC2.ToolButton.IconOnly
+                 visible: root.audioRecordingEnabledShown
+                 onClicked: root.audioEnabledChangeRequested(!root.audioRecordingEnabled)
+-
+-                QQC2.ToolTip.visible: down
+-                QQC2.ToolTip.text: text
+             }
+ 
+             QQC2.ToolButton {
+                 id: zoomButton
++                Layout.preferredWidth: root.buttonSize
++                Layout.preferredHeight: root.buttonSize
+                 text: root.zoomActive ? "2×" : "1×"
+                 display: QQC2.ToolButton.TextOnly
+                 font.weight: Font.Bold
+@@ -79,19 +89,25 @@ Rectangle {
+ 
+             QQC2.ToolButton {
+                 id: exposureControlsButton
++                Layout.preferredWidth: root.buttonSize
++                Layout.preferredHeight: root.buttonSize
+                 icon.name: 'lighttable' // TODO: find better icon
+                 icon.color: "white"
+                 text: i18n("Exposure")
+                 display: QQC2.ToolButton.IconOnly
+                 visible: root.exposureValueEnabled
+-                onClicked: exposureSelectStrip.shown = !exposureSelectStrip.shown
+-
+-                QQC2.ToolTip.visible: down
+-                QQC2.ToolTip.text: text
++                checkable: true
++                checked: exposureSelectStrip.shown
++                onClicked: {
++                    exposureSelectStrip.shown = !exposureSelectStrip.shown;
++                    focusSelectStrip.shown = false;
++                }
+             }
+ 
+             QQC2.ToolButton {
+                 id: focusControlsButton
++                Layout.preferredWidth: root.buttonSize
++                Layout.preferredHeight: root.buttonSize
+                 icon.name: manualFocusActive ? 'crosshairs' : 'crosshairs-symbolic'
+                 icon.color: "white"
+                 text: i18n("Manual Focus")
+@@ -99,10 +115,10 @@ Rectangle {
+                 visible: root.manualFocusEnabled
+                 checkable: true
+                 checked: focusSelectStrip.shown
+-                onClicked: focusSelectStrip.shown = !focusSelectStrip.shown
+-
+-                QQC2.ToolTip.visible: down
+-                QQC2.ToolTip.text: text
++                onClicked: {
++                    focusSelectStrip.shown = !focusSelectStrip.shown;
++                    exposureSelectStrip.shown = false;
++                }
+             }
+ 
+             Item { Layout.fillWidth: true }
+@@ -112,6 +128,7 @@ Rectangle {
+             id: exposureSelectStrip
+             visible: root.exposureValueEnabled
+             shown: false // Set by exposureControlsButton
++            exposureValue: root.exposureValue
+ 
+             onExposureValueRequested: (value) => root.exposureValueRequested(value)
+             Layout.fillWidth: true
+diff --git a/src/contents/ui/camera/CameraPage.qml b/src/contents/ui/camera/CameraPage.qml
+index ef73ca7..89970ed 100644
+--- a/src/contents/ui/camera/CameraPage.qml
++++ b/src/contents/ui/camera/CameraPage.qml
+@@ -121,7 +121,8 @@ Kirigami.Page {
+             audioRecordingEnabled: root.captureSession.audioRecordingEnabled
+             audioRecordingEnabledShown: root.captureMode === CameraPage.CaptureMode.Video && !root.captureSession.isRecordingVideo && !root.captureSession.isSavingVideo
+             exposureValueEnabled: root.camera.exposureValueAvailable
+-            zoomEnabled: root.camera.zoomAvailable && !root.camera.busy
++            exposureValue: root.camera.exposureValue
++            zoomEnabled: root.camera.zoomAvailable
+             zoomActive: root.camera.zoom
+             manualFocusEnabled: root.camera.manualFocusAvailable
+             manualFocusActive: root.camera.manualFocusSet
+diff --git a/src/contents/ui/camera/ExposureSelectStrip.qml b/src/contents/ui/camera/ExposureSelectStrip.qml
+index d9b872c..284479a 100644
+--- a/src/contents/ui/camera/ExposureSelectStrip.qml
++++ b/src/contents/ui/camera/ExposureSelectStrip.qml
+@@ -10,14 +10,22 @@ import org.kde.kirigami as Kirigami
+ Item {
+     id: root
+ 
+-    // TODO: read value of exposure before opening
+-
+     // Whether the component should be shown
+     required property bool shown
+ 
++    // Exposure value of the camera
++    required property real exposureValue
++
+     // When an exposure value has been selected
+     signal exposureValueRequested(value: real)
+ 
++    // Follow the camera (another one starts at 0), but not under the finger
++    onExposureValueChanged: {
++        if (!exposureSlider.pressed) {
++            exposureSlider.value = root.exposureValue;
++        }
++    }
++
+     implicitHeight: shown ? columnLayout.implicitHeight : 0
+     clip: true
+ 
+@@ -28,67 +36,56 @@ Item {
+         }
+     }
+ 
+-    FontMetrics {
+-        id: fontMetrics
+-    }
+-
+     ColumnLayout {
+         id: columnLayout
+-        spacing: Kirigami.Units.smallSpacing
++        spacing: 0
+         anchors.left: parent.left
+         anchors.right: parent.right
+         anchors.top: parent.top
+ 
++        Kirigami.Theme.inherit: false
++        Kirigami.Theme.colorSet: Kirigami.Theme.Complementary
++
+         QQC2.Label {
+             Layout.topMargin: Kirigami.Units.smallSpacing
+             Layout.fillWidth: true
+-            text: i18n("Exposure Value")
++            text: i18n("Exposure Value") + "  " + (exposureSlider.value > 0 ? "+" : "") + exposureSlider.value.toLocaleString(Qt.locale(), 'f', 2)
+             horizontalAlignment: Text.AlignHCenter
+             font.weight: Font.Bold
+             font.pointSize: Kirigami.Theme.smallFont.pointSize
++            color: "white"
+         }
+ 
+-        Item {
++        RowLayout {
+             Layout.fillWidth: true
+-            implicitHeight: Kirigami.Units.gridUnit * 2
+-            clip: true
+-
+-            // The tumbler does some weird things with rotation, don't put it in layout
+-            QQC2.Tumbler {
+-                id: exposureTumbler
+-                anchors.centerIn: parent
+-
+-                wrap: false
+-                implicitHeight: Kirigami.Units.gridUnit * 25
+-
+-                // TODO: read minimum and maximum from Settings, and generate these values
+-                model: [-2, -1, -0.5, 0, 0.5, 1, 2]
+-
+-                onMovingChanged: {
+-                    root.exposureValueRequested(model[currentIndex]);
+-                }
+-
+-                rotation: -90
+-                visibleItemCount: 7
+-
+-                delegate: delegateComponent
++            Layout.leftMargin: Kirigami.Units.largeSpacing
++            Layout.rightMargin: Kirigami.Units.largeSpacing
++            spacing: Kirigami.Units.largeSpacing
++
++            QQC2.Slider {
++                id: exposureSlider
++                Layout.fillWidth: true
++                Layout.preferredHeight: Kirigami.Units.gridUnit * 3
++                from: -2
++                to: 2
++                stepSize: 0.25
++                snapMode: QQC2.Slider.SnapAlways
++
++                onMoved: root.exposureValueRequested(value)
+             }
+-        }
+-    }
+-
+-    Component {
+-        id: delegateComponent
+ 
+-        Item {
+-            width: Kirigami.Units.gridUnit * 2
+-            opacity: 1 - Math.abs(QQC2.Tumbler.displacement) / (QQC2.Tumbler.tumbler.visibleItemCount / 2.5)
+-
+-            QQC2.Label {
+-                anchors.centerIn: parent
+-                rotation: 90
+-                color: "white"
+-                text: modelData
+-                font.pixelSize: fontMetrics.font.pixelSize * 1.25
++            QQC2.ToolButton {
++                Layout.preferredWidth: Kirigami.Units.gridUnit * 3
++                Layout.preferredHeight: Kirigami.Units.gridUnit * 3
++                icon.name: 'edit-undo-symbolic'
++                icon.color: "white"
++                display: QQC2.ToolButton.IconOnly
++                text: i18n("Back to 0")
++                enabled: exposureSlider.value !== 0
++                onClicked: {
++                    exposureSlider.value = 0;
++                    root.exposureValueRequested(0);
++                }
+             }
+         }
+     }
+diff --git a/src/contents/ui/camera/FocusSelectStrip.qml b/src/contents/ui/camera/FocusSelectStrip.qml
+index 8ee20b1..d43c784 100644
+--- a/src/contents/ui/camera/FocusSelectStrip.qml
++++ b/src/contents/ui/camera/FocusSelectStrip.qml
+@@ -78,6 +78,7 @@ Item {
+             QQC2.Slider {
+                 id: focusSlider
+                 Layout.fillWidth: true
++                Layout.preferredHeight: Kirigami.Units.gridUnit * 3
+                 from: 0
+                 to: 100
+                 stepSize: 1
+@@ -101,10 +102,9 @@ Item {
+                 icon.color: "white"
+                 display: QQC2.ToolButton.IconOnly
+                 text: i18n("Back to autofocus")
++                Layout.preferredWidth: Kirigami.Units.gridUnit * 3
++                Layout.preferredHeight: Kirigami.Units.gridUnit * 3
+                 onClicked: root.autoRequested()
+-
+-                QQC2.ToolTip.visible: down
+-                QQC2.ToolTip.text: text
+             }
+         }
+     }
+diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
+index 1882227..9f4898b 100644
+--- a/src/plasmacamera.cpp
++++ b/src/plasmacamera.cpp
+@@ -257,12 +257,22 @@ bool PlasmaCamera::zoomAvailable() const
+ 
+ bool PlasmaCamera::zoom() const
+ {
+-    return m_settings.zoom();
++    // The one asked during a photo shows at once
++    return m_pendingZoom.value_or(m_settings.zoom());
+ }
+ 
+ void PlasmaCamera::setZoom(bool zoom)
+ {
+-    if (!m_settings.canZoom() || zoom == m_settings.zoom() || m_busy) {
++    if (!m_settings.canZoom()) {
++        return;
++    }
++    if (m_busy) {
++        // The photo is taken with the current zoom, change it afterwards
++        m_pendingZoom = zoom;
++        Q_EMIT settingsChanged(m_settings);
++        return;
++    }
++    if (zoom == m_settings.zoom()) {
+         return;
+     }
+     m_settings.setZoom(zoom);
+@@ -374,6 +384,12 @@ void PlasmaCamera::setBusy(bool busy)
+     }
+     m_busy = busy;
+     Q_EMIT busyChanged();
++
++    if (!m_busy && m_pendingZoom) {
++        const bool zoom = *m_pendingZoom;
++        m_pendingZoom.reset();
++        setZoom(zoom);
++    }
+ }
+ 
+ void PlasmaCamera::setActive(const bool active)
+@@ -720,6 +736,7 @@ bool PlasmaCamera::acquire()
+     // Load camera controls into settings
+     // m_camera->controls() is constant through the lifetime of m_camera, so we don't need to reload.
+     m_settings.load(m_camera->controls());
++    m_pendingZoom.reset();
+     Q_EMIT settingsChanged(m_settings);
+     Q_EMIT focusPointChanged();
+ 
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index e675ecb..cdd235e 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -7,6 +7,8 @@
+ 
+ #include "plasmacamera/worker.h"
+ 
++#include <optional>
++
+ #include <QVideoFrame>
+ 
+ 
+@@ -345,6 +347,7 @@ private:
+ 
+     // Whether the camera is in a task (ex. taking photo) and controls should be blocked
+     bool m_busy = false;
++    std::optional<bool> m_pendingZoom; // asked during a photo
+ 
+     // The current state of the camera.
+     State m_state = State::None;
+diff --git a/src/plasmacamera/settings.cpp b/src/plasmacamera/settings.cpp
+index b5d6ee7..052b9a7 100644
+--- a/src/plasmacamera/settings.cpp
++++ b/src/plasmacamera/settings.cpp
+@@ -145,7 +145,9 @@ void Settings::set(libcamera::ControlList &controlMap)
+     if (m_afWindowAvailable && m_afMeteringAvailable) {
+         if (m_afWindow) {
+             // Focus window around the point chosen by the user
+-            const double side = 0.18;
++            // libcamera searches again when the window changes: a little more
++            // or less for the same point touched again
++            const double side = m_afPointAgain ? 0.1802 : 0.18;
+             const double x = std::clamp(m_afPoint.x() - side / 2, 0.0, 1.0 - side);
+             const double y = std::clamp(m_afPoint.y() - side / 2, 0.0, 1.0 - side);
+             const libcamera::Rectangle window(m_afWindowSpace.x + static_cast<int>(x * m_afWindowSpace.width),
+@@ -315,6 +317,7 @@ bool Settings::trySetAfPoint(const QPointF &point)
+ 
+     m_afWindowUseDefault = false;
+     m_afWindow = true;
++    m_afPointAgain = !m_afPointAgain;
+     m_afPoint = QPointF(std::clamp(point.x(), 0.0, 1.0), std::clamp(point.y(), 0.0, 1.0));
+ 
+     return true;
+diff --git a/src/plasmacamera/settings.h b/src/plasmacamera/settings.h
+index 2bf40eb..a9d2965 100644
+--- a/src/plasmacamera/settings.h
++++ b/src/plasmacamera/settings.h
+@@ -210,6 +210,7 @@ private:
+     // Coordinate space of the AfWindows control (its upper limit)
+     libcamera::Rectangle m_afWindowSpace;
+     QPointF m_afPoint;
++    bool m_afPointAgain = false;
+ 
+     bool m_zoomAvailable = false;
+     bool m_zoom = false;
+-- 
+2.43.0
+

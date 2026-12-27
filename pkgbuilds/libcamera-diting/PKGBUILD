@@ -6,7 +6,7 @@ pkgname=libcamera-diting
 _tag=v0.7.0
 _ditingcommit=c68ff47db94792fb5fd608e98d1ae489c2e592b1
 pkgver=0.7.0
-pkgrel=48
+pkgrel=49
 pkgdesc="libcamera avec la prise en charge des caméras du Xiaomi diting"
 arch=(aarch64)
 url="https://libcamera.org"
@@ -50,8 +50,9 @@ source=("libcamera::git+https://github.com/libcamera-org/libcamera.git#tag=${_ta
         0032-pipeline-simple-Set-VBLANK-before-the-exposure-when-.patch
         0033-pipeline-simple-AeEnable-and-ExposureValue-for-the-B.patch
         0034-pipeline-simple-BPS-exposure-loop-with-the-black-at-.patch
-        0035-pipeline-simple-Focus-controls-and-sensor-zoom-for-t.patch)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+        0035-pipeline-simple-Focus-controls-and-sensor-zoom-for-t.patch
+        0036-libcamera-simple-BPS-exposure-correction-at-once-dit.patch)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd libcamera
@@ -115,6 +116,7 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0034-pipeline-simple-BPS-exposure-loop-with-the-black-at-.patch"
   # mise au point tactile et manuelle avec le BPS, zoom 2x dans le capteur
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0035-pipeline-simple-Focus-controls-and-sensor-zoom-for-t.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0036-libcamera-simple-BPS-exposure-correction-at-once-dit.patch"
 }
 build() {
   arch-meson libcamera build \
