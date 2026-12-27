@@ -5,7 +5,7 @@
 pkgname=plasma-camera-diting
 _tag=v26.08.2
 pkgver=26.08.2
-pkgrel=33
+pkgrel=34
 pkgdesc="Appareil photo de Plasma Mobile, aperçu réduit et photos en pleine résolution (Xiaomi diting)"
 arch=(aarch64)
 url="https://invent.kde.org/plasma-mobile/plasma-camera"
@@ -35,8 +35,9 @@ source=("plasma-camera::git+https://github.com/KDE/plasma-camera.git#tag=${_tag}
         0017-Photos-of-the-largest-size-of-the-sensor-50-MP-ditin.patch
         0018-HDR-without-block-edges-no-black-dots-from-the-IPE-d.patch
         0019-Sharpen-the-edges-only-not-the-noise-of-the-shadows-.patch
+        0020-Fusion-no-pink-rim-around-the-glints-diting.patch
         72-lampe-camera.rules)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd plasma-camera
@@ -68,6 +69,7 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0017-Photos-of-the-largest-size-of-the-sensor-50-MP-ditin.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0018-HDR-without-block-edges-no-black-dots-from-the-IPE-d.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0019-Sharpen-the-edges-only-not-the-noise-of-the-shadows-.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0020-Fusion-no-pink-rim-around-the-glints-diting.patch"
 }
 
 build() {

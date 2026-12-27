@@ -1,0 +1,127 @@
+From 20a1e30650b18c3772df7ad2c81fbf6b22d62c12 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 22:31:00 +0300
+Subject: [PATCH] Fusion: no pink rim around the glints (diting)
+
+Next to a clipped pixel the demosaicing of the ISP gives a purple rim, that
+the lift of the shadows made twice as strong. Pull it back to grey around
+white pixels and small clipped spots only.
+---
+ src/plasmacamera/fusion.cpp | 94 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 94 insertions(+)
+
+diff --git a/src/plasmacamera/fusion.cpp b/src/plasmacamera/fusion.cpp
+index 295758b..1986b90 100644
+--- a/src/plasmacamera/fusion.cpp
++++ b/src/plasmacamera/fusion.cpp
+@@ -728,6 +728,54 @@ Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, co
+         }
+     });
+ 
++    /*
++     * Glints in the normal images, before the dark ones fill them in: what is
++     * white, and small spots with something much darker on all four sides, with
++     * red and blue at white but not the green. The edge of a pale pink
++     * surface is no such spot.
++     */
++    std::vector<uint8_t> glare(static_cast<size_t>(cw) * ch);
++    {
++        constexpr int kBlock = 16;
++        const int sw = std::max(w / kBlock, 1), sh = std::max(h / kBlock, 1);
++        std::vector<float> small(static_cast<size_t>(sw) * sh), around(small.size());
++        parallel(sh, 8, [&](int a, int b) {
++            for (int y = a; y < b; y++) {
++                for (int x = 0; x < sw; x++) {
++                    float sum = 0;
++                    int n = 0;
++                    for (int j = y * kBlock; j < std::min((y + 1) * kBlock, h); j += 2) {
++                        for (int i = x * kBlock; i < std::min((x + 1) * kBlock, w); i += 2, n++) {
++                            sum += luma[static_cast<size_t>(j) * w + i];
++                        }
++                    }
++                    small[static_cast<size_t>(y) * sw + x] = sum / std::max(n, 1);
++                }
++            }
++        });
++        /* The brightest of the four blocks 32 pixels away */
++        for (int y = 0; y < sh; y++) {
++            for (int x = 0; x < sw; x++) {
++                const size_t o = static_cast<size_t>(y) * sw;
++                around[o + x] = std::max({small[o + std::max(x - 2, 0)], small[o + std::min(x + 2, sw - 1)],
++                                          small[static_cast<size_t>(std::max(y - 2, 0)) * sw + x], small[static_cast<size_t>(std::min(y + 2, sh - 1)) * sw + x]});
++            }
++        }
++        parallel(ch, 32, [&](int a, int b) {
++            for (int y = a; y < b; y++) {
++                const float *near = &around[static_cast<size_t>(std::min(2 * y / kBlock, sh - 1)) * sw];
++                for (int x = 0; x < cw; x++) {
++                    const size_t o = static_cast<size_t>(2 * y) * w + 2 * x;
++                    const float v = std::max({luma[o], luma[o + 1], luma[o + w], luma[o + w + 1]});
++                    const uint8_t *c = &chroma[static_cast<size_t>(y) * w + 2 * x];
++                    const float level = v / 64;
++                    glare[static_cast<size_t>(y) * cw + x] = v >= 248 * 64
++                        || (v > 1.7f * near[std::min(2 * x / kBlock, sw - 1)] && level + 1.402f * (c[1] - 128) >= 240 && level + 1.772f * (c[0] - 128) >= 240);
++                }
++            }
++        });
++    }
++
+     if (normal < frames.size()) {
+         const std::array<float, 256> table = darkTable(options.darkStops, options.plainGamma);
+         std::vector<uint16_t> darkY(ref.y.size()), darkUV(ref.uv.size());
+@@ -957,6 +1005,52 @@ Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, co
+         }
+     });
+ 
++    /*
++     * Pink rim of the glints: next to a white pixel, the demosaicing of the
++     * ISP mixes clipped red and blue with a green that is not, and the lens
++     * adds its own purple. Pull it back to grey around what is white; pinks
++     * away from a highlight, and every other hue, stay as they are.
++     */
++    {
++        constexpr int kReach = 4;
++        std::vector<uint8_t> wide(glare.size());
++        parallel(ch, 16, [&](int a, int b) {
++            for (int y = a; y < b; y++) {
++                uint8_t *d = &wide[static_cast<size_t>(y) * cw];
++                int last = -kReach - 1;
++                const uint8_t *g = &glare[static_cast<size_t>(y) * cw];
++                for (int x = 0; x < cw; x++) {
++                    last = g[x] ? x : last;
++                    d[x] = x - last <= kReach;
++                }
++                last = cw + kReach;
++                for (int x = cw - 1; x >= 0; x--) {
++                    last = g[x] ? x : last;
++                    d[x] |= last - x <= kReach;
++                }
++            }
++        });
++        parallel(ch, 16, [&](int a, int b) {
++            for (int y = a; y < b; y++) {
++                uint8_t *c = &smooth[static_cast<size_t>(y) * w];
++                for (int x = 0; x < cw; x++) {
++                    const int cb = c[2 * x] - 128, cr = c[2 * x + 1] - 128;
++                    if (cb <= 0 || cr <= 0) {
++                        continue;
++                    }
++                    bool close = false;
++                    for (int j = std::max(y - kReach, 0); !close && j <= std::min(y + kReach, ch - 1); j++) {
++                        close = wide[static_cast<size_t>(j) * cw + x];
++                    }
++                    if (close) {
++                        c[2 * x] = static_cast<uint8_t>(128 + cb / 8);
++                        c[2 * x + 1] = static_cast<uint8_t>(128 + cr / 8);
++                    }
++                }
++            }
++        });
++    }
++
+     /* Sharpening, not of what is left of the noise; tone; RGB */
+     const float core = stats.noise / std::sqrt(std::max(stats.used, 1.0f));
+     std::vector<uint8_t> plain, sharp;
+-- 
+2.43.0
+

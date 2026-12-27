@@ -698,6 +698,21 @@ mode 1080p et autofocus à contraste.
   de l'appli : environ 0,1 s de plus. Processeur : 27 % d'un cœur contre 15 %.
 - **Reste** : sujets faits de lignes horizontales seules (le contraste s'en charge).
 
+### Reflets roses (27 déc. 2026)
+
+Petits reflets de la lampe roses sur les photos (rouge et bleu à 255, vert vers 220). Le capteur n'y
+est pour rien : saturé, il donne 1023 sur les quatre positions, en 12 Mpx comme au zoom 2×. Sur une mire
+de points flous (`reflets` de 0,5 à 5 pixels, jusqu'à 40 fois la saturation), une grande zone saturée
+sort blanche du BPS, mais le bord des petits reflets prend un liseré rose de 20 à 40 niveaux, que
+l'éclaircissement des ombres de la fusion porte à 50. `plasma-camera-diting` 0020 ramène au gris les
+teintes roses à 8 pixels au plus d'un pixel blanc ou d'un point saturé isolé (sombre des quatre
+côtés) ; un objet rose, même pâle et très éclairé, ne change pas.
+
+**Récupération de canal, à ne pas réessayer telle quelle** : le constructeur la règle avec les poids
+16, 16, 16 (`0x388c`), le seuil 262143 divisé par la marge (`0x3890`, bits 13-31), l'étendue 12 et une
+marge de 1,5 (gains divisés d'autant). Avec le découpage actuel, le BPS se bloque (délai dépassé) et il
+faut redémarrer : le découpage est sans doute à recalculer avec elle.
+
 ### Pixels de phase : relevés du 28 novembre 2026
 
 - 12 Mpx (`mode2`) : le capteur envoie la phase sur le canal virtuel 1 (DT 0x2b), 1360 × 1528
