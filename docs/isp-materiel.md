@@ -561,6 +561,26 @@ La boucle d'exposition de libcamera supposait un noir à 48 : patch 0034, noir �
 moins 62 au lieu de s'arrêter dès que 2 % de l'image est blanche. Patch 0033 : `AeEnable` et `ExposureValue`
 (exposition figée puis corrigée, pour les images sombres du HDR ; sert aussi au réglage d'exposition de plasma-camera).
 
+### Zoom 2× et mise au point (27 déc. 2026)
+
+- **Zoom dans le capteur** : le `mode10` du module lit la moitié centrale (4096, 3072, 8192 × 6144) en 2 × 2, soit
+  4096 × 3072 à 30 i/s. Même taille que le 12 Mpx, donc choisi par le recadrage (patch noyau 0944). libcamera (0035)
+  l'annonce par `ScalerCrop` (limite basse) si `/lib/firmware/bps-params-s5khp1-4096x3072-zoom.bin` existe, et
+  l'application le demande par `CameraConfiguration::sensorConfig`. L'ombrage est celui du centre, le reste du bloc
+  ne change pas :
+
+```sh
+sudo cat /sys/bus/i2c/devices/*-0051/eeprom > hp1-eeprom.bin
+tools/camera/bps-lsc.py hp1-eeprom.bin 4096x3072 --champ 4096,3072,8192,6144 --table zoom.bin
+tools/camera/bps-bloc.py /lib/firmware/bps-params-4096x3072.bin zoom-bloc.bin --lsc zoom.bin
+sudo install -m644 zoom-bloc.bin /lib/firmware/bps-params-s5khp1-4096x3072-zoom.bin
+```
+
+  À mise au point égale, plus de détail qu'un recadrage du 12 Mpx (trame d'un tissu, petites inscriptions).
+- **Mise au point avec le BPS** : `AfMode`, `LensPosition` (0 à 100), `AfMetering` et `AfWindows` (1/10000 de l'image),
+  comme avec l'ISP logiciel : point tactile et réglette de plasma-camera. Vérifié : objectif à 138 en visant le fond, 373
+  en visant un objet proche. Un réglage absent d'une requête garde sa valeur.
+
 ### Matrice de couleurs selon l'éclairage (28 nov. 2026)
 
 `tools/camera/bps-ccm-table.py TUNED.bin bps-ccm.bin` précalcule les matrices CC 1.3 du fichier

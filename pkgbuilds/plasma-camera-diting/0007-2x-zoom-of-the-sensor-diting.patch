@@ -1,0 +1,258 @@
+From e11e88b8b9a836f8917fdfb61e64bebc410ff14a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 07:20:46 +0300
+Subject: [PATCH] 2x zoom of the sensor (diting)
+
+A mode of the main camera reads the centre half of the array at the size
+of the whole array one, for the viewfinder as for the photos.
+---
+ .../ui/camera/CameraExtraControls.qml         | 16 ++++++++
+ src/contents/ui/camera/CameraPage.qml         |  3 ++
+ src/plasmacamera.cpp                          | 24 ++++++++++++
+ src/plasmacamera.h                            |  5 +++
+ src/plasmacamera/settings.cpp                 |  7 ++++
+ src/plasmacamera/settings.h                   | 11 ++++++
+ src/plasmacamera/worker.cpp                   | 38 +++++++++++++++++++
+ 7 files changed, 104 insertions(+)
+
+diff --git a/src/contents/ui/camera/CameraExtraControls.qml b/src/contents/ui/camera/CameraExtraControls.qml
+index 8bfdcff..24bdb37 100644
+--- a/src/contents/ui/camera/CameraExtraControls.qml
++++ b/src/contents/ui/camera/CameraExtraControls.qml
+@@ -17,6 +17,8 @@ Rectangle {
+     required property bool audioRecordingEnabledShown
+     required property bool exposureValueEnabled
+     required property bool manualFocusEnabled
++    required property bool zoomEnabled
++    required property bool zoomActive
+     required property bool manualFocusActive
+     required property real manualFocusInitialPosition
+ 
+@@ -24,6 +26,7 @@ Rectangle {
+     signal exposureValueRequested(value: real)
+     signal manualFocusPositionRequested(position: real)
+     signal manualFocusAutoRequested()
++    signal zoomRequested(zoom: bool)
+ 
+     height: controlsLayout.implicitHeight
+     color: Qt.rgba(0, 0, 0, 0.3)
+@@ -61,6 +64,19 @@ Rectangle {
+                 QQC2.ToolTip.text: text
+             }
+ 
++            QQC2.ToolButton {
++                id: zoomButton
++                text: root.zoomActive ? "2×" : "1×"
++                display: QQC2.ToolButton.TextOnly
++                font.weight: Font.Bold
++                Kirigami.Theme.inherit: false
++                Kirigami.Theme.textColor: "white"
++                palette.buttonText: "white"
++                visible: root.zoomEnabled
++                Accessible.name: i18n("Zoom")
++                onClicked: root.zoomRequested(!root.zoomActive)
++            }
++
+             QQC2.ToolButton {
+                 id: exposureControlsButton
+                 icon.name: 'lighttable' // TODO: find better icon
+diff --git a/src/contents/ui/camera/CameraPage.qml b/src/contents/ui/camera/CameraPage.qml
+index ee1afa6..ef73ca7 100644
+--- a/src/contents/ui/camera/CameraPage.qml
++++ b/src/contents/ui/camera/CameraPage.qml
+@@ -121,6 +121,8 @@ Kirigami.Page {
+             audioRecordingEnabled: root.captureSession.audioRecordingEnabled
+             audioRecordingEnabledShown: root.captureMode === CameraPage.CaptureMode.Video && !root.captureSession.isRecordingVideo && !root.captureSession.isSavingVideo
+             exposureValueEnabled: root.camera.exposureValueAvailable
++            zoomEnabled: root.camera.zoomAvailable && !root.camera.busy
++            zoomActive: root.camera.zoom
+             manualFocusEnabled: root.camera.manualFocusAvailable
+             manualFocusActive: root.camera.manualFocusSet
+             manualFocusInitialPosition: root.camera.manualFocus
+@@ -129,6 +131,7 @@ Kirigami.Page {
+             onAudioEnabledChangeRequested: (enabled) => root.captureSession.audioRecordingEnabled = enabled;
+             onManualFocusPositionRequested: (position) => root.camera.manualFocus = position;
+             onManualFocusAutoRequested: root.camera.resetManualFocus();
++            onZoomRequested: (zoom) => root.camera.zoom = zoom;
+         }
+ 
+         // Footer controls
+diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
+index eef3375..1882227 100644
+--- a/src/plasmacamera.cpp
++++ b/src/plasmacamera.cpp
+@@ -250,6 +250,30 @@ void PlasmaCamera::resetFocusPoint()
+     Q_EMIT focusPointChanged();
+ }
+ 
++bool PlasmaCamera::zoomAvailable() const
++{
++    return m_settings.canZoom();
++}
++
++bool PlasmaCamera::zoom() const
++{
++    return m_settings.zoom();
++}
++
++void PlasmaCamera::setZoom(bool zoom)
++{
++    if (!m_settings.canZoom() || zoom == m_settings.zoom() || m_busy) {
++        return;
++    }
++    m_settings.setZoom(zoom);
++    // The chosen subject is elsewhere in the new framing
++    if (m_settings.afPointSet()) {
++        m_settings.unSetAfWindow();
++        Q_EMIT focusPointChanged();
++    }
++    Q_EMIT settingsChanged(m_settings);
++}
++
+ bool PlasmaCamera::manualFocusAvailable() const
+ {
+     return m_settings.canSetManualFocus();
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index 37889ce..6635f14 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -60,6 +60,8 @@ class PlasmaCamera : public QObject
+     Q_PROPERTY(bool focusPointAvailable READ focusPointAvailable NOTIFY settingsChanged)
+     Q_PROPERTY(bool focusPointSet READ focusPointSet NOTIFY focusPointChanged)
+     Q_PROPERTY(QPointF focusPoint READ focusPoint NOTIFY focusPointChanged)
++    Q_PROPERTY(bool zoomAvailable READ zoomAvailable NOTIFY settingsChanged)
++    Q_PROPERTY(bool zoom READ zoom WRITE setZoom NOTIFY settingsChanged)
+     Q_PROPERTY(bool manualFocusAvailable READ manualFocusAvailable NOTIFY settingsChanged)
+     Q_PROPERTY(bool manualFocusSet READ manualFocusSet NOTIFY settingsChanged)
+     Q_PROPERTY(float manualFocus READ manualFocus WRITE setManualFocus RESET resetManualFocus NOTIFY settingsChanged)
+@@ -155,6 +157,9 @@ public:
+      * Whether the camera can focus on a point chosen by the user.
+      */
+     bool focusPointAvailable() const;
++    bool zoomAvailable() const;
++    bool zoom() const;
++    void setZoom(bool zoom);
+ 
+     /*!
+      * Whether a focus point is set, and where: fractions (0..1) of the
+diff --git a/src/plasmacamera/settings.cpp b/src/plasmacamera/settings.cpp
+index 316f6de..b5d6ee7 100644
+--- a/src/plasmacamera/settings.cpp
++++ b/src/plasmacamera/settings.cpp
+@@ -112,6 +112,11 @@ void Settings::load(const libcamera::ControlInfoMap &infoMap)
+             // break;
+ 
+         case libcamera::controls::SCALER_CROP:
++            // libcamera-diting: the part of the array read by the zoom mode
++            if (controlInfo.min().type() == libcamera::ControlTypeRectangle && !controlInfo.min().isArray()) {
++                m_zoomCrop = controlInfo.min().get<libcamera::Rectangle>();
++                m_zoomAvailable = m_zoomCrop.width > 0 && m_zoomCrop.width < controlInfo.max().get<libcamera::Rectangle>().width;
++            }
+             break;
+ 
+         default:
+@@ -169,6 +174,8 @@ void Settings::set(libcamera::ControlList &controlMap)
+ 
+ void Settings::reset()
+ {
++    m_zoomAvailable = false;
++    m_zoom = false;
+     unSetAeEnable();
+     unSetExposureValue();
+     unSetAfWindow();
+diff --git a/src/plasmacamera/settings.h b/src/plasmacamera/settings.h
+index 91d66b8..2bf40eb 100644
+--- a/src/plasmacamera/settings.h
++++ b/src/plasmacamera/settings.h
+@@ -78,6 +78,13 @@ public:
+      * control with a Manual value).
+      */
+     bool canSetManualFocus() const;
++
++    /* 2x zoom of the sensor: reads a smaller part of the array, same size */
++    bool canZoom() const { return m_zoomAvailable; }
++    bool zoom() const { return m_zoomAvailable && m_zoom; }
++    void setZoom(bool zoom) { m_zoom = zoom; }
++    libcamera::Rectangle zoomCrop() const { return m_zoomCrop; }
++
+     bool trySetManualFocus(float position);
+     void unSetManualFocus();
+     bool manualFocusSet() const;
+@@ -204,6 +211,10 @@ private:
+     libcamera::Rectangle m_afWindowSpace;
+     QPointF m_afPoint;
+ 
++    bool m_zoomAvailable = false;
++    bool m_zoom = false;
++    libcamera::Rectangle m_zoomCrop; // lower limit of ScalerCrop
++
+     bool m_afModeAvailable = false;
+     bool m_manualFocusAvailable = false;
+     bool m_manualFocus = false;
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index d772bf8..89817a7 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -169,7 +169,11 @@ void Worker::switchConfiguration(bool still)
+ 
+ void Worker::setSettings(const Settings& settings)
+ {
++    const bool zoomChanged = settings.zoom() != m_settings.zoom();
+     m_settings = settings;
++    if (zoomChanged && m_mode == CaptureMode::ViewFinder) {
++        switchConfiguration(false);
++    }
+ }
+ 
+ void Worker::setError(const QString &errorString)
+@@ -486,6 +490,8 @@ void Worker::startViewFinder()
+ 
+     // Add all requests
+     for (std::unique_ptr<libcamera::Request> &request : m_requests) {
++        // The first images of a photo as well: chosen subject, exposure value
++        m_settings.set(request->controls());
+         if (int ret = m_camera->queueRequest(request.get()); ret < 0) {
+             setError(ret);
+             return;
+@@ -696,6 +702,38 @@ void Worker::configure()
+         }
+     }
+ 
++    // 2x zoom of the sensor: a mode with the size of the whole array one, that
++    // the viewfinder uses as well (4:3, like the photo)
++    if (m_settings.zoom()) {
++        const std::vector<libcamera::Size> sizes = streamConfig.formats().sizes(streamConfig.pixelFormat);
++        libcamera::Size largest;
++        for (const libcamera::Size &size : sizes) {
++            if (static_cast<uint64_t>(size.width) * size.height > static_cast<uint64_t>(largest.width) * largest.height
++                && size.width <= m_settings.zoomCrop().width / 2) {
++                largest = size;
++            }
++        }
++        if (!m_stillConfig) {
++            libcamera::Size best;
++            for (const libcamera::Size &size : sizes) {
++                if (size.width <= kViewfinderMaxWidth && size.width % 64 == 0 && size.width * 3 == size.height * 4 && size.width > best.width) {
++                    best = size;
++                }
++            }
++            if (!best.isNull()) {
++                streamConfig.size = best;
++            }
++        } else {
++            streamConfig.size = largest;
++        }
++        libcamera::SensorConfiguration sensor;
++        sensor.bitDepth = 10;
++        sensor.analogCrop = m_settings.zoomCrop();
++        sensor.binning = {2, 2};
++        sensor.outputSize = largest;
++        m_config->sensorConfig = sensor;
++    }
++
+     // TODO: allow user to override config
+     //  - https://git.libcamera.org/libcamera/libcamera.git/tree/src/apps/qcam/main_window.cpp#n399
+ 
+-- 
+2.43.0
+
