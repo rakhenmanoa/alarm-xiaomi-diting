@@ -5,7 +5,7 @@
 pkgname=plasma-camera-diting
 _tag=v26.08.2
 pkgver=26.08.2
-pkgrel=19
+pkgrel=22
 pkgdesc="Appareil photo de Plasma Mobile, aperçu réduit et photos en pleine résolution (Xiaomi diting)"
 arch=(aarch64)
 url="https://invent.kde.org/plasma-mobile/plasma-camera"
@@ -25,8 +25,11 @@ source=("plasma-camera::git+https://github.com/KDE/plasma-camera.git#tag=${_tag}
         0007-2x-zoom-of-the-sensor-diting.patch
         0008-Viewfinder-faster-conversion-late-images-dropped-dit.patch
         0009-Controls-exposure-slider-larger-buttons-zoom-kept-du.patch
-        0010-Review-saving-out-of-the-interface-photo-that-cannot.patch)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+        0010-Review-saving-out-of-the-interface-photo-that-cannot.patch
+        0011-Photos-from-a-second-stream-without-stopping-the-vie.patch
+        0012-Flash-for-the-whole-photo-next-photo-during-the-fusi.patch
+        72-lampe-camera.rules)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd plasma-camera
@@ -49,6 +52,8 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0008-Viewfinder-faster-conversion-late-images-dropped-dit.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0009-Controls-exposure-slider-larger-buttons-zoom-kept-du.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0010-Review-saving-out-of-the-interface-photo-that-cannot.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0011-Photos-from-a-second-stream-without-stopping-the-vie.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0012-Flash-for-the-whole-photo-next-photo-during-the-fusi.patch"
 }
 
 build() {
@@ -61,4 +66,5 @@ build() {
 
 package() {
   DESTDIR="$pkgdir" cmake --install build
+  install -Dm644 "$srcdir/72-lampe-camera.rules" "$pkgdir/usr/lib/udev/rules.d/72-lampe-camera.rules"
 }
