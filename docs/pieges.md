@@ -79,3 +79,10 @@ Ce n'était pas le rendu : 5 ms par image sur le GPU à sa fréquence minimale
 - Une photo attend la fin d'une recherche de mise au point (`AfState`), 1,5 s au plus : elle recommence sans cesse
   tant que le téléphone bouge.
 - `Settings::load` repart de zéro : les commandes d'une caméra restaient proposées pour la suivante.
+
+## Deux flux du BPS en même temps
+
+- Chaque flux a son propre contexte V4L2, donc sa session dans le firmware : les paramètres doivent être envoyés aux deux.
+- Les boucles d'exposition et de mise au point ne suivent que le premier flux, sinon elles bougent pendant la rafale
+  (et la mesure de netteté change avec la taille de l'image).
+- Ne pas laisser le second flux avec une seule demande en attente : la caméra saute alors une image sur deux.

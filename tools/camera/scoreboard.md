@@ -1,7 +1,7 @@
 # Caméra et ISP matériel — état détaillé
 
 Suivi de la caméra du Xiaomi 12T Pro (`diting`) sous Linux : capteurs, ISP logiciel de libcamera,
-ISP matériel Qualcomm (Titan 680 : ICP, BPS, IPE). Mis à jour le 27 nov. 2026.
+ISP matériel Qualcomm (Titan 680 : ICP, BPS, IPE). Mis à jour le 27 déc. 2026.
 Retour au [scoreboard général](../../scoreboard.md) · détails techniques :
 [isp-materiel.md](../../docs/isp-materiel.md), [isp-pilote.md](../../docs/isp-pilote.md),
 reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
@@ -130,3 +130,14 @@ Sources : [Xiaomi 12T Pro, fiche technique](https://www.mi.com/global/xiaomi-12t
 
 Fichiers propriétaires, jamais dans le dépôt (sauvegarde HyperOS) : `libipebpsstriping.so`,
 `camera.qcom.so`, `com.qti.tuned.diting_semco_s5khp1_wide.bin`, `CAMERA_ICP.elf`.
+
+## Photo : écart avec HyperOS (27 déc. 2026, plasma-camera 23, libcamera 52)
+
+| Fonction | État | Détails |
+|---|:---:|---|
+| Photo sans arrêter l'aperçu | ✅ | second flux 12 Mpx du BPS à côté de l'aperçu réduit par l'IPE (patch libcamera 0038) ; rafale de 4 à 8 images et HDR en 0,45 à 0,65 s (≈ 1,4 s avant) ; aperçu du HP1 en 4:3 à 30 i/s, même cadrage que la photo |
+| Photos à la suite | ✅ | déclencheur libre dès la fin de la rafale, 3 photos en calcul au plus |
+| Flash | ✅ | éteint, auto, allumé ; lampe continue pendant la rafale, après stabilisation de l'exposition ; pas l'éclair bref à pleine puissance (`flash_strobe`) |
+| HDR | ✅ | quatre caméras ; `AeEnable` et `ExposureValue` ajoutés à l'ISP logiciel (patch libcamera 0039) ; vérifié sur la macro et les deux arrière, pas encore déclenché sur la frontale |
+| Zoom 2×, mise au point tactile et manuelle | ✅ | |
+| Netteté et débruitage de l'IPE, PDAF, 50 Mpx, zoom 4× | ⬜ | |

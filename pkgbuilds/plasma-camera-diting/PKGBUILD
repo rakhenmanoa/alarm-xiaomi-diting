@@ -5,7 +5,7 @@
 pkgname=plasma-camera-diting
 _tag=v26.08.2
 pkgver=26.08.2
-pkgrel=22
+pkgrel=23
 pkgdesc="Appareil photo de Plasma Mobile, aperçu réduit et photos en pleine résolution (Xiaomi diting)"
 arch=(aarch64)
 url="https://invent.kde.org/plasma-mobile/plasma-camera"
@@ -28,8 +28,9 @@ source=("plasma-camera::git+https://github.com/KDE/plasma-camera.git#tag=${_tag}
         0010-Review-saving-out-of-the-interface-photo-that-cannot.patch
         0011-Photos-from-a-second-stream-without-stopping-the-vie.patch
         0012-Flash-for-the-whole-photo-next-photo-during-the-fusi.patch
+        0013-HDR-for-the-cameras-of-the-software-ISP-diting.patch
         72-lampe-camera.rules)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd plasma-camera
@@ -54,6 +55,7 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0010-Review-saving-out-of-the-interface-photo-that-cannot.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0011-Photos-from-a-second-stream-without-stopping-the-vie.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0012-Flash-for-the-whole-photo-next-photo-during-the-fusi.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0013-HDR-for-the-cameras-of-the-software-ISP-diting.patch"
 }
 
 build() {

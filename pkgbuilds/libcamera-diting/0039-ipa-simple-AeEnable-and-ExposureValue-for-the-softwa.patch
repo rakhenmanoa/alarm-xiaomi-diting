@@ -1,0 +1,178 @@
+From 7c128db660678faec665edfca5901ef5bccef63b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 13:29:51 +0300
+Subject: [PATCH] ipa: simple: AeEnable and ExposureValue for the software ISP
+ (diting)
+
+As for the BPS: the value applies at once, the highlight protection does not
+undo it, and with the loop off it is relative to the exposure of the loop.
+---
+ src/ipa/simple/algorithms/agc.cpp | 81 ++++++++++++++++++++++++++++---
+ src/ipa/simple/algorithms/agc.h   | 16 ++++++
+ 2 files changed, 91 insertions(+), 6 deletions(-)
+
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index 60e2db2..3a24332 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -73,12 +73,16 @@ Agc::Agc()
+  *   exposureTarget: mean sample value aimed at, on the 1..5 scale of the
+  *     histogram in five bins (default 2.5).
+  */
+-int Agc::init([[maybe_unused]] IPAContext &context, const YamlObject &tuningData)
++int Agc::init(IPAContext &context, const YamlObject &tuningData)
+ {
++	context.ctrlMap[&controls::AeEnable] = ControlInfo(false, true, true);
++	context.ctrlMap[&controls::ExposureValue] = ControlInfo(-6.0f, 4.0f, 0.0f);
++
+ 	maxFrameDuration_ = tuningData["maxFrameDuration"].get<double>(100000.0) * 1us;
+ 	gainThreshold_ = tuningData["gainThreshold"].get<double>(4.0);
+ 	exposureTarget_ = std::clamp(tuningData["exposureTarget"].get<double>(kExposureOptimal),
+ 				     1.5, 4.0);
++	base_ = exposureTarget_;
+ 
+ 	return 0;
+ }
+@@ -146,6 +150,23 @@ void Agc::splitExposure(IPAContext &context, double total,
+ 		 std::max<int32_t>(0, exposure - agc.exposureMax);
+ }
+ 
++void Agc::queueRequest([[maybe_unused]] IPAContext &context,
++		       [[maybe_unused]] const uint32_t frame,
++		       [[maybe_unused]] IPAFrameContext &frameContext,
++		       const ControlList &controls)
++{
++	ev_ = std::clamp<double>(controls.get(controls::ExposureValue).value_or(0.0f),
++				 -6.0, 4.0);
++	frozen_ = !controls.get(controls::AeEnable).value_or(true);
++}
++
++/* Exposure of the loop */
++void Agc::setTotal(IPAContext &context, double total)
++{
++	auto &agc = context.activeState.agc;
++	splitExposure(context, total, agc.exposure, agc.again, agc.vblank);
++}
++
+ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+ 			 double exposureMSV, double highlights)
+ {
+@@ -159,10 +180,25 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+ 	 * smaller steps close to it avoid oscillations. At most 2x per step
+ 	 * (the statistics are not linear when clipped).
+ 	 */
++	/*
++	 * Exposure value: the image without the correction (the sample values
++	 * start at 1) decides, or the highlight protection would undo a
++	 * negative one. A positive one starts from the protected level.
++	 */
++	const bool protect = evLoop_ <= 0.0;
++	exposureMSV = 1.0 + (exposureMSV - 1.0) / std::pow(2.0, evLoop_);
++	if (protect)
++		base_ = highlights > kHighlightMax / 2 ?
++			std::clamp<double>(exposureMSV, kHighlightHoldMsv, exposureTarget_) :
++			exposureTarget_;
++	else
++		highlights = 0.0;
++	const double target = protect ? exposureTarget_ : base_;
++
+ 	double ratio = 1.0;
+-	if (std::abs(exposureMSV - exposureTarget_) > kExposureSatisfactory) {
+-		ratio = exposureTarget_ / std::max(exposureMSV, 0.1);
+-		if (std::abs(exposureMSV - exposureTarget_) < 1.0)
++	if (std::abs(exposureMSV - target) > kExposureSatisfactory) {
++		ratio = target / std::max(exposureMSV, 0.1);
++		if (std::abs(exposureMSV - target) < 1.0)
+ 			ratio = std::sqrt(ratio);
+ 		ratio = std::clamp(ratio, 0.5, 2.0);
+ 	}
+@@ -213,6 +249,37 @@ void Agc::process(IPAContext &context,
+ 		context.activeState.agc.again = frameContext.sensor.gain;
+ 		context.activeState.agc.vblank = frameContext.sensor.vblank;
+ 		context.activeState.agc.valid = true;
++
++		/* Stopped with the darker exposure of an HDR photo */
++		if (evSent_ != 0.0)
++			setTotal(context, frameContext.sensor.exposure *
++					  frameContext.sensor.gain * std::pow(2.0, -evSent_));
++	}
++
++	auto &agc = context.activeState.agc;
++	if (frozen_) {
++		evSent_ = ev_;
++		splitExposure(context, agc.exposure * agc.again * std::pow(2.0, ev_),
++			      frameContext.sensor.exposure, frameContext.sensor.gain,
++			      frameContext.sensor.vblank);
++		return;
++	}
++	if (evSent_ != 0.0) {
++		evSent_ = 0.0;
++		skip_ = 4;
++	}
++	if (ev_ != evLoop_) {
++		/* At once, the loop only refines */
++		setTotal(context, agc.exposure * agc.again * std::pow(2.0, ev_ - evLoop_));
++		evLoop_ = ev_;
++		skip_ = 4;
++	}
++	if (skip_) {
++		skip_--;
++		frameContext.sensor.exposure = agc.exposure;
++		frameContext.sensor.gain = agc.again;
++		frameContext.sensor.vblank = agc.vblank;
++		return;
+ 	}
+ 
+ 	if (!stats->valid || context.activeState.af.lockExposure) {
+@@ -268,10 +335,12 @@ void Agc::process(IPAContext &context,
+ 		       0.587 / std::max(gains.g(), 0.1f) +
+ 		       0.114 / std::max(gains.b(), 0.1f);
+ 	double black = context.activeState.blc.level;
+-	double clipLevel = black + kHighlightLevel * (256.0 - black) * std::min(white, 1.0);
++	/* What would clip without a negative correction */
++	double clipLevel = black + kHighlightLevel * (256.0 - black) * std::min(white, 1.0) *
++				   std::pow(2.0, std::min(evLoop_, 0.0));
+ 	unsigned int highlightBin = std::clamp<unsigned int>(
+ 		static_cast<unsigned int>(clipLevel * SwIspStats::kYHistogramSize / 256.0),
+-		SwIspStats::kYHistogramSize / 2, SwIspStats::kYHistogramSize - 1);
++		evLoop_ < 0.0 ? 1 : SwIspStats::kYHistogramSize / 2, SwIspStats::kYHistogramSize - 1);
+ 
+ 	unsigned int total = 0, high = 0;
+ 	for (unsigned int i = 0; i < SwIspStats::kYHistogramSize; i++) {
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 7a6d46b..0e06d55 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -21,6 +21,9 @@ public:
+ 
+ 	int init(IPAContext &context, const YamlObject &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
++	void queueRequest(IPAContext &context, const uint32_t frame,
++			  IPAFrameContext &frameContext,
++			  const ControlList &controls) override;
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+@@ -31,6 +34,19 @@ private:
+ 			    double exposureMSV, double highlights);
+ 	void splitExposure(IPAContext &context, double total,
+ 			   int32_t &exposure, double &gain, int32_t &vblank);
++	void setTotal(IPAContext &context, double total);
++
++	/*
++	 * AeEnable and ExposureValue. With the loop on, the value moves its
++	 * target; with the loop off (HDR), it is relative to the exposure of
++	 * the loop, which waits. Kept across restarts, as the exposure is.
++	 */
++	double ev_ = 0.0;
++	bool frozen_ = false;
++	double evLoop_ = 0.0;	/* what the exposure of the loop stands for */
++	double evSent_ = 0.0;	/* what was added to it for the sensor */
++	unsigned int skip_ = 0;	/* images from before a change */
++	double base_ = 0.0;	/* level of the scene without correction */
+ 
+ 	/* Longest frame for long exposures in low light */
+ 	utils::Duration maxFrameDuration_;
+-- 
+2.43.0
+
