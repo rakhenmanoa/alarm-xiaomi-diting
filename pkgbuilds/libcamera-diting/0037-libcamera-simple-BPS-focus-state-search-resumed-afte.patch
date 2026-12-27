@@ -1,0 +1,57 @@
+From 623ebd4aec9a19b285d75fdc92a4b4db4e3cd39f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 08:37:50 +0300
+Subject: [PATCH] libcamera: simple: BPS focus state, search resumed after a
+ restart (diting)
+
+Report AfState, and finish in the next configuration a search that a photo
+interrupted: the photo and the viewfinder kept the focus of before.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index c8ccb8c..024d67f 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -396,6 +396,7 @@ public:
+ 	/* Last focused position, kept across restarts (still captures) */
+ 	int32_t bpsAfLastGood_ = -1;
+ 	bool bpsAfNeedRef_ = false;
++	bool bpsAfInterrupted_ = false; /* stopped during a search */
+ 	int32_t bpsVblankMin_ = 0;
+ 	int32_t bpsExposureMargin_ = 0;
+ 	/*
+@@ -2085,6 +2086,9 @@ void SimpleCameraData::bpsAfStart()
+ 		bpsAfMove(bpsAfLastGood_);
+ 		bpsAfNeedRef_ = true;
+ 		bpsAfState_ = BpsAfState::Locked;
++		/* A photo right after a touch: finish what was asked */
++		if (bpsAfInterrupted_ && !bpsAfManual_)
++			bpsAfBeginScan();
+ 	} else {
+ 		/* First start: from a room distance */
+ 		bpsAfMove(bpsAfMin_ + (bpsAfMax_ - bpsAfMin_) / 5);
+@@ -2666,6 +2670,11 @@ void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
+ 
+ 	/* Complete the buffer and the request. */
+ 	Request *request = buffer->request();
++	/* So that the application can wait for the focus before a photo */
++	if (bpsAfState_ != BpsAfState::Off)
++		request->_d()->metadata().set(controls::AfState,
++					      bpsAfState_ == BpsAfState::Scan && !bpsAfManual_ ?
++					      controls::AfStateScanning : controls::AfStateFocused);
+ 	if (pipe->completeBuffer(request, buffer))
+ 		tryCompleteRequest(request);
+ }
+@@ -3477,6 +3486,7 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 		data->swExposureStart();
+ 	data->delayedCtrls_->reset();
+ 	data->bpsAe_ = false;
++	data->bpsAfInterrupted_ = data->bpsAfState_ == SimpleCameraData::BpsAfState::Scan;
+ 	data->bpsAfState_ = SimpleCameraData::BpsAfState::Off;
+ 	if (data->converter_ && data->bps_) {
+ 		data->bpsAeStart();
+-- 
+2.43.0
+

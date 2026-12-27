@@ -69,3 +69,13 @@ Ce n'était pas le rendu : 5 ms par image sur le GPU à sa fréquence minimale
   la change d'un rien quand on retouche le même point ;
 - le bouton de zoom disparaissait pendant le calcul d'une photo : la demande
   est maintenant gardée et appliquée après.
+
+## plasma-camera : revue du code (version 19, libcamera 50)
+
+- Ne rien faire de long dans le fil de l'interface : rotation, JPEG de 12 Mpx et vignette le bloquaient environ une
+  demi-seconde, et les images de l'aperçu (12 Mo chacune) s'accumulaient pendant ce temps.
+- L'orientation et la date se prennent au déclenchement : la photo n'arrive que 2 à 3 s plus tard.
+- Les réglages changés pendant une photo attendent sa fin (`m_heldSettings`).
+- Une photo attend la fin d'une recherche de mise au point (`AfState`), 1,5 s au plus : elle recommence sans cesse
+  tant que le téléphone bouge.
+- `Settings::load` repart de zéro : les commandes d'une caméra restaient proposées pour la suivante.

@@ -1,0 +1,844 @@
+From 0d211a81b848af971db17428ae77a5c7803a7614 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 08:37:50 +0300
+Subject: [PATCH] Review: saving out of the interface, photo that cannot hang,
+ settings per camera (diting)
+
+- the rotation and compression of a photo no longer block the interface, nor
+  does the thumbnail; frames are dropped when it is late
+- orientation and date of the moment of the capture, not of the end of the fusion
+- settings changed during a photo wait for its end; a photo waits for a focus
+  search, and is given up without image from the camera
+- a camera no longer keeps the controls and values of the previous one
+- overflow in the search of the motion at the edges of the image
+- closing waits for the photo in progress
+---
+ src/contents/ui/camera/PreviewArea.qml |   5 +-
+ src/contents/ui/main.qml               |  15 +++
+ src/plasmacamera.cpp                   |  29 ++---
+ src/plasmacamera.h                     |   3 -
+ src/plasmacamera/fusion.cpp            |   5 +-
+ src/plasmacamera/settings.cpp          |   3 +-
+ src/plasmacamera/worker.cpp            | 153 +++++++++++++++++++------
+ src/plasmacamera/worker.h              |  29 ++++-
+ src/plasmacameramanager.cpp            |  82 +++++++------
+ src/plasmacameramanager.h              |  11 +-
+ 10 files changed, 239 insertions(+), 96 deletions(-)
+
+diff --git a/src/contents/ui/camera/PreviewArea.qml b/src/contents/ui/camera/PreviewArea.qml
+index 731a859..7929745 100644
+--- a/src/contents/ui/camera/PreviewArea.qml
++++ b/src/contents/ui/camera/PreviewArea.qml
+@@ -79,6 +79,9 @@ Rectangle {
+         fillMode: Image.PreserveAspectCrop
+         anchors.fill: parent
+         source: preview.imageUrl
++        // Not the 12 MP for a thumbnail, and not in the thread of the interface
++        asynchronous: true
++        sourceSize.width: 256
+         visible: status == Image.Ready
+ 
+         layer.enabled: true
+@@ -87,7 +90,7 @@ Rectangle {
+             maskSource: mask
+         }
+ 
+-        onSourceChanged: {
++        onStatusChanged: {
+             if (status === Image.Ready) {
+                 squishAnim.restart();
+             }
+diff --git a/src/contents/ui/main.qml b/src/contents/ui/main.qml
+index 2b29017..ea87cfd 100644
+--- a/src/contents/ui/main.qml
++++ b/src/contents/ui/main.qml
+@@ -19,6 +19,15 @@ Kirigami.ApplicationWindow {
+     minimumWidth: 350
+     title: i18n("Camera")
+ 
++    // The photo in progress first, or it would be lost
++    property bool closing: false
++    onClosing: (close) => {
++        if (mainCamera.busy) {
++            close.accepted = false;
++            root.closing = true;
++        }
++    }
++
+     pageStack.columnView.columnResizeMode: Kirigami.ColumnView.SingleColumn
+     pageStack.globalToolBar.style: Kirigami.ApplicationHeaderStyle.None
+     pageStack.initialPage: CameraPage {
+@@ -33,6 +42,12 @@ Kirigami.ApplicationWindow {
+     PlasmaCamera {
+         id: mainCamera
+ 
++        onBusyChanged: {
++            if (!busy && root.closing) {
++                root.close();
++            }
++        }
++
+         Component.onCompleted: {
+             // Restore selected camera from settings
+             const cameraId = findSettingsCameraDevice();
+diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
+index 9f4898b..cb47d88 100644
+--- a/src/plasmacamera.cpp
++++ b/src/plasmacamera.cpp
+@@ -53,7 +53,13 @@ PlasmaCamera::PlasmaCamera(QObject *parent) : QObject(parent)
+     });
+ 
+     // resend frames that we received from the camera worker
+-    connect(m_cameraWorker, &Worker::viewFinderFrame, this, &PlasmaCamera::viewFinderFrame);
++    connect(m_cameraWorker, &Worker::viewFinderFrame, this, [this](const QVideoFrame &frame) {
++        m_cameraWorker->frameShown();
++        Q_EMIT viewFinderFrame(frame);
++    });
++    connect(m_cameraWorker, &Worker::captureFailed, this, [this]() {
++        setBusy(false);
++    });
+     connect(m_cameraWorker, &Worker::stillCaptureFrames, this, &PlasmaCamera::stillCaptureFrames);
+     connect(m_cameraWorker, &Worker::stillCaptureFrames, this, [this]() {
+         // Finished taking image
+@@ -257,22 +263,12 @@ bool PlasmaCamera::zoomAvailable() const
+ 
+ bool PlasmaCamera::zoom() const
+ {
+-    // The one asked during a photo shows at once
+-    return m_pendingZoom.value_or(m_settings.zoom());
++    return m_settings.zoom();
+ }
+ 
+ void PlasmaCamera::setZoom(bool zoom)
+ {
+-    if (!m_settings.canZoom()) {
+-        return;
+-    }
+-    if (m_busy) {
+-        // The photo is taken with the current zoom, change it afterwards
+-        m_pendingZoom = zoom;
+-        Q_EMIT settingsChanged(m_settings);
+-        return;
+-    }
+-    if (zoom == m_settings.zoom()) {
++    if (!m_settings.canZoom() || zoom == m_settings.zoom()) {
+         return;
+     }
+     m_settings.setZoom(zoom);
+@@ -384,12 +380,6 @@ void PlasmaCamera::setBusy(bool busy)
+     }
+     m_busy = busy;
+     Q_EMIT busyChanged();
+-
+-    if (!m_busy && m_pendingZoom) {
+-        const bool zoom = *m_pendingZoom;
+-        m_pendingZoom.reset();
+-        setZoom(zoom);
+-    }
+ }
+ 
+ void PlasmaCamera::setActive(const bool active)
+@@ -736,7 +726,6 @@ bool PlasmaCamera::acquire()
+     // Load camera controls into settings
+     // m_camera->controls() is constant through the lifetime of m_camera, so we don't need to reload.
+     m_settings.load(m_camera->controls());
+-    m_pendingZoom.reset();
+     Q_EMIT settingsChanged(m_settings);
+     Q_EMIT focusPointChanged();
+ 
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index 8c438ea..44f1031 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -7,8 +7,6 @@
+ 
+ #include "plasmacamera/worker.h"
+ 
+-#include <optional>
+-
+ #include <QVideoFrame>
+ 
+ 
+@@ -347,7 +345,6 @@ private:
+ 
+     // Whether the camera is in a task (ex. taking photo) and controls should be blocked
+     bool m_busy = false;
+-    std::optional<bool> m_pendingZoom; // asked during a photo
+ 
+     // The current state of the camera.
+     State m_state = State::None;
+diff --git a/src/plasmacamera/fusion.cpp b/src/plasmacamera/fusion.cpp
+index 3b9d46c..c8d562d 100644
+--- a/src/plasmacamera/fusion.cpp
++++ b/src/plasmacamera/fusion.cpp
+@@ -105,6 +105,9 @@ Pyramid pyramid(const Frame &f)
+     return p;
+ }
+ 
++/* Too much of the window is outside. The callers multiply it by up to 8 */
++constexpr int kOutside = INT_MAX / 64;
++
+ /* Mean absolute difference x 16 of a window of a against b moved by (dx, dy) */
+ int distance(const uint8_t *a, const uint8_t *b, int width, int height, int x0, int y0, int w, int h, int dx, int dy, int step)
+ {
+@@ -112,7 +115,7 @@ int distance(const uint8_t *a, const uint8_t *b, int width, int height, int x0,
+     const int xa = std::max({x0, -dx, 0}), xb = std::min({x0 + w, width - dx, width});
+     const int ya = std::max({y0, -dy, 0}), yb = std::min({y0 + h, height - dy, height});
+     if (xb - xa < w / 2 || yb - ya < h / 2) {
+-        return INT_MAX / 2;
++        return kOutside;
+     }
+     int64_t sum = 0;
+     int rows = 0;
+diff --git a/src/plasmacamera/settings.cpp b/src/plasmacamera/settings.cpp
+index 052b9a7..0dddec1 100644
+--- a/src/plasmacamera/settings.cpp
++++ b/src/plasmacamera/settings.cpp
+@@ -12,7 +12,8 @@ Settings::~Settings() {}
+ 
+ void Settings::load(const libcamera::ControlInfoMap &infoMap)
+ {
+-    reset();
++    // Nothing of the previous camera: neither its values nor its controls
++    *this = Settings();
+ 
+     qDebug() << "Loading settings:";
+     for (const auto &[controlId, controlInfo] : infoMap) {
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 4f47d9e..5f20cae 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -39,6 +39,18 @@ static constexpr int kStillFrames = 3;
+  */
+ static constexpr int kSettleFrames = 14;
+ 
++/*
++ * A focus search in progress is waited for, but not for ever: it starts again
++ * and again while the phone moves.
++ */
++static constexpr int kFocusWaitMs = 1500;
++
++/* A photo is given up when no image comes for that long */
++static constexpr int kCaptureTimeoutMs = 5000;
++
++/* More frames than that waiting for the user interface: drop them */
++static constexpr int kMaxFramesInFlight = 2;
++
+ /*
+  * HDR: when more than kClipped of the image is white, kDarkFrames images
+  * kDarkStops darker follow the burst. They come a few frames after having been
+@@ -107,6 +119,13 @@ void Worker::init()
+     m_framePollTimer->setInterval(1000 / 60); // manually set 60 fps
+     connect(m_framePollTimer, &QTimer::timeout, this, &Worker::requestNextFrame);
+ 
++    m_captureWatch = new QTimer(this);
++    m_captureWatch->setSingleShot(true);
++    m_captureWatch->setInterval(kCaptureTimeoutMs);
++    connect(m_captureWatch, &QTimer::timeout, this, [this]() {
++        abandonCapture(QStringLiteral("The camera gave no image for the photo"));
++    });
++
+     setState(State::Ready);
+ }
+ 
+@@ -140,6 +159,7 @@ void Worker::setCamera(std::shared_ptr<libcamera::Camera> camera)
+ 
+         // if state is running then switch out the camera
+         stopViewFinder();
++        endCapture();
+         m_camera = camera;
+         startViewFinder();
+ 
+@@ -161,9 +181,10 @@ void Worker::unsetCamera()
+         setState(State::Stopping);
+ 
+         stopViewFinder();
++        setMode(CaptureMode::None);
++        endCapture();
+ 
+         setState(State::Ready);
+-        setMode(CaptureMode::None);
+     }
+ }
+ 
+@@ -179,36 +200,78 @@ void Worker::capture()
+     m_darkFrames = 0;
+     m_darkWait = 0;
+     m_darkMean = -1;
++    m_focusing = false;
++    m_captureTime.start();
+ 
+     if (m_state != State::Running) {
++        Q_EMIT captureFailed();
+         return;
+     }
+ 
+-    switchConfiguration(true);
+-
+     // Full resolution not possible (buffers): take the photo from the viewfinder
+-    if (m_requests.empty()) {
++    if (!switchConfiguration(true)) {
+         qWarning() << "Still capture configuration failed, using the viewfinder";
+         unsetError();
+-        switchConfiguration(false);
++        if (!switchConfiguration(false)) {
++            Q_EMIT captureFailed();
++            return;
++        }
+     }
+ 
+     setMode(CaptureMode::StillImage);
++    m_captureWatch->start();
+ }
+ 
+-void Worker::switchConfiguration(bool still)
++bool Worker::switchConfiguration(bool still)
+ {
+     setMode(CaptureMode::None);
+     stopViewFinder(false);
+-    m_stillConfig = still;
+-    startViewFinder();
++    if (still) {
++        m_stillConfig = true;
++    } else {
++        endCapture();
++    }
++    const bool started = startViewFinder();
+     if (!still) {
+         setMode(CaptureMode::ViewFinder);
+     }
++    return started;
++}
++
++void Worker::endCapture()
++{
++    m_captureWatch->stop();
++    m_stillConfig = false;
++    m_burst = false;
++    m_burstLength = 0;
++    m_burstFrames.clear();
++    m_dark = false; // or the exposure would stay frozen
++
++    if (m_heldSettings) {
++        const Settings settings = *m_heldSettings;
++        m_heldSettings.reset();
++        setSettings(settings);
++    }
++}
++
++void Worker::abandonCapture(const QString &reason)
++{
++    if (!m_stillConfig && m_mode != CaptureMode::StillImage) {
++        return;
++    }
++    setError(reason);
++    switchConfiguration(false);
++    Q_EMIT captureFailed();
+ }
+ 
+ void Worker::setSettings(const Settings& settings)
+ {
++    // The images of a photo must have the same focus, exposure and framing
++    if (m_stillConfig || m_mode == CaptureMode::StillImage) {
++        m_heldSettings = settings;
++        return;
++    }
++
+     const bool zoomChanged = settings.zoom() != m_settings.zoom();
+     m_settings = settings;
+     if (zoomChanged && m_mode == CaptureMode::ViewFinder) {
+@@ -315,6 +378,17 @@ void Worker::requestComplete(libcamera::Request *request)
+     QMetaObject::invokeMethod(this, "processRequestDataAndEmit", Qt::QueuedConnection);
+ }
+ 
++void Worker::frameShown()
++{
++    m_framesInFlight--;
++}
++
++void Worker::showFrame(const QVideoFrame &frame)
++{
++    m_framesInFlight++;
++    Q_EMIT viewFinderFrame(frame);
++}
++
+ void Worker::processRequestDataAndEmit()
+ {
+     if (m_burst && m_stillConfig && m_mode == CaptureMode::StillImage && collectBurst()) {
+@@ -342,24 +416,27 @@ void Worker::processRequestDataAndEmit()
+             return;
+         }
+         QVideoFrame frame;
+-        if (request->buffers().count(m_stream)) {
++        if (m_framesInFlight < kMaxFramesInFlight && request->buffers().count(m_stream)) {
+             frame = nativeFrame(m_mappedBuffers[request->buffers().at(m_stream)].get());
+         }
+         recycleRequest(request);
+         if (frame.isValid()) {
+-            Q_EMIT viewFinderFrame(frame);
++            showFrame(frame);
+         }
+         return;
+     }
+ 
+-    // Populates m_image
+-    processRequestData();
++    // Populates m_image. Nothing new: an event from before a restart
++    if (!processRequestData()) {
++        return;
++    }
+ 
+     // Implement photo capture: the kStillFrames-th frame of the still
+     // configuration (exposure and white balance settled), or the next
+     // viewfinder frame without it
+     if (m_mode == CaptureMode::StillImage) {
+-        if (m_image.isNull() || ++m_stillFrame < (m_stillConfig ? kStillFrames : 1)) {
++        m_captureWatch->start();
++        if (m_image.isNull() || ++m_stillFrame < (m_stillConfig ? kStillFrames : 1) || (m_focusing && m_captureTime.elapsed() < kFocusWaitMs)) {
+             return;
+         }
+ 
+@@ -378,6 +455,7 @@ void Worker::processRequestDataAndEmit()
+             }, Qt::QueuedConnection);
+         } else {
+             setMode(CaptureMode::ViewFinder);
++            endCapture();
+         }
+         return;
+     }
+@@ -386,8 +464,8 @@ void Worker::processRequestDataAndEmit()
+         return;
+     }
+ 
+-    if (!m_image.isNull()) {
+-        Q_EMIT viewFinderFrame(QVideoFrame(m_image));
++    if (!m_image.isNull() && m_framesInFlight < kMaxFramesInFlight) {
++        showFrame(QVideoFrame(m_image));
+     }
+ }
+ 
+@@ -431,6 +509,8 @@ bool Worker::collectBurst()
+         }
+         request = m_doneQueue.dequeue();
+     }
++    m_captureWatch->start();
++    m_focusing = request->metadata().get(libcamera::controls::AfState).value_or(libcamera::controls::AfStateIdle) == libcamera::controls::AfStateScanning;
+ 
+     if (request->buffers().count(m_stream)) {
+         libcamera::FrameBuffer *buffer = request->buffers().at(m_stream);
+@@ -454,7 +534,7 @@ bool Worker::collectBurst()
+             const float mean = nv12 ? Fusion::meanLuma(data, stride, width, height, 32)
+                                     : Fusion::meanLuma(data + 1, stride, (width - 1) * 4, height, 32);
+             const bool stable = m_burstMean >= 0 && std::abs(mean - m_burstMean) <= 0.5f + 0.02f * mean;
+-            if ((m_stillFrame > kStillFrames + 1 && stable) || m_stillFrame >= kSettleFrames) {
++            if (((m_stillFrame > kStillFrames + 1 && stable) || m_stillFrame >= kSettleFrames) && (!m_focusing || m_captureTime.elapsed() >= kFocusWaitMs)) {
+                 m_burstLength = burstLength(mean);
+             }
+             m_burstMean = mean;
+@@ -517,23 +597,24 @@ void Worker::fuseBurst()
+     m_fusionThread->start();
+ }
+ 
+-void Worker::processRequestData()
++bool Worker::processRequestData()
+ {
+     libcamera::Request *request;
+     {
+         // Obtain a finished request from the queue
+         const QMutexLocker lock(&m_doneMutex);
+         if (m_doneQueue.isEmpty()) {
+-            return;
++            return false;
+         }
+         request = m_doneQueue.dequeue();
+     }
++    m_focusing = request->metadata().get(libcamera::controls::AfState).value_or(libcamera::controls::AfStateIdle) == libcamera::controls::AfStateScanning;
+ 
+     if (!request->buffers().count(m_stream)) {
+         // Return request to the free queue for new requests
+         const QMutexLocker lock(&m_freeMutex);
+         m_freeQueue.enqueue(request);
+-        return;
++        return false;
+     }
+ 
+     libcamera::FrameBuffer *buffer = request->buffers().at(m_stream);
+@@ -553,12 +634,13 @@ void Worker::processRequestData()
+         const QMutexLocker lock(&m_freeMutex);
+         m_freeQueue.enqueue(request);
+     }
++    return true;
+ }
+ 
+-void Worker::startViewFinder()
++bool Worker::startViewFinder()
+ {
+     if (!m_camera) {
+-        return;
++        return false;
+     }
+ 
+     qDebug() << "Starting view finder in worker";
+@@ -573,7 +655,9 @@ void Worker::startViewFinder()
+     m_config = m_camera->generateConfiguration({m_stillConfig ? libcamera::StreamRole::StillCapture
+                                                               : libcamera::StreamRole::Viewfinder});
+ 
+-    configure();
++    if (!configure()) {
++        return false;
++    }
+ 
+     // Connect signal for when a frame request is complete
+     m_camera->requestCompleted.connect(this, &Worker::requestComplete);
+@@ -581,7 +665,7 @@ void Worker::startViewFinder()
+     // Start camera
+     if (int ret = m_camera->start(); ret < 0) {
+         setError(ret);
+-        return;
++        return false;
+     }
+ 
+     // Add all requests
+@@ -590,12 +674,13 @@ void Worker::startViewFinder()
+         m_settings.set(request->controls());
+         if (int ret = m_camera->queueRequest(request.get()); ret < 0) {
+             setError(ret);
+-            return;
++            return false;
+         }
+     }
+ 
+     // Start polling for frames
+     m_framePollTimer->start();
++    return true;
+ }
+ 
+ void Worker::stopViewFinder(bool release)
+@@ -749,10 +834,10 @@ void Worker::setMode(CaptureMode mode)
+     }
+ }
+ 
+-void Worker::configure()
++bool Worker::configure()
+ {
+     if (!m_config || !m_camera) {
+-        return;
++        return false;
+     }
+ 
+     // Add stream configuration
+@@ -842,7 +927,7 @@ void Worker::configure()
+     }
+     if (validation == libcamera::CameraConfiguration::Invalid) {
+         qWarning() << QString::fromStdString("Failed to validate camera configuration");
+-        return;
++        return false;
+     }
+ 
+     // TODO: it might actually be possible to quick switch the config of the camera
+@@ -851,7 +936,7 @@ void Worker::configure()
+     int ret = m_camera->configure(m_config.get());
+     if (ret < 0) {
+         setError(ret);
+-        return;
++        return false;
+     }
+ 
+     m_stream = m_config->at(0).stream();
+@@ -862,14 +947,16 @@ void Worker::configure()
+                     streamConfig.stride);
+     if (ret < 0) {
+         setError(ret);
+-        return;
++        return false;
+     }
+ 
+     ret = createRequests();
+     if (ret < 0) {
+         setError(ret);
+-        return;
++        return false;
+     }
++
++    return true;
+ }
+ 
+ const QList<libcamera::PixelFormat>& Worker::getNativeFormats()
+@@ -922,7 +1009,9 @@ int Worker::createRequests()
+         // Map memory buffers and cache the mappings
+         std::unique_ptr<Image> image =
+             Image::fromFrameBuffer(buffer.get(), Image::MapMode::ReadOnly);
+-        Q_ASSERT(image);
++        if (!image) {
++            return -ENOMEM;
++        }
+ 
+         m_mappedBuffers[buffer.get()] = std::move(image);
+ 
+@@ -930,7 +1019,7 @@ int Worker::createRequests()
+         std::unique_ptr<libcamera::Request> request = m_camera->createRequest();
+         if (!request) {
+             qWarning() << "Can't create request";
+-            return ret;
++            return -ENOMEM;
+         }
+         ret = request->addBuffer(m_stream, buffer.get());
+         if (ret < 0) {
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index ddebae9..1df32da 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <QElapsedTimer>
+ #include <QTimer>
+ #include <QDebug>
+ #include <QImage>
+@@ -12,7 +13,9 @@
+ #include <QMetaType>
+ #include <QCameraFormat>
+ 
++#include <atomic>
+ #include <memory>
++#include <optional>
+ #include <libcamera/libcamera.h>
+ #include <libcamera/framebuffer.h>
+ 
+@@ -55,6 +58,11 @@ Q_SIGNALS:
+     //		- it looks like slots with queued connection might work really nicely?
+     void viewFinderFrame(const QVideoFrame &frame); // connect to this to get new frames
+     void stillCaptureFrames(const QQueue<QImage> &frames); // connect to this to get captures
++    void captureFailed(); // no image will come for the capture
++
++public:
++    // The receiver of viewFinderFrame is done with one (any thread)
++    void frameShown();
+ 
+ public Q_SLOTS:
+     // Camera
+@@ -102,14 +110,18 @@ private:
+         Video,
+     };
+ 
+-    void startViewFinder();
++    bool startViewFinder(); // false when no image will come
+     void stopViewFinder(bool release = true);
+-    void switchConfiguration(bool still); // viewfinder <-> still capture
++    bool switchConfiguration(bool still); // viewfinder <-> still capture; false when no image will come
+ 
+     void setState(State state);
+     void setMode(CaptureMode mode);
+ 
+-    void configure();
++    void endCapture(); // forget the photo in progress, apply the settings held back
++    void abandonCapture(const QString &reason);
++    void showFrame(const QVideoFrame &frame);
++
++    bool configure();
+ 
+     static const QList<libcamera::PixelFormat> &getNativeFormats();
+     int setFormat(const QSize &size, const libcamera::PixelFormat &format, const libcamera::ColorSpace &colorSpace, unsigned int stride);
+@@ -129,7 +141,7 @@ private:
+     void recycleRequest(libcamera::Request *request);
+     bool collectBurst(); // true when the frame was for the burst of a photo
+     void fuseBurst();
+-    void processRequestData(); // convert buffers to QImage stored at m_image
++    bool processRequestData(); // false without a new image. Convert buffers to QImage stored at m_image
+ 
+     bool m_error = false;
+     QString m_errorString;
+@@ -154,6 +166,15 @@ private:
+     QQueue<QImage> m_stillCaptureFrames;
+     bool m_stillConfig = false; // camera configured for the StillCapture role
+     int m_stillFrame = 0;
++    bool m_focusing = false; // search in progress in the last image
++    QElapsedTimer m_captureTime;
++    QTimer *m_captureWatch = nullptr; // no image for too long during a photo
++
++    // Changes asked during a photo, whose images must stay alike
++    std::optional<Settings> m_heldSettings;
++
++    // Frames sent to the display and not received yet
++    std::atomic<int> m_framesInFlight{0};
+ 
+     // Burst of a photo, fused in m_fusionThread
+     bool m_burst = false;
+diff --git a/src/plasmacameramanager.cpp b/src/plasmacameramanager.cpp
+index e3af881..3eb7385 100644
+--- a/src/plasmacameramanager.cpp
++++ b/src/plasmacameramanager.cpp
+@@ -31,6 +31,7 @@ PlasmaCameraManager::PlasmaCameraManager(QObject *parent)
+     connect(&m_orientationSensor, &QOrientationSensor::readingChanged, this, &PlasmaCameraManager::updateFromOrientationSensor);
+ 
+     m_orientationSensor.start();
++    m_savePool.setMaxThreadCount(1);
+ 
+     // Listen to audio inputs changing, and change audio device if needed
+     QMediaDevices *mediaDevices = new QMediaDevices(this);
+@@ -44,7 +45,10 @@ PlasmaCameraManager::PlasmaCameraManager(QObject *parent)
+     });
+ }
+ 
+-PlasmaCameraManager::~PlasmaCameraManager() = default;
++PlasmaCameraManager::~PlasmaCameraManager()
++{
++    m_savePool.waitForDone();
++}
+ 
+ PlasmaCameraManager::Error PlasmaCameraManager::error() const
+ {
+@@ -549,39 +553,51 @@ void PlasmaCameraManager::processViewfinderFrame(const QVideoFrame &image)
+ 
+ void PlasmaCameraManager::processCaptureImage(const QQueue<QImage> &frames)
+ {
+-    QDateTime now = QDateTime::currentDateTime();
+     if ( (m_filenamePattern==1) || (m_filenamePattern==2) ) {
+-        m_imageCaptureFileName = now.toString(QStringLiteral("yyyyMMddHHmmss"));
+-    }
+-    const QString fileName = PlasmaLibcameraUtils::generateFileName(
+-        m_imageCaptureFileName, QLatin1String("jpg"), m_filenamePattern, m_outputPath);
+-    QFile file(fileName);
+-
+-    QImage image = frames.head();
+-
+-    // Flip image if requested
+-    if (m_plasmaCamera->mirrorOutput()) {
+-        image = image.mirrored(); // Deprecated, replace with image.flipped() once we are on Qt 6.9
++        m_imageCaptureFileName = m_captureTime.toString(QStringLiteral("yyyyMMddHHmmss"));
++    } else {
++        m_imageCaptureFileName.clear();
+     }
+ 
+-    // Do software rotation
+-    // From testing, most drivers don't seem to implement hardware orientation correctly (CameraConfiguration::orientation),
+-    // it either isn't supported or just crashes. So we will just use software rotation for best hardware compatibility.
+-    QTransform transform;
+-    transform.rotate(outputOrientationDegrees());
+-    image = image.transformed(transform);
++    // 12 MP take about half a second: not in the thread of the interface
++    m_savePool.start([this, image = frames.head(), id = m_imageCaptureNum, requested = m_imageCaptureFileName, pattern = m_filenamePattern,
++                      path = m_outputPath, mirror = m_plasmaCamera->mirrorOutput(), degrees = m_captureDegrees, time = m_captureTime]() mutable {
++        QString fileName = PlasmaLibcameraUtils::generateFileName(requested, QLatin1String("jpg"), pattern, path);
++        // Two photos in the same second
++        const QString base = fileName.chopped(4);
++        for (int n = 2; !requested.isEmpty() && QFile::exists(fileName); n++) {
++            fileName = QStringLiteral("%1_%2.jpg").arg(base).arg(n);
++        }
+ 
+-    // diting: full quality, the default of 50 smeared the details of 12 MP photos
+-    qDebug() << "saving image to " << fileName;
+-    const bool res = image.save(&file, "JPEG", 100);
+-    if (!res) {
+-        setError(0, ResourceError, QStringLiteral("Could not save to file: %1").arg(fileName));
+-    }
++        // Flip image if requested
++        if (mirror) {
++            image = image.mirrored(); // Deprecated, replace with image.flipped() once we are on Qt 6.9
++        }
+ 
+-    // Write EXIF data
+-    writeExifData(fileName);
++        // Do software rotation
++        // From testing, most drivers don't seem to implement hardware orientation correctly (CameraConfiguration::orientation),
++        // it either isn't supported or just crashes. So we will just use software rotation for best hardware compatibility.
++        QTransform transform;
++        transform.rotate(degrees);
++        image = image.transformed(transform);
++
++        // diting: full quality, the default of 50 smeared the details of 12 MP photos
++        qDebug() << "saving image to " << fileName;
++        QFile file(fileName);
++        const bool saved = image.save(&file, "JPEG", 100);
++        file.close();
++        if (saved) {
++            writeExifData(fileName, time);
++        }
+ 
+-    Q_EMIT imageSaved(m_imageCaptureNum, fileName);
++        QMetaObject::invokeMethod(this, [this, saved, id, fileName]() {
++            if (saved) {
++                Q_EMIT imageSaved(id, fileName);
++            } else {
++                setError(id, ResourceError, QStringLiteral("Could not save to file: %1").arg(fileName));
++            }
++        }, Qt::QueuedConnection);
++    });
+ }
+ 
+ QString getExifOffsetFormat(int offsetSeconds)
+@@ -594,7 +610,7 @@ QString getExifOffsetFormat(int offsetSeconds)
+     return QStringLiteral("%1%2:%3").arg(sign).arg(hours, 2, 10, QLatin1Char('0')).arg(minutes, 2, 10, QLatin1Char('0'));
+ }
+ 
+-void PlasmaCameraManager::writeExifData(const QString &fileName)
++void PlasmaCameraManager::writeExifData(const QString &fileName, const QDateTime &time)
+ {
+     try {
+         Exiv2::Image::UniquePtr image = Exiv2::ImageFactory::open(fileName.toStdString());
+@@ -607,14 +623,12 @@ void PlasmaCameraManager::writeExifData(const QString &fileName)
+         Exiv2::ExifData &exifData = image->exifData();
+ 
+         // Write time and date related information
+-        QDateTime now = QDateTime::currentDateTime();
+-
+-        std::string exifDateTime = now.toString(QStringLiteral("yyyy:MM:dd HH:mm:ss")).toStdString();
++        std::string exifDateTime = time.toString(QStringLiteral("yyyy:MM:dd HH:mm:ss")).toStdString();
+         exifData["Exif.Image.DateTime"] = exifDateTime;
+         exifData["Exif.Photo.DateTimeOriginal"] = exifDateTime;
+         exifData["Exif.Photo.DateTimeDigitized"] = exifDateTime;
+ 
+-        std::string exifOffset = getExifOffsetFormat(now.offsetFromUtc()).toStdString();
++        std::string exifOffset = getExifOffsetFormat(time.offsetFromUtc()).toStdString();
+         exifData["Exif.Photo.OffsetTime"] = exifOffset;
+         exifData["Exif.Photo.OffsetTimeOriginal"] = exifOffset;
+         exifData["Exif.Photo.OffsetTimeDigitized"] = exifOffset;
+@@ -696,6 +710,8 @@ int PlasmaCameraManager::captureImageInternal()
+     }
+ 
+     m_imageCaptureNum = newImageCaptureId;
++    m_captureTime = QDateTime::currentDateTime();
++    m_captureDegrees = outputOrientationDegrees();
+     m_plasmaCamera->captureImage();
+ 
+     return newImageCaptureId;
+diff --git a/src/plasmacameramanager.h b/src/plasmacameramanager.h
+index 2a32a02..92faf19 100644
+--- a/src/plasmacameramanager.h
++++ b/src/plasmacameramanager.h
+@@ -5,6 +5,8 @@
+ #pragma once
+ 
+ #include <KAboutData>
++#include <QDateTime>
++#include <QThreadPool>
+ #include <QOrientationSensor>
+ #include <QQmlEngine>
+ #include <QtMultimedia>
+@@ -235,7 +237,7 @@ private:
+     /*!
+      * Writes EXIF data based on the current camera state to the given fileName.
+      */
+-    void writeExifData(const QString &fileName);
++    static void writeExifData(const QString &fileName, const QDateTime &time);
+ 
+     void setAudioRecordingEnabledInternal(bool enabled);
+ 
+@@ -290,6 +292,13 @@ private:
+     int m_imageCaptureNum = 0;
+     QString m_imageCaptureFileName;
+ 
++    // At the time of the capture: the photo comes seconds later
++    QDateTime m_captureTime;
++    float m_captureDegrees = 0;
++
++    // Rotation and compression of the photos, one at a time
++    QThreadPool m_savePool;
++
+     bool m_isSavingVideo = false;
+     bool m_droppedFrames = false;
+ };
+-- 
+2.43.0
+
