@@ -1,0 +1,28 @@
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 17:20:00 +0300
+Subject: [PATCH] media: qcom: camss: bps: Room for the striping of 8192 x 6144
+
+21 stripes, 24 KB: the 16 KB set aside refused the parameter block.
+
+---
+--- a/drivers/media/platform/qcom/camss/camss-bps.c	2026-12-27 17:06:50.046764079 +0300
++++ b/drivers/media/platform/qcom/camss/camss-bps.c	2026-12-27 17:06:50.048246028 +0300
+@@ -44,8 +44,6 @@
+ #define BPS_SHM_FRAME		0x4000
+ #define BPS_SHM_IQ		0x6000
+ #define BPS_SHM_PROG		0x7000
+-#define BPS_SHM_SL		0x8000
+-#define BPS_SHM_SL_SIZE		0x4000
+ #define BPS_SHM_REGS		0xc000
+ #define BPS_SHM_REGS_SIZE	0x1000
+ #define BPS_SHM_GLUT		0xd000
+@@ -68,6 +66,9 @@
+ #define BPS_LUTS_SIZE		0x4000
+ #define BPS_SHM_LUTS_CMD	0x13000
+ #define BPS_LUTS_MAX_CMDS	32
++/* Up to 26 stripes: 21 for 8192 x 6144. Clear of the selftest (0x40000) */
++#define BPS_SHM_SL		0x18000
++#define BPS_SHM_SL_SIZE		0x8000
+ #define BPS_MAX_PROGS		8
+ 
+ #define BPS_PROG_GENERIC	72

@@ -5,7 +5,7 @@
 pkgname=plasma-camera-diting
 _tag=v26.08.2
 pkgver=26.08.2
-pkgrel=30
+pkgrel=31
 pkgdesc="Appareil photo de Plasma Mobile, aperçu réduit et photos en pleine résolution (Xiaomi diting)"
 arch=(aarch64)
 url="https://invent.kde.org/plasma-mobile/plasma-camera"
@@ -32,8 +32,9 @@ source=("plasma-camera::git+https://github.com/KDE/plasma-camera.git#tag=${_tag}
         0014-Viewfinder-at-60-images-per-second-again-exact-frami.patch
         0015-Sharpen-the-photos-with-the-IPE-of-the-hardware-ISP-.patch
         0016-Continuous-zoom-diting.patch
+        0017-Photos-of-the-largest-size-of-the-sensor-50-MP-ditin.patch
         72-lampe-camera.rules)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd plasma-camera
@@ -62,6 +63,7 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0014-Viewfinder-at-60-images-per-second-again-exact-frami.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0015-Sharpen-the-photos-with-the-IPE-of-the-hardware-ISP-.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0016-Continuous-zoom-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0017-Photos-of-the-largest-size-of-the-sensor-50-MP-ditin.patch"
 }
 
 build() {
