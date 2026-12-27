@@ -38,6 +38,8 @@ def main():
     ap.add_argument('--iq-out', help='écrire aussi l\'IpeIQSettings')
     ap.add_argument('--params', metavar='DOSSIER',
                     help='écrire dans ce dossier ipe-params-LxH-LxH.bin, lu par le nœud V4L2 de l\'IPE')
+    ap.add_argument('--reglage', help='entrées de camx-ipe.py -o, jointes au fichier du pilote ; leurs '
+                    'interrupteurs comptent dans le découpage')
     ap.add_argument('--iq', default='', help='paires octet,valeur dans IpeIQSettings')
     ap.add_argument('--format', type=int, default=20, help='20 LINEAR_NV12')
     ap.add_argument('--topologie', type=int, default=0, help='IpeTopologyType')
@@ -62,8 +64,16 @@ def main():
         struct.pack_into('<2I2i2I', iq, base + 24, w, h, 0, 0, w, h)
         struct.pack_into('<I', iq, base + 48, 1)	# interpolation bilinéaire : pas de table à fournir
     iq[ICA1:ICA1 + 24] = fenetre
-    for base in (3584, 3600, 5340):	# bornes vidéo, affichage, appli : 0 à 1023, sinon image noire
-        struct.pack_into('<4I', iq, base, 0, 1023, 0, 1023)
+    for base in (3584, 3600, 5340):	# bornes vidéo, affichage, appli : 0 par défaut, image noire ;
+        # valeur sur 8 bits : avec 1023 et la netteté, l'arrondi donne 256, donc un point noir
+        struct.pack_into('<4I', iq, base, 0, 255, 0, 255)
+    reglage = open(a.reglage, 'rb').read() if a.reglage else b''
+    o = 0
+    while o < len(reglage):			# type, adresse, octets, données
+        t, adr, n = struct.unpack_from('<3I', reglage, o)
+        if t == 0xffff:
+            iq[adr:adr + n] = reglage[o + 12:o + 12 + n]
+        o += 12 + n
     p = [int(v, 0) for v in a.iq.split(',') if v]
     for i in range(0, len(p) - 1, 2):
         struct.pack_into('<I', iq, p[i], p[i + 1])
@@ -109,9 +119,10 @@ def main():
         sys.exit(f'les bandes couvrent {pos} pixels sur {ow}')
     if a.params:	# en-tête « IPEP » de camss-ipe.c, puis IpeIQSettings et découpage
         nom = os.path.join(a.params, f'ipe-params-{w}x{h}-{ow}x{oh}.bin')
-        debut_sl = 40 + IQ_SIZE + (-IQ_SIZE % 8)
-        blob = struct.pack('<4s9I', b'IPEP', 1, w, h, ow, oh, 40, IQ_SIZE, debut_sl, len(sl)) + iq
-        open(nom, 'wb').write(blob.ljust(debut_sl, b'\0') + sl)
+        debut_sl = 48 + IQ_SIZE + (-IQ_SIZE % 8)
+        blob = struct.pack('<4s11I', b'IPEP', 2, w, h, ow, oh, 48, IQ_SIZE, debut_sl, len(sl),
+                           debut_sl + len(sl), len(reglage)) + iq
+        open(nom, 'wb').write(blob.ljust(debut_sl, b'\0') + sl + reglage)
         print(f'paramètres du pilote dans {nom}')
 
 if __name__ == '__main__':

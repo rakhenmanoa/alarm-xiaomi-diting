@@ -46,3 +46,4 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0943** : nœud V4L2 de l'IPE (`/dev/video19`, périphérique média `qcom-camss-ipe`) : copie et mise à l'échelle NV12 après le BPS ; un fichier `/lib/firmware/ipe-params-LxH-LxH.bin` par couple de tailles
 - **0944** : zoom 2× dans le capteur de la principale (S5KHP1, `mode10` : moitié centrale, 4096 × 3072 à 30 i/s), choisi par le recadrage (`V4L2_SEL_TGT_CROP`)
 - **0945** : plus de messages de débogage du pilote ICP à chaque image (90 000 lignes en un quart d'heure)
+- **0948** : l'IPE accepte des registres et des tables (netteté ASF, débruitage HNR), depuis son fichier de paramètres (version 2) ou à chaud par le contrôle « IPE Tuning »

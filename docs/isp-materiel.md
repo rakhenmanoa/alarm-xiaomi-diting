@@ -798,3 +798,44 @@ et ≈ 24 i/s avant, 57 % et ≈ 28 i/s démarrage compris avec l'IPE. HP1 : ape
 (1920 × 1080 à 60 i/s, BPS seul), 1600 × 1200 possible depuis le mode 12 Mpx à 30 i/s.
 Largeurs à choisir multiples de 64 : plasma-camera ne sait pas importer les autres. Pas encore
 jugé sur une scène éclairée (objectif masqué pendant les essais), ni dans plasma-camera.
+
+## IPE : netteté et débruitage (27 déc. 2026)
+
+`tools/camera/camx-ipe.py` exécute dans unicorn le calcul de CamX (`IPEASF341CalculateSetting`,
+`IPEHNR101CalculateSetting`, puis `CreateCmdList`) avec la région du fichier de réglage du capteur,
+et relève les registres et les tables. Déclencheurs : compression dynamique, zoom, HDR, gain.
+
+| Module | Registres | Tables (DMI) | Programme | Tableau | `IpeIQSettings` |
+|---|---|---|---|---|---|
+| HNR 1.0.1 | `0x10268` (48) | `0x10208`, 1 à 6 | 22 | avant LTM (`+0x100`) | 3360 |
+| ASF 3.4.1 | `0x11c68` à `0x11d98` | `0x11c08`, 1 à 6, 9 à 11 | 20 | après LTM (`+0x198`) | 3312 |
+
+Les champs `cdmProgramArrayPreLtmAddr`… sont des décalages depuis `cdmProgramArrayBase`. Dans chaque
+tableau, d'abord les registres (programme 72, commandes REG_CONT), puis les tables.
+
+Constaté sur le téléphone (12 Mpx, 14 à 16 ms par image) :
+
+- le découpage doit être recalculé avec les modules actifs (`ipe-striping.py --reglage`) : sinon
+  l'image est décalée de quelques pixels ;
+- les bornes de sortie (`displayClampParameters`) sont sur 8 bits : 255. Avec 1023, l'arrondi de
+  1022 donne 256, donc un filet noir autour des blancs ;
+- la netteté de Xiaomi raidit les contours de 65 % mais double presque le bruit des zones unies ;
+- le HNR de Xiaomi est presque neutre dans ces modes (le bruit est déjà traité avant). Poussé, il
+  divise le bruit par 2 à 3 mais efface les détails : non retenu.
+
+**Dans Plasma Camera** (patch 0015) : l'IPE accentue l'image issue de la fusion ; seule la
+différence qu'elle apporte est ajoutée, moins 3 fois le bruit restant. Contours +44 %, bruit
+inchangé (1,82 contre 1,81) ; l'ancienne accentuation donnait +4 %. 30 ms. Sans fichier de réglage
+ou sans IPE (frontal, macro) : accentuation du processeur, comme avant.
+
+Les fichiers se fabriquent sur le téléphone, avec `camera.qcom.so`, `libipebpsstriping.so` et les
+réglages des capteurs dans `~/device-data` (jamais dans le dépôt, ni les fichiers produits) :
+
+```
+cd tools/camera; D=~/device-data
+python3 camx-ipe.py tout $D/camera.qcom.so $D/com.qti.tuned.diting_semco_s5khp1_wide.bin --instance 228 --gain 8 -o /tmp/r.bin
+python3 ipe-striping.py $D/libipebpsstriping.so 4096 3072 --reglage /tmp/r.bin --params /tmp
+python3 camx-ipe.py tout $D/camera.qcom.so $D/com.qti.tuned.diting_sunny_s5k4h7_ultra.bin --instance 468 --gain 8 --taille 3264x2448 -o /tmp/r.bin
+python3 ipe-striping.py $D/libipebpsstriping.so 3264 2448 --reglage /tmp/r.bin --params /tmp
+sudo cp /tmp/ipe-params-4096x3072-4096x3072.bin /tmp/ipe-params-3264x2448-3264x2448.bin /lib/firmware/
+```
