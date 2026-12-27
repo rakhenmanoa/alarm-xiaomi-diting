@@ -90,7 +90,8 @@ Ce n'était pas le rendu : 5 ms par image sur le GPU à sa fréquence minimale
 ## Photo et zoom lents : le démarrage du capteur
 
 - 0,85 s entre le démarrage du flux et la première image du HP1, dont 0,6 s à écrire la table « init » par I2C. Le patch
-  noyau `0946` ne l'écrit qu'à la mise sous tension (le capteur reste alimenté 1 s après l'arrêt). Se mesure dans le
+  noyau `0946` ne l'écrit qu'à la mise sous tension (le capteur reste alimenté 1 s après l'arrêt). Les tables 12 Mpx
+  chargent aussi 12 Ko de code (≈ 0,3 s), gardés de la même façon ; même chose pour la frontale (`0947`). Se mesure dans le
   journal de plasma-camera (« Photo image N at … ms »).
 - L'aperçu du HP1 reste sur le mode 1080p à 60 i/s : le mode 12 Mpx s'arrête à 30 i/s, avec 30 ms de retard en plus.
   Réglage « Viewfinder » de l'appli pour avoir le cadre exact et la photo sans redémarrage.

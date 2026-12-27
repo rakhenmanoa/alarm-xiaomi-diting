@@ -1,4 +1,4 @@
-From dd3828e9c08992787f2ac19d46d98b88f4c8df01 Mon Sep 17 00:00:00 2001
+From 93d0c5a3bc9f1eba973e95175499ba918fd5a585 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sun, 27 Dec 2026 13:50:50 +0300
 Subject: [PATCH] Viewfinder at 60 images per second again, exact framing as an
@@ -79,7 +79,7 @@ index 8a2af52..a807493 100644
       * Returns the id of the current camera device.
       */
 diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
-index e4a3b54..72d2db3 100644
+index e4a3b54..d9bd248 100644
 --- a/src/plasmacamera/worker.cpp
 +++ b/src/plasmacamera/worker.cpp
 @@ -241,6 +241,7 @@ void Worker::capture()
@@ -162,7 +162,7 @@ index e4a3b54..72d2db3 100644
              // The second stream has the settled exposure of the viewfinder
 -            if (m_direct || ((m_stillFrame > kStillFrames + 1 && stable) || m_stillFrame >= kSettleFrames) && (!m_focusing || m_captureTime.elapsed() >= kFocusWaitMs)) {
 +            const bool ready = m_lamp ? settled(mean) || m_captureTime.elapsed() >= kLampWaitMs
-+                                      : ((m_stillFrame > kStillFrames + 1 && stable) || m_stillFrame >= kSettleFrames)
++                                      : ((m_stillFrame > (m_hold ? 1 : kStillFrames + 1) && stable) || m_stillFrame >= kSettleFrames)
 +                    && (!m_focusing || m_captureTime.elapsed() >= kFocusWaitMs);
 +            m_viewMean = mean;
 +            if (m_direct || ready) {
