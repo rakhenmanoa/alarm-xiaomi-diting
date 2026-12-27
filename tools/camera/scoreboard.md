@@ -19,7 +19,7 @@ reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
 | Photo 12 Mpx (BPS) | ✅ | aperçu 1920 × 1080, photo 4096 × 3072 (StillCapture), pose et gain total conservés entre les modes (patch libcamera 0024) |
 | Courbe de tons et saturation | ✅ | sRGB, noir écrasé 2,5, contraste 0,25, saturation 1,2 (`bps-gamma.py`, `bps-bloc.py --gamma --saturation`) ; balance des blancs sur la courbe du bloc (patch libcamera 0023) |
 | Exposition et gain en cours de flux | ✅ | appliqués dans tous les modes essayés ; en 1920 × 1080 (mode 120 i/s, pose limitée à 8 ms), la boucle du BPS peut allonger la trame jusqu'à 60 i/s par défaut (`LIBCAMERA_QCOM_BPS_MIN_FPS`, patch libcamera 0021) |
-| Autofocus à détection de phase (PDAF) | 🟡 | en service dans l'aperçu 1080p (mode 4096 × 2304 à 60 i/s, noyau 0951-0952, libcamera 0041) : 50 à 70 ms après une touche au lieu de 200 à 700, sans balayage ; contraste en renfort quand l'image est bruitée ou sans détail vertical. Reste : zoom 2× du capteur, aperçu 4:3 |
+| Autofocus à détection de phase (PDAF) | ✅ | aperçu 1080p (mode 4096 × 2304 à 60 i/s), 12 Mpx et zoom 2× du capteur ; noyau 0951-0952, libcamera 0041 : 50 à 70 ms après une touche au lieu de 200 à 700, sans balayage ; en pièce sombre, la phase approche et le contraste finit (220 à 350 ms) |
 | Stabilisation optique (OIS) | ➖ | autonome dans le module (voir la ligne OIS plus haut) : rien à piloter |
 | Moteur de mise au point (AK7375) | ✅ | `focus_absolute` 0-1023, plus haut = plus proche ; ≈ 150 pour une pièce, plus bas pour le lointain |
 | Ultra grand-angle (S5K4H7) | 🟡 | 3264 × 2448 et 3264 × 1836, GBRG ; BPS avec ses propres fichiers (ombrage, débruitage, matrices du fichier de réglage du S5K4H7, patch libcamera 0029) : à essayer sur le téléphone |
@@ -141,4 +141,4 @@ Fichiers propriétaires, jamais dans le dépôt (sauvegarde HyperOS) : `libipebp
 | HDR | ✅ | quatre caméras ; `AeEnable` et `ExposureValue` ajoutés à l'ISP logiciel (patch libcamera 0039) ; vérifié sur la macro et les deux arrière, pas encore déclenché sur la frontale |
 | Zoom 2×, mise au point tactile et manuelle | ✅ | |
 | Netteté de l'IPE, 50 Mpx, zoom continu jusqu'à 10× | ✅ | 27 déc. 2026 |
-| Autofocus à détection de phase | 🟡 | aperçu 1080p ; reste le zoom 2× du capteur et le 4:3 |
+| Autofocus à détection de phase | ✅ | aperçu, 12 Mpx et zoom 2× (27 déc. 2026) |

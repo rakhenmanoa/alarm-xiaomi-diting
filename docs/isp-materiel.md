@@ -678,16 +678,25 @@ mode 1080p et autofocus à contraste.
   précédentes, somme des écarts absolus pour ±12 pixels, par zones, puis médiane pondérée. Le filtre
   sur quatre colonnes compte : avec une différence simple, le décalage des images sombres est attiré
   vers ±2 pixels. Noir des images de phase à 16 dans ce mode.
-- **Étalonnage** (balayage de 0 à 800 par pas de 40, 9 zones de l'image) : 155 pas d'objectif par
-  pixel, zéro à −0,02 pixel, valable jusqu'à 400 à 600 pas de la position nette.
+- **Étalonnage** (balayage de 0 à 800 par pas de 40, 9 zones de l'image), zéro à −0,02 pixel, valable
+  jusqu'à 400 à 600 pas de la position nette :
+
+  | Mode | Images de phase | Pas par pixel | Noir | Lignes |
+  |---|---|---|---|---|
+  | 4096 × 2304, 60 i/s | 1360 × 1152 | 155 | 16 | doublées |
+  | 4096 × 3072, 30 i/s | 1360 × 1528 | 165 | 64 | doublées |
+  | zoom 2×, 30 i/s | 1360 × 768 | 78 | 64 | uniques |
+
 - **Recherche** : un mouvement vers la cible, contrôle, 50 à 70 ms après une touche (200 à 700 ms avec
   le contraste). Mise au point tenue : 20 mesures par seconde, sans bouger l'objectif.
-- **Image bruitée** (plus de 0,42 de résidu) : la phase ne fait que l'approche, le contraste finit
-  autour. Sans phase exploitable (rien de vertical, trop flou) : contraste seul, comme avant.
+- **Image bruitée** (plus de 0,42 de résidu) : la phase ne fait que l'approche, le contraste finit à
+  130 pas autour au plus. En pièce sombre, 220 à 350 ms, mais l'objectif reste près du sujet (le
+  contraste seul finissait parfois à 1023). Sans phase exploitable : contraste seul, comme avant.
+- **Phase perdue une fois net** : pas de recherche si l'image n'a pas changé (netteté, niveau et
+  miniature gardés comme référence tant que la phase est bonne).
 - **Cadence** : 60,0 i/s sans image perdue une fois le BPS et l'IPE parallèles (0952). Mise en route
   de l'appli : environ 0,1 s de plus. Processeur : 27 % d'un cœur contre 15 %.
-- **Reste** : zoom 2× du capteur (PD 1360 × 768, pente à mesurer), aperçu 4:3 à vérifier, stries
-  horizontales.
+- **Reste** : sujets faits de lignes horizontales seules (le contraste s'en charge).
 
 ### Pixels de phase : relevés du 28 novembre 2026
 
