@@ -1,0 +1,58 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] media: i2c: s5khp1: Write the init table once per power-up
+
+It takes 0.6 s of the 0.85 s between the start and the first image, and the
+sensor keeps it as long as it is powered (autosuspend, 1 s): changing the mode
+for a photo or the zoom only needs the mode table.
+
+---
+--- a/drivers/media/i2c/s5khp1.c
++++ b/drivers/media/i2c/s5khp1.c
+@@ -172,6 +172,8 @@
+ 	struct s5khp1_table mode_tables[S5KHP1_NUM_MODES];
+ 
+ 	const struct s5khp1_mode *mode;
++
++	bool initialized;	/* init table written since the power-up */
+ };
+ 
+ /* Mode table names are the module data's resolution indices */
+@@ -482,9 +484,18 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = s5khp1_write_table(s5khp1, &s5khp1->init_table);
+-	if (!ret)
+-		ret = s5khp1_write_table(s5khp1, &s5khp1->mode_tables[idx]);
++	/*
++	 * The init table takes most of the start (0.6 s). The sensor keeps it
++	 * while it is powered: a change of mode only needs the mode table.
++	 */
++	if (!s5khp1->initialized) {
++		ret = s5khp1_write_table(s5khp1, &s5khp1->init_table);
++		if (ret)
++			goto error;
++		s5khp1->initialized = true;
++	}
++
++	ret = s5khp1_write_table(s5khp1, &s5khp1->mode_tables[idx]);
+ 	if (ret)
+ 		goto error;
+ 
+@@ -504,6 +515,7 @@
+ 
+ error:
+ 	dev_err(s5khp1->dev, "failed to start streaming: %d\n", ret);
++	s5khp1->initialized = false;
+ 	pm_runtime_put_autosuspend(s5khp1->dev);
+ 
+ 	return ret;
+@@ -964,6 +976,8 @@
+ 	struct s5khp1 *s5khp1 = to_s5khp1(sd);
+ 	unsigned int i;
+ 
++	s5khp1->initialized = false;
++
+ 	clk_disable_unprepare(s5khp1->mclk);
+ 	gpiod_set_value_cansleep(s5khp1->reset_gpio, 1);
+ 	usleep_range(5 * USEC_PER_MSEC, 6 * USEC_PER_MSEC);

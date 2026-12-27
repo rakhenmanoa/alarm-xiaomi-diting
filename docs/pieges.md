@@ -86,3 +86,12 @@ Ce n'était pas le rendu : 5 ms par image sur le GPU à sa fréquence minimale
 - Les boucles d'exposition et de mise au point ne suivent que le premier flux, sinon elles bougent pendant la rafale
   (et la mesure de netteté change avec la taille de l'image).
 - Ne pas laisser le second flux avec une seule demande en attente : la caméra saute alors une image sur deux.
+
+## Photo et zoom lents : le démarrage du capteur
+
+- 0,85 s entre le démarrage du flux et la première image du HP1, dont 0,6 s à écrire la table « init » par I2C. Le patch
+  noyau `0946` ne l'écrit qu'à la mise sous tension (le capteur reste alimenté 1 s après l'arrêt). Se mesure dans le
+  journal de plasma-camera (« Photo image N at … ms »).
+- L'aperçu du HP1 reste sur le mode 1080p à 60 i/s : le mode 12 Mpx s'arrête à 30 i/s, avec 30 ms de retard en plus.
+  Réglage « Viewfinder » de l'appli pour avoir le cadre exact et la photo sans redémarrage.
+- Module compilé à part : `make KERNELRELEASE=7.4.0-diting …`, sinon le vermagic finit par `-dirty` et il est refusé.

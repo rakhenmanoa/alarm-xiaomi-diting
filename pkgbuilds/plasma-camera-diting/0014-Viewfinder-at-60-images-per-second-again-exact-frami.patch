@@ -1,0 +1,239 @@
+From dd3828e9c08992787f2ac19d46d98b88f4c8df01 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 13:50:50 +0300
+Subject: [PATCH] Viewfinder at 60 images per second again, exact framing as an
+ option (diting)
+
+The full size mode of the main sensor stops at 30, with 30 ms more of delay.
+---
+ src/camerasettings.kcfg            |  3 ++
+ src/contents/ui/SettingsDialog.qml | 10 ++++++
+ src/plasmacamera.cpp               |  5 +++
+ src/plasmacamera.h                 |  2 ++
+ src/plasmacamera/worker.cpp        | 53 +++++++++++++++++++++++++-----
+ src/plasmacamera/worker.h          |  4 +++
+ 6 files changed, 69 insertions(+), 8 deletions(-)
+
+diff --git a/src/camerasettings.kcfg b/src/camerasettings.kcfg
+index ccff612..d424ea7 100644
+--- a/src/camerasettings.kcfg
++++ b/src/camerasettings.kcfg
+@@ -34,6 +34,9 @@
+         <entry key="flashMode" type="int">
+             <default>0</default> <!-- 0 off, 1 auto, 2 on -->
+         </entry>
++        <entry key="exactViewfinder" type="bool">
++            <default>false</default> <!-- framing of the photo and faster photos, but 30 images per second -->
++        </entry>
+         <entry key="burstFusion" type="bool">
+             <default>true</default> <!-- photos: fuse a burst (less noise, lifted shadows) -->
+         </entry>
+diff --git a/src/contents/ui/SettingsDialog.qml b/src/contents/ui/SettingsDialog.qml
+index c730e7b..d754694 100644
+--- a/src/contents/ui/SettingsDialog.qml
++++ b/src/contents/ui/SettingsDialog.qml
+@@ -29,6 +29,16 @@ Kirigami.MenuDialog {
+             }
+         },
+ 
++        Kirigami.Action {
++            text: CameraSettings.exactViewfinder ? i18n("Viewfinder: exact framing, 30 fps") : i18n("Viewfinder: smooth, 60 fps")
++            icon.name: "view-preview-symbolic"
++
++            onTriggered: {
++                CameraSettings.exactViewfinder = !CameraSettings.exactViewfinder;
++                root.camera.restartViewfinder();
++            }
++        },
++
+         Kirigami.Action {
+             text: root.cameraManager.burstFusion ? i18n("Night and shadows (burst): on") : i18n("Night and shadows (burst): off")
+             icon.name: "weather-clear-night-symbolic"
+diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
+index abfd304..c7b089a 100644
+--- a/src/plasmacamera.cpp
++++ b/src/plasmacamera.cpp
+@@ -392,6 +392,11 @@ void PlasmaCamera::photoEnded()
+     }
+ }
+ 
++void PlasmaCamera::restartViewfinder()
++{
++    QMetaObject::invokeMethod(m_cameraWorker, "restartViewFinder", Qt::QueuedConnection);
++}
++
+ bool PlasmaCamera::flashAvailable() const
+ {
+     return m_settings.flashAvailable();
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index 8a2af52..a807493 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -147,6 +147,8 @@ public:
+ 
+     bool flashAvailable() const;
+ 
++    Q_INVOKABLE void restartViewfinder();
++
+     /*!
+      * Returns the id of the current camera device.
+      */
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index e4a3b54..72d2db3 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -241,6 +241,7 @@ void Worker::capture()
+         }
+         return;
+     }
++    m_hold = !m_focusing && !m_lamp;
+     m_focusing = false;
+ 
+     // Full resolution not possible (buffers): take the photo from the viewfinder
+@@ -279,6 +280,7 @@ void Worker::endCapture()
+     setLamp(false);
+     m_stillConfig = false;
+     m_direct = false;
++    m_hold = false;
+     m_burst = false;
+     m_burstLength = 0;
+     m_burstFrames.clear();
+@@ -316,6 +318,13 @@ void Worker::setSettings(const Settings& settings)
+     }
+ }
+ 
++void Worker::restartViewFinder()
++{
++    if (m_mode == CaptureMode::ViewFinder) {
++        switchConfiguration(false);
++    }
++}
++
+ void Worker::setError(const QString &errorString)
+ {
+     m_error = true;
+@@ -366,6 +375,21 @@ void Worker::unsetError()
+     m_errorString.clear();
+ }
+ 
++void Worker::setControls(libcamera::Request *request)
++{
++    m_settings.set(request->controls());
++
++    // With the loop off, the value is relative to its exposure. The hardware
++    // ISP keeps it from the viewfinder to the still configuration: nothing to
++    // wait for before the images of the photo
++    const bool hold = m_hold && m_stillConfig && !getNativeFormats().contains(m_format)
++        && m_camera->controls().count(&libcamera::controls::AeEnable);
++    if (m_dark || hold) {
++        request->controls().set(libcamera::controls::AeEnable, false);
++        request->controls().set(libcamera::controls::ExposureValue, m_dark ? -kDarkStops : 0.0f);
++    }
++}
++
+ void Worker::requestNextFrame()
+ {
+     if (!m_camera) {
+@@ -395,11 +419,7 @@ void Worker::requestNextFrame()
+     request->reuse(libcamera::Request::ReuseBuffers);
+ 
+     // Load our settings onto the camera request's controls
+-    m_settings.set(request->controls());
+-    if (m_dark) {
+-        request->controls().set(libcamera::controls::AeEnable, false);
+-        request->controls().set(libcamera::controls::ExposureValue, -kDarkStops);
+-    }
++    setControls(request);
+ 
+     // Queue request in camera for frame
+     m_camera->queueRequest(request);
+@@ -698,6 +718,8 @@ bool Worker::collectBurst()
+                         : Fusion::fromRGB32(data, stride, width, height, 0, 2);
+         };
+ 
++        qDebug() << "Photo image" << m_stillFrame + 1 << "at" << m_captureTime.elapsed() << "ms, level" << mean << "taken" << (m_dark ? "dark" : m_burstLength ? "burst" : "settling") << "sensor"
++                 << request->metadata().get(libcamera::controls::SensorTimestamp).value_or(0) / 1000000;
+         m_stillFrame++;
+         if (m_dark) {
+             // Dark images, once the exposure has changed and is stable
+@@ -710,7 +732,11 @@ bool Worker::collectBurst()
+         } else if (!m_burstLength) {
+             const bool stable = m_burstMean >= 0 && std::abs(mean - m_burstMean) <= 0.5f + 0.02f * mean;
+             // The second stream has the settled exposure of the viewfinder
+-            if (m_direct || ((m_stillFrame > kStillFrames + 1 && stable) || m_stillFrame >= kSettleFrames) && (!m_focusing || m_captureTime.elapsed() >= kFocusWaitMs)) {
++            const bool ready = m_lamp ? settled(mean) || m_captureTime.elapsed() >= kLampWaitMs
++                                      : ((m_stillFrame > kStillFrames + 1 && stable) || m_stillFrame >= kSettleFrames)
++                    && (!m_focusing || m_captureTime.elapsed() >= kFocusWaitMs);
++            m_viewMean = mean;
++            if (m_direct || ready) {
+                 m_burstLength = burstLength(mean);
+             }
+             m_burstMean = mean;
+@@ -757,6 +783,7 @@ bool Worker::collectBurst()
+         fuseBurst();
+         QMetaObject::invokeMethod(this, [this]() {
+             switchConfiguration(false);
++            Q_EMIT imagesTaken();
+         }, Qt::QueuedConnection);
+     }
+     return true;
+@@ -841,7 +868,17 @@ bool Worker::startViewFinder()
+     if (!m_stillConfig) {
+         // The hardware ISP can give the photos next to the viewfinder
+         m_config = m_camera->generateConfiguration({libcamera::StreamRole::Viewfinder, libcamera::StreamRole::StillCapture});
+-        if (m_config && m_config->size() == 2) {
++        // A sensor with a fast mode of its own for the viewfinder (another
++        // aspect ratio, 60 images per second) keeps it, unless asked otherwise
++        bool fast = false;
++        if (m_config && m_config->size() == 2 && !m_settings.zoom() && !CameraSettings::self()->exactViewfinder()) {
++            // Alone: with two streams, its size is adjusted to the other one
++            const std::unique_ptr<libcamera::CameraConfiguration> alone = m_camera->generateConfiguration({libcamera::StreamRole::Viewfinder});
++            const libcamera::Size still = m_config->at(1).size, view = alone ? alone->at(0).size : still;
++            const double a = static_cast<double>(view.width) * still.height, b = static_cast<double>(view.height) * still.width;
++            fast = std::abs(a - b) > 0.02 * a;
++        }
++        if (m_config && m_config->size() == 2 && !fast) {
+             configured = configure();
+             if (!configured) {
+                 qWarning() << "No second stream for the photos";
+@@ -874,7 +911,7 @@ bool Worker::startViewFinder()
+             continue;
+         }
+         // The first images of a photo as well: chosen subject, exposure value
+-        m_settings.set(request->controls());
++        setControls(request.get());
+         if (int ret = m_camera->queueRequest(request.get()); ret < 0) {
+             setError(ret);
+             return false;
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index bfc0c5d..b051c29 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -85,6 +85,8 @@ public Q_SLOTS:
+ 
+     void setSettings(const Settings &settings);
+ 
++    void restartViewFinder(); // after a change of its mode
++
+ private Q_SLOTS:
+     void setError(int libcameraError);
+     void setError(const QString &errorString);
+@@ -145,6 +147,7 @@ private:
+     void collectDirect(); // photo from the second stream
+     void endDirect();
+     void freeBuffers();
++    void setControls(libcamera::Request *request);
+     bool collectBurst(); // true when the frame was for the burst of a photo
+     void fuseBurst();
+     bool processRequestData(); // false without a new image. Convert buffers to QImage stored at m_image
+@@ -172,6 +175,7 @@ private:
+     QQueue<QImage> m_stillCaptureFrames;
+     bool m_stillConfig = false; // camera configured for the StillCapture role
+     int m_stillFrame = 0;
++    bool m_hold = false; // photo with the exposure and the focus of the viewfinder
+     bool m_focusing = false; // search in progress in the last image
+     QElapsedTimer m_captureTime;
+     QTimer *m_captureWatch = nullptr; // no image for too long during a photo
+-- 
+2.43.0
+
