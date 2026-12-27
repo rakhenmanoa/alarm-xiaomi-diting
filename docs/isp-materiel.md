@@ -666,7 +666,30 @@ Patch libcamera 0028 : échantillons ≥ 245 comptés ; plus d'éclaircissement 
 de la part permise, pas de 0,9 (0,8 au-delà du double) tant que plus de 4 % de l'image est
 presque blanche et que la moyenne reste au-dessus de 80 (`LIBCAMERA_QCOM_BPS_AE_CLIP`, en %).
 
-### Pixels de phase (PDAF) : où on en est (28 nov. 2026)
+### Autofocus à détection de phase (27 déc. 2026)
+
+L'aperçu 1920 × 1080 vient maintenant du mode 4096 × 2304 à 60 i/s, réduit par l'IPE, et libcamera
+(0041) capture à côté les images de phase (canal virtuel 1, 1360 × 1152). Il faut les patchs noyau
+0951 et 0952, et dans `/lib/firmware` : `bps-params-4096x2304.bin`, `bps-abf-4096x2304.bin` et
+`ipe-params-4096x2304-1920x1080.bin`. Sans eux, ou avec `LIBCAMERA_QCOM_PDAF=0`, rien ne change :
+mode 1080p et autofocus à contraste.
+
+- **Mesure** : dans la fenêtre de mise au point, sommes de 8 lignes, quatre colonnes moins les quatre
+  précédentes, somme des écarts absolus pour ±12 pixels, par zones, puis médiane pondérée. Le filtre
+  sur quatre colonnes compte : avec une différence simple, le décalage des images sombres est attiré
+  vers ±2 pixels. Noir des images de phase à 16 dans ce mode.
+- **Étalonnage** (balayage de 0 à 800 par pas de 40, 9 zones de l'image) : 155 pas d'objectif par
+  pixel, zéro à −0,02 pixel, valable jusqu'à 400 à 600 pas de la position nette.
+- **Recherche** : un mouvement vers la cible, contrôle, 50 à 70 ms après une touche (200 à 700 ms avec
+  le contraste). Mise au point tenue : 20 mesures par seconde, sans bouger l'objectif.
+- **Image bruitée** (plus de 0,42 de résidu) : la phase ne fait que l'approche, le contraste finit
+  autour. Sans phase exploitable (rien de vertical, trop flou) : contraste seul, comme avant.
+- **Cadence** : 60,0 i/s sans image perdue une fois le BPS et l'IPE parallèles (0952). Mise en route
+  de l'appli : environ 0,1 s de plus. Processeur : 27 % d'un cœur contre 15 %.
+- **Reste** : zoom 2× du capteur (PD 1360 × 768, pente à mesurer), aperçu 4:3 à vérifier, stries
+  horizontales.
+
+### Pixels de phase : relevés du 28 novembre 2026
 
 - 12 Mpx (`mode2`) : le capteur envoie la phase sur le canal virtuel 1 (DT 0x2b), 1360 × 1528
   RAW10, pas de ligne 1712 octets ; chaque ligne est doublée (764 lignes utiles), colonnes paires

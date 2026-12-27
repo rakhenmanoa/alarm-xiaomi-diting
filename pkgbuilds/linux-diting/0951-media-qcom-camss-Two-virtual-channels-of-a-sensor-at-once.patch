@@ -1,0 +1,309 @@
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 18:50:00 +0300
+Subject: [PATCH] media: qcom: camss: Two virtual channels of a sensor at once
+
+Starting a second video node of the same CSID started the CSID, the PHY and
+the sensor again. Count the video nodes that stream through each entity:
+what they share starts with the first and stops with the last. For the phase
+detection data of the S5KHP1 next to its image.
+
+When a line stops while another keeps the sensor streaming, wait for its
+frame in progress before the buffers go back: the write master only stops at
+the end of the frame and wrote to unmapped memory.
+
+---
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -5769,6 +5769,7 @@
+ 	if (!camss)
+ 		return -ENOMEM;
+ 
++	mutex_init(&camss->stream_lock);
+ 	camss->res = of_device_get_match_data(dev);
+ 
+ 	atomic_set(&camss->ref_count, 0);
+--- a/drivers/media/platform/qcom/camss/camss.h
++++ b/drivers/media/platform/qcom/camss/camss.h
+@@ -130,6 +130,8 @@
+ 	const unsigned int vfe_num;
+ };
+ 
++#define CAMSS_MAX_STREAMING	32
++
+ struct camss {
+ 	struct v4l2_device v4l2_dev;
+ 	struct v4l2_async_notifier notifier;
+@@ -149,6 +151,12 @@
+ 	struct icc_path *icc_path[ICC_SM8250_COUNT];
+ 	const struct camss_resources *res;
+ 	bool legacy_phy;
++	/* Sub-devices streaming, some of them for several video nodes */
++	struct mutex stream_lock;
++	struct {
++		struct media_entity *entity;
++		unsigned int users;
++	} streaming[CAMSS_MAX_STREAMING];
+ };
+ 
+ struct camss_camera_interface {
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -29,6 +29,7 @@
+ 
+ /* VFE reset timeout */
+ #define VFE_RESET_TIMEOUT_MS 50
++#define VFE_STOP_TIMEOUT_MS 500
+ 
+ #define SCALER_RATIO_MAX 16
+ 
+@@ -477,6 +478,13 @@
+ 	ready_buf->vb.vb2_buf.timestamp = ts;
+ 	ready_buf->vb.sequence = output->sequence++;
+ 
++	if (output->stopping) {
++		output->buf[0] = output->buf[1];
++		output->buf[1] = NULL;
++		complete(&output->stopped);
++		goto out_done;
++	}
++
+ 	index = 0;
+ 	output->buf[0] = output->buf[1];
+ 	if (output->buf[0])
+@@ -493,6 +501,7 @@
+ 		output->gen2.active_num--;
+ 	}
+ 
++out_done:
+ 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+ 
+ 	vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+@@ -815,12 +824,39 @@
+ 	struct vfe_output *output = &line->output;
+ 	unsigned long flags;
+ 	unsigned int i;
++	bool shared;
++
++	/*
++	 * When another line keeps the sensor streaming, no reset follows and
++	 * the write master only stops at the end of the frame: keep the
++	 * buffers mapped until then.
++	 */
++	mutex_lock(&vfe->stream_lock);
++	shared = vfe->stream_count > 1 && line->id != VFE_LINE_PIX &&
++		 vfe->res->hw_ops->vfe_buf_done;
++	mutex_unlock(&vfe->stream_lock);
+ 
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
++	shared = shared && output->buf[0];
++	if (shared) {
++		reinit_completion(&output->stopped);
++		output->stopping = true;
++	}
+ 	for (i = 0; i < output->wm_num; i++)
+ 		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
++	if (shared)
++		vfe->res->hw_ops->reg_update(vfe, line->id);
+ 	output->gen2.active_num = 0;
+ 	spin_unlock_irqrestore(&vfe->output_lock, flags);
++
++	if (shared &&
++	    !wait_for_completion_timeout(&output->stopped,
++					 msecs_to_jiffies(VFE_STOP_TIMEOUT_MS)))
++		dev_dbg(vfe->camss->dev, "Line %d: no last frame\n", line->id);
++
++	spin_lock_irqsave(&vfe->output_lock, flags);
++	output->stopping = false;
++	spin_unlock_irqrestore(&vfe->output_lock, flags);
+ }
+ 
+ /*
+@@ -1915,6 +1951,7 @@
+ 		l->id = i;
+ 		init_completion(&l->output.sof);
+ 		init_completion(&l->output.reg_update);
++		init_completion(&l->output.stopped);
+ 
+ 		if (i == VFE_LINE_PIX) {
+ 			l->nformats = res->vfe.formats_pix->nformats;
+--- a/drivers/media/platform/qcom/camss/camss-vfe.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe.h
+@@ -81,6 +81,10 @@
+ 	int wait_reg_update;
+ 	struct completion sof;
+ 	struct completion reg_update;
++
++	/* waiting for the frame in progress before the buffers go back */
++	bool stopping;
++	struct completion stopped;
+ };
+ 
+ struct vfe_line {
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -249,18 +249,69 @@
+ 	return ret;
+ }
+ 
++/* Returns the number of video nodes that stream through the entity, this one included */
++static unsigned int video_entity_get(struct camss *camss, struct media_entity *entity)
++{
++	int i, free = -1;
++
++	for (i = 0; i < ARRAY_SIZE(camss->streaming); i++) {
++		if (camss->streaming[i].entity == entity)
++			return ++camss->streaming[i].users;
++		if (!camss->streaming[i].entity && free < 0)
++			free = i;
++	}
++	if (WARN_ON(free < 0))
++		return 1;
++	camss->streaming[free].entity = entity;
++	camss->streaming[free].users = 1;
++	return 1;
++}
++
++/* Returns the number of other video nodes that still stream through the entity */
++static unsigned int video_entity_put(struct camss *camss, struct media_entity *entity)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(camss->streaming); i++) {
++		if (camss->streaming[i].entity != entity)
++			continue;
++		if (!--camss->streaming[i].users)
++			camss->streaming[i].entity = NULL;
++		return camss->streaming[i].users;
++	}
++	return 0;
++}
++
++static struct media_entity *video_next_entity(struct media_entity *entity)
++{
++	struct media_pad *pad = &entity->pads[0];
++
++	if (!(pad->flags & MEDIA_PAD_FL_SINK))
++		return NULL;
++
++	pad = media_pad_remote_pad_first(pad);
++	if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
++		return NULL;
++
++	return pad->entity;
++}
++
++/*
++ * Several video nodes may take different virtual channels of one sensor (the
++ * image and the phase detection data): what they have in common starts with
++ * the first of them and stops with the last.
++ */
+ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	struct camss_video *video = vb2_get_drv_priv(q);
+ 	struct video_device *vdev = &video->vdev;
+-	struct media_entity *entity;
+-	struct media_pad *pad;
+-	struct v4l2_subdev *subdev;
++	struct camss *camss = video->camss;
++	struct media_entity *entity, *failed;
+ 	int ret;
+ 
+ 	ret = video_device_pipeline_alloc_start(vdev);
+ 	if (ret < 0) {
+-		dev_err(video->camss->dev, "Failed to start media pipeline: %d\n", ret);
++		dev_err(camss->dev, "Failed to start media pipeline: %d\n", ret);
+ 		goto flush_buffers;
+ 	}
+ 
+@@ -268,26 +319,32 @@
+ 	if (ret < 0)
+ 		goto error;
+ 
+-	entity = &vdev->entity;
+-	while (1) {
+-		pad = &entity->pads[0];
+-		if (!(pad->flags & MEDIA_PAD_FL_SINK))
+-			break;
+-
+-		pad = media_pad_remote_pad_first(pad);
+-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+-			break;
+-
+-		entity = pad->entity;
+-		subdev = media_entity_to_v4l2_subdev(entity);
++	mutex_lock(&camss->stream_lock);
++	for (entity = video_next_entity(&vdev->entity); entity;
++	     entity = video_next_entity(entity)) {
++		if (video_entity_get(camss, entity) > 1)
++			continue;
+ 
+-		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
++		ret = v4l2_subdev_call(media_entity_to_v4l2_subdev(entity),
++				       video, s_stream, 1);
+ 		if (ret < 0 && ret != -ENOIOCTLCMD)
+-			goto error;
++			goto error_stream;
+ 	}
++	mutex_unlock(&camss->stream_lock);
+ 
+ 	return 0;
+ 
++error_stream:
++	failed = entity;
++	video_entity_put(camss, failed);
++	for (entity = video_next_entity(&vdev->entity); entity && entity != failed;
++	     entity = video_next_entity(entity)) {
++		if (!video_entity_put(camss, entity))
++			v4l2_subdev_call(media_entity_to_v4l2_subdev(entity),
++					 video, s_stream, 0);
++	}
++	mutex_unlock(&camss->stream_lock);
++
+ error:
+ 	video_device_pipeline_stop(vdev);
+ 
+@@ -301,31 +358,23 @@
+ {
+ 	struct camss_video *video = vb2_get_drv_priv(q);
+ 	struct video_device *vdev = &video->vdev;
++	struct camss *camss = video->camss;
+ 	struct media_entity *entity;
+-	struct media_pad *pad;
+-	struct v4l2_subdev *subdev;
+ 	int ret;
+ 
+-	entity = &vdev->entity;
+-	while (1) {
+-		pad = &entity->pads[0];
+-		if (!(pad->flags & MEDIA_PAD_FL_SINK))
+-			break;
+-
+-		pad = media_pad_remote_pad_first(pad);
+-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+-			break;
+-
+-		entity = pad->entity;
+-		subdev = media_entity_to_v4l2_subdev(entity);
+-
+-		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
+-
+-		if (ret) {
+-			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
+-			return;
+-		}
++	mutex_lock(&camss->stream_lock);
++	for (entity = video_next_entity(&vdev->entity); entity;
++	     entity = video_next_entity(entity)) {
++		if (video_entity_put(camss, entity))
++			continue;
++
++		ret = v4l2_subdev_call(media_entity_to_v4l2_subdev(entity),
++				       video, s_stream, 0);
++		if (ret && ret != -ENOIOCTLCMD)
++			dev_err(camss->dev, "Failed to stop %s: %d\n",
++				entity->name, ret);
+ 	}
++	mutex_unlock(&camss->stream_lock);
+ 
+ 	video_device_pipeline_stop(vdev);
+ 

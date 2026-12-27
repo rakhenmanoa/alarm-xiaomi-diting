@@ -1,0 +1,235 @@
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 19:15:00 +0300
+Subject: [PATCH] media: qcom: camss: BPS and IPE at the same time
+
+The driver waited for each frame with the lock and the completion shared by
+every firmware command: the BPS and the IPE worked one after the other,
+22.5 ms for a 4096 x 2304 image reduced to 1920 x 1080 (44 fps). Give each
+engine its own frame job: 60 fps, at the same clock rates.
+
+Also take the register buses of the two engines off the crystal rate.
+
+---
+--- a/drivers/media/platform/qcom/camss/camss-icp-hfi.c
++++ b/drivers/media/platform/qcom/camss/camss-icp-hfi.c
+@@ -103,6 +103,10 @@
+ 
+ 	mutex_init(&hfi->cmd_lock);
+ 	init_completion(&hfi->cmd_complete);
++	for (i = 0; i < ARRAY_SIZE(hfi->frame_jobs); i++) {
++		mutex_init(&hfi->frame_jobs[i].lock);
++		init_completion(&hfi->frame_jobs[i].done);
++	}
+ 
+ 	hfi->rx_buf = kmalloc_array(HFI_MAX_PKT_WORDS, sizeof(u32), GFP_KERNEL);
+ 	if (!hfi->rx_buf)
+@@ -275,6 +279,18 @@
+ 	return words;
+ }
+ 
++static struct icp_hfi_frame_job *hfi_frame_job(struct icp_hfi *hfi, u32 opcode)
++{
++	switch (opcode) {
++	case HFI_IPEBPS_CMD_OPCODE_BPS_FRAME_PROCESS:
++		return &hfi->frame_jobs[0];
++	case HFI_IPEBPS_CMD_OPCODE_IPE_FRAME_PROCESS:
++		return &hfi->frame_jobs[1];
++	default:
++		return NULL;
++	}
++}
++
+ static void hfi_handle_msg(struct icp_hfi *hfi, u32 *pkt)
+ {
+ 	u32 type = hfi_pkt_type(pkt);
+@@ -306,9 +322,17 @@
+ 	case HFI_MSG_IPEBPS_ASYNC_DIRECT_ACK:
+ 	case HFI_MSG_IPEBPS_ASYNC_INDIRECT_ACK: {
+ 		struct hfi_msg_async_ack *m = (void *)pkt;
++		struct icp_hfi_frame_job *job;
+ 
+ 		dev_dbg(hfi->dev, "HFI async ack opcode=%u error=%u status=%u\n",
+ 			m->opcode, m->error, m->msg[0]);
++		job = hfi_frame_job(hfi, m->opcode);
++		if (job) {
++			job->error = m->error ? m->error : m->msg[0];
++			memcpy(job->msg, m->msg, sizeof(job->msg));
++			complete(&job->done);
++			break;
++		}
+ 		/* msg[0] is the status of the abort/destroy/config reply */
+ 		hfi->ack_error = m->error ? m->error : m->msg[0];
+ 		hfi->ack_msg[0] = m->msg[0];
+@@ -520,6 +544,37 @@
+ }
+ EXPORT_SYMBOL_GPL(icp_hfi_shmem);
+ 
++/* Send a frame to one engine and wait for it, the other one stays available */
++static int hfi_frame_wait(struct icp_hfi *hfi, struct icp_hfi_frame_job *job,
++			  void *pkt, u32 *reply, u32 timeout_ms)
++{
++	int ret;
++
++	guard(mutex)(&job->lock);
++
++	reinit_completion(&job->done);
++	job->error = 0;
++	memset(job->msg, 0, sizeof(job->msg));
++
++	mutex_lock(&hfi->cmd_lock);
++	ret = hfi_write_cmd(hfi, pkt);
++	mutex_unlock(&hfi->cmd_lock);
++	if (ret)
++		return ret;
++
++	if (!wait_for_completion_timeout(&job->done, msecs_to_jiffies(timeout_ms))) {
++		dev_err(hfi->dev, "HFI frame timed out\n");
++		ret = -ETIMEDOUT;
++	} else if (job->error) {
++		dev_err(hfi->dev, "HFI frame: firmware error 0x%x\n", job->error);
++		ret = -EIO;
++	}
++	if (reply)
++		memcpy(reply, job->msg, sizeof(job->msg));
++
++	return ret;
++}
++
+ /*
+  * Send an IPE/BPS command whose payload is passed by address and wait for
+  * its reply. reply[] receives the first three words of the reply data.
+@@ -543,11 +598,16 @@
+ 		},
+ 		.indirect = iova,
+ 	};
++	struct icp_hfi_frame_job *job;
+ 	int ret;
+ 
+ 	if (!hfi->ready)
+ 		return -ENODEV;
+ 
++	job = hfi_frame_job(hfi, opcode);
++	if (job)
++		return hfi_frame_wait(hfi, job, &pkt, reply, timeout_ms);
++
+ 	mutex_lock(&hfi->cmd_lock);
+ 	memset(hfi->ack_msg, 0, sizeof(hfi->ack_msg));
+ 	ret = hfi_send_wait(hfi, &pkt, timeout_ms);
+--- a/drivers/media/platform/qcom/camss/camss-icp-hfi.h
++++ b/drivers/media/platform/qcom/camss/camss-icp-hfi.h
+@@ -242,6 +242,17 @@
+ 	void (*raise_irq)(void *priv);
+ };
+ 
++/*
++ * A frame being processed, one per engine: the BPS and the IPE work at the
++ * same time, so their replies are not waited for under cmd_lock.
++ */
++struct icp_hfi_frame_job {
++	struct mutex lock;
++	struct completion done;
++	int error;
++	u32 msg[3];
++};
++
+ struct icp_hfi {
+ 	struct device *dev;
+ 	struct icp_hfi_mem hfi_mem;
+@@ -282,6 +293,8 @@
+ 	int ack_error;
+ 	u32 ack_handle;
+ 	u32 ack_msg[3];
++
++	struct icp_hfi_frame_job frame_jobs[2];	/* BPS, IPE */
+ };
+ 
+ /*
+--- a/drivers/media/platform/qcom/camss/camss-icp.c
++++ b/drivers/media/platform/qcom/camss/camss-icp.c
+@@ -453,6 +453,69 @@
+ 	.raise_irq = icp_raise_irq,
+ };
+ 
++/*
++ * The BPS and IPE registers and tables are written over the two AHB buses
++ * for every stripe of every image: at the crystal rate that takes longer
++ * than some of the images themselves.
++ */
++static uint fast_ahb_rate = 200000000;
++static uint slow_ahb_rate = 80000000;
++static uint bps_rate;
++static uint ipe_rate;
++
++static struct camss_icp *icp_rates_dev;
++
++static void icp_set_bus_rates(struct camss_icp *icp)
++{
++	const struct {
++		const char *name;
++		uint rate;
++	} rates[] = {
++		{ "bps_fast_ahb", fast_ahb_rate },
++		{ "bps_ahb", slow_ahb_rate },
++		{ "bps", bps_rate },
++		{ "ipe_nps", ipe_rate },
++	};
++	unsigned int i, j;
++	int ret;
++
++	icp_rates_dev = icp;
++	for (i = 0; i < ARRAY_SIZE(rates); i++) {
++		if (!rates[i].rate)
++			continue;
++		for (j = 0; j < icp->icp_res->clk_num; j++) {
++			if (strcmp(icp->clks[j].id, rates[i].name))
++				continue;
++			ret = clk_set_rate(icp->clks[j].clk, rates[i].rate);
++			if (ret)
++				dev_warn(icp->dev, "%s at %u Hz: %d\n",
++					 rates[i].name, rates[i].rate, ret);
++		}
++	}
++}
++
++static int icp_rate_set(const char *val, const struct kernel_param *kp)
++{
++	int ret = param_set_uint(val, kp);
++
++	if (!ret && icp_rates_dev)
++		icp_set_bus_rates(icp_rates_dev);
++	return ret;
++}
++
++static const struct kernel_param_ops icp_rate_ops = {
++	.set = icp_rate_set,
++	.get = param_get_uint,
++};
++module_param_cb(fast_ahb_rate, &icp_rate_ops, &fast_ahb_rate, 0644);
++MODULE_PARM_DESC(fast_ahb_rate, "Rate of the fast AHB bus of the BPS and the IPE, in Hz");
++module_param_cb(slow_ahb_rate, &icp_rate_ops, &slow_ahb_rate, 0644);
++MODULE_PARM_DESC(slow_ahb_rate, "Rate of the slow AHB bus, in Hz");
++module_param_cb(bps_rate, &icp_rate_ops, &bps_rate, 0644);
++MODULE_PARM_DESC(bps_rate, "Rate of the BPS, in Hz (0: from the device tree)");
++module_param_cb(ipe_rate, &icp_rate_ops, &ipe_rate, 0644);
++MODULE_PARM_DESC(ipe_rate, "Rate of the IPE, in Hz (0: from the device tree)");
++
+ static int icp_boot(struct camss_icp *icp)
+ {
+ 	const struct camss_icp_resources *icp_res = icp->icp_res;
+@@ -475,6 +538,8 @@
+ 		return ret;
+ 	}
+ 
++	icp_set_bus_rates(icp);
++
+ 	for (i = 0; i < icp_res->noc_num; i++) {
+ 		if (icp->icc_path[i]) {
+ 			dev_dbg(icp->dev, "Voting for BW now %s\n", icp_res->noc_names[i]);
+@@ -1563,6 +1628,7 @@
+ 		if (icp->icc_path[i])
+ 			icc_set_bw(icp->icc_path[i], 0, 0);
+ 	}
++	icp_rates_dev = NULL;
+ 	clk_bulk_disable_unprepare(icp_res->clk_num, icp->clks);
+ 
+ 	pm_runtime_put_sync(&pdev->dev);

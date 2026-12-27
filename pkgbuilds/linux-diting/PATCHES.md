@@ -49,3 +49,5 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0948** : l'IPE accepte des registres et des tables (netteté ASF, débruitage HNR), depuis son fichier de paramètres (version 2) ou à chaud par le contrôle « IPE Tuning »
 - **0949** : place pour le découpage de 8192 × 6144 dans le pilote du BPS (21 bandes, 24 Ko)
 - **0950** : le capteur principal relit son identifiant après un délai du bus I2C au démarrage (sinon, plus aucune caméra)
+- **0951** : deux canaux virtuels d'un capteur en même temps (image et pixels de phase du S5KHP1) : ce que deux nœuds vidéo partagent démarre avec le premier et s'arrête avec le dernier
+- **0952** : le BPS et l'IPE travaillent en même temps ; le pilote les faisait attendre l'un l'autre (44 i/s au lieu de 60 en 4096 × 2304 réduit en 1080p)

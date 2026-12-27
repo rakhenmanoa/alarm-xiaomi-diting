@@ -1,0 +1,721 @@
+From 229094e5bf874c154661971953b6194469bf27c5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 18:57:59 +0300
+Subject: [PATCH] libcamera: simple: Phase detection autofocus of the S5KHP1
+ (diting)
+
+Capture the phase images of the second virtual channel next to the image and
+move the lens straight to where the shift of the two views is zero. The
+contrast search only runs without a usable shift. For it, a viewfinder of
+1920 x 1080 comes from the 4096 x 2304 mode at 60 fps, reduced by the IPE:
+the 1080p mode has no phase. LIBCAMERA_QCOM_PDAF=0 turns it off.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 596 ++++++++++++++++++++++-
+ 1 file changed, 593 insertions(+), 3 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index f36d404..0634270 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -396,6 +396,51 @@ public:
+ 	/* Last focused position, kept across restarts (still captures) */
+ 	int32_t bpsAfLastGood_ = -1;
+ 	bool bpsAfNeedRef_ = false;
++
++	/*
++	 * Phase detection autofocus: the sensor sends the views of the left and
++	 * of the right half of the lens on a second virtual channel, which goes
++	 * to its own video node. Their shift tells how far and which way the
++	 * lens has to move. The contrast search takes over without a usable
++	 * shift (no vertical detail, far too blurred, too dark).
++	 */
++	struct PdafMode {
++		Size sensor;	/* sensor mode */
++		Size views;	/* phase image, both views in alternate columns */
++		double steps;	/* lens steps per pixel of shift */
++		int black;	/* black level, not always that of the image */
++	};
++	struct PdafMeasure {
++		double shift;	/* pixels, positive when the lens is too near */
++		double spread;	/* mean difference between the zones */
++		double noise;	/* what is left at the best shift, 0 to 1 */
++		unsigned int zones;
++	};
++	const PdafMode *pdafMode(const Size &sensorSize) const;
++	int pdafConfigure();
++	void pdafStart();
++	void pdafStop();
++	void pdafRelease();
++	void pdafBufferReady(FrameBuffer *buffer);
++	void pdafProcess(const FrameBuffer *buffer);
++	std::optional<PdafMeasure> pdafMeasure(const uint8_t *data) const;
++	const PdafMode *pdafMode_ = nullptr;	/* of the current configuration */
++	std::unique_ptr<V4L2VideoDevice> pdafVideo_;
++	std::unique_ptr<V4L2Subdevice> pdafRdi_;
++	unsigned int pdafStride_ = 0;
++	std::vector<std::unique_ptr<FrameBuffer>> pdafBuffers_;
++	std::map<const FrameBuffer *, std::unique_ptr<MappedFrameBuffer>> pdafMaps_;
++	bool pdafActive_ = false;	/* the phase images are coming in */
++	bool pdafSearch_ = false;	/* the search follows the phase */
++	bool pdafTrusted_ = false;	/* locked with a usable phase */
++	unsigned int pdafWait_ = 0;
++	unsigned int pdafFrame_ = 0;
++	unsigned int pdafMoves_ = 0;
++	int32_t pdafFound_ = -1;	/* where the phase led, for a search without a peak */
++	unsigned int pdafMisses_ = 0;
++	unsigned int pdafDrift_ = 0;
++	double pdafLast_ = 0.0;
++	double pdafNoise_ = 0.0;
+ 	bool bpsAfInterrupted_ = false; /* stopped during a search */
+ 	int32_t bpsVblankMin_ = 0;
+ 	int32_t bpsExposureMargin_ = 0;
+@@ -593,6 +638,13 @@ public:
+ 	}
+ 
+ 	bool needConversion() const { return needConversion_; }
++	/* A viewfinder reduced from a mode with phase images */
++	bool phase() const
++	{
++		return needConversion_ && !isRaw(config_[0]) &&
++		       config_[0].size != pipeConfig_->captureSize &&
++		       data_->pdafMode(pipeConfig_->sensorSize);
++	}
+ 	const Transform &combinedTransform() const { return combinedTransform_; }
+ 
+ private:
+@@ -2045,6 +2097,25 @@ constexpr unsigned int kBpsAfGridH = 12;
+ /* Watched frames before looking again after a search without a peak */
+ constexpr unsigned int kBpsAfRetry = 15;
+ 
++/* Phase images to skip after a lens move */
++constexpr unsigned int kPdafSettle = 2;
++/* Locked: phase images between two looks */
++constexpr unsigned int kPdafWatch = 3;
++/* Largest shift looked for, in pixels of a view */
++constexpr int kPdafRange = 12;
++/* Shift at the sharpest position, measured on the S5KHP1 */
++constexpr double kPdafZero = -0.02;
++/*
++ * Shift that counts as sharp, and the one that starts a new search.
++ * Above kPdafNoisy the phase only leads near the subject: the contrast ends
++ * the search and watches the scene.
++ */
++constexpr double kPdafSharp = 0.12;
++constexpr double kPdafMoved = 0.25;
++constexpr double kPdafNoisy = 0.42;
++/* Contrast search around a position found by the phase, in lens steps */
++constexpr int32_t kPdafAround = 130;
++
+ double bpsAfGridDiff(const std::array<float, 16 * 12> &a,
+ 		     const std::array<float, 16 * 12> &b)
+ {
+@@ -2125,6 +2196,7 @@ void SimpleCameraData::bpsAfMove(int32_t position)
+ 	if (lens && position != lastFocusPosition_) {
+ 		lens->setFocusPosition(position);
+ 		lastFocusPosition_ = position;
++		pdafWait_ = kPdafSettle;
+ 	}
+ 	bpsAfPos_ = position;
+ 	bpsAfWait_ = bpsAfSettle_;
+@@ -2158,6 +2230,13 @@ void SimpleCameraData::bpsAfBeginScan()
+ 	bpsAfSamples_ = 0;
+ 	bpsAfAcc_ = 0.0;
+ 	bpsAfStartTime_ = std::chrono::steady_clock::now();
++
++	/* The phase first, the contrast if it says nothing */
++	pdafSearch_ = pdafActive_;
++	pdafFound_ = -1;
++	pdafMoves_ = 0;
++	pdafMisses_ = 0;
++	pdafDrift_ = 0;
+ }
+ 
+ /*
+@@ -2297,11 +2376,487 @@ void SimpleCameraData::bpsAfControls(const ControlList &controls)
+ 	}
+ }
+ 
++/*
++ * Modes with phase images on virtual channel 1, 10 bits, each
++ * line twice, the two views in alternate columns.
++ */
++const SimpleCameraData::PdafMode *SimpleCameraData::pdafMode(const Size &sensorSize) const
++{
++	static const std::array<PdafMode, 2> kModes = { {
++		{ { 4096, 2304 }, { 1360, 1152 }, 155.0, 16 },
++		{ { 4096, 3072 }, { 1360, 1528 }, 155.0, 64 },
++	} };
++
++	if (!bps_ || !ipe_ || sensor_->model() != "s5khp1" || !sensor_->focusLens())
++		return nullptr;
++	const char *env = utils::secure_getenv("LIBCAMERA_QCOM_PDAF");
++	if (env && !strcmp(env, "0"))
++		return nullptr;
++
++	for (const PdafMode &mode : kModes) {
++		if (mode.sensor == sensorSize)
++			return &mode;
++	}
++	return nullptr;
++}
++
++/*
++ * Link of the second channel, from the CSID to the RDI next to the one of the
++ * image, and formats up to its video node. After setupLinks(), which disables
++ * every other link of the CSID.
++ */
++int SimpleCameraData::pdafConfigure()
++{
++	pdafMode_ = nullptr;
++	/* The 2x zoom of the sensor has the size of the whole array */
++	const PdafMode *mode = sensorZoom_ ? nullptr : pdafMode(bpsSensorSize_);
++	if (!mode)
++		return 0;
++
++	MediaEntity *csid = nullptr, *rdi = nullptr;
++	for (const Entity &e : entities_) {
++		if (e.entity->name().find("csid") != std::string::npos)
++			csid = e.entity;
++		else if (e.entity->name().find("_rdi0") != std::string::npos)
++			rdi = e.entity;
++	}
++	if (!csid || !rdi || csid->pads().size() < 3)
++		return -ENODEV;
++
++	std::string name = rdi->name();
++	name.back() = '1';
++	MediaLink *link = nullptr;
++	for (MediaLink *l : csid->pads()[2]->links()) {
++		if (l->sink()->entity()->name() == name)
++			link = l;
++	}
++	if (!link)
++		return -ENODEV;
++	MediaEntity *second = link->sink()->entity();
++	const MediaPad *source = second->getPadByIndex(1);
++	if (!source || source->links().empty())
++		return -ENODEV;
++	MediaEntity *node = source->links()[0]->sink()->entity();
++
++	int ret = link->setEnabled(true);
++	if (ret < 0)
++		return ret;
++
++	if (!pdafRdi_) {
++		auto subdev = std::make_unique<V4L2Subdevice>(second);
++		ret = subdev->open();
++		if (ret < 0)
++			return ret;
++		auto video = std::make_unique<V4L2VideoDevice>(node);
++		ret = video->open();
++		if (ret < 0)
++			return ret;
++		video->bufferReady.connect(this, &SimpleCameraData::pdafBufferReady);
++		pdafRdi_ = std::move(subdev);
++		pdafVideo_ = std::move(video);
++	}
++
++	V4L2SubdeviceFormat format{};
++	format.code = MEDIA_BUS_FMT_SGBRG10_1X10;
++	format.size = mode->views;
++	ret = pipe()->subdev(csid)->setFormat(2, &format);
++	if (ret < 0)
++		return ret;
++	ret = pdafRdi_->setFormat(0, &format);
++	if (ret < 0)
++		return ret;
++
++	V4L2DeviceFormat capture;
++	capture.fourcc = V4L2PixelFormat(V4L2_PIX_FMT_SGBRG10P);
++	capture.size = mode->views;
++	ret = pdafVideo_->setFormat(&capture);
++	if (ret < 0)
++		return ret;
++	if (format.size != mode->views || capture.size != mode->views)
++		return -EINVAL;
++
++	pdafStride_ = capture.planes[0].bpl;
++	pdafMode_ = mode;
++	return 0;
++}
++
++/* Next to the image, whose stream starts first: the sensor is shared */
++void SimpleCameraData::pdafStart()
++{
++	pdafActive_ = false;
++	if (!pdafMode_ || bpsAfState_ == BpsAfState::Off)
++		return;
++
++	constexpr unsigned int kBuffers = 4;
++	int ret = pdafVideo_->allocateBuffers(kBuffers, &pdafBuffers_);
++	if (ret < 0) {
++		LOG(SimplePipeline, Warning) << "Phase autofocus: no buffers, contrast only";
++		return;
++	}
++	for (const auto &buffer : pdafBuffers_) {
++		pdafMaps_[buffer.get()] = std::make_unique<MappedFrameBuffer>(
++			buffer.get(), MappedFrameBuffer::MapFlag::Read);
++		if (!pdafMaps_[buffer.get()]->isValid()) {
++			LOG(SimplePipeline, Warning) << "Phase autofocus: cannot map the buffers";
++			pdafRelease();
++			return;
++		}
++		pdafVideo_->queueBuffer(buffer.get());
++	}
++
++	ret = pdafVideo_->streamOn();
++	if (ret < 0) {
++		LOG(SimplePipeline, Warning)
++			<< "Phase autofocus: the second channel does not start, contrast only";
++		pdafRelease();
++		return;
++	}
++
++	pdafActive_ = true;
++	pdafTrusted_ = false;
++	pdafWait_ = kPdafSettle;
++	pdafFrame_ = 0;
++	pdafMisses_ = 0;
++	pdafDrift_ = 0;
++	/* A search begun by bpsAfStart() goes with the phase */
++	pdafSearch_ = bpsAfState_ == BpsAfState::Scan;
++	pdafMoves_ = 0;
++	LOG(SimplePipeline, Info)
++		<< "Phase autofocus: views " << pdafMode_->views << ", "
++		<< pdafMode_->steps << " lens steps per pixel";
++}
++
++void SimpleCameraData::pdafStop()
++{
++	pdafActive_ = false;
++	pdafSearch_ = false;
++	pdafTrusted_ = false;
++	if (!pdafBuffers_.empty())
++		pdafVideo_->streamOff();
++}
++
++/*
++ * Once the sensor has stopped: until then the hardware may still finish a
++ * phase image, in memory that has to stay mapped.
++ */
++void SimpleCameraData::pdafRelease()
++{
++	if (pdafBuffers_.empty())
++		return;
++
++	pdafMaps_.clear();
++	pdafBuffers_.clear();
++	pdafVideo_->releaseBuffers();
++}
++
++void SimpleCameraData::pdafBufferReady(FrameBuffer *buffer)
++{
++	if (buffer->metadata().status == FrameMetadata::FrameCancelled)
++		return;
++	if (pdafActive_ && buffer->metadata().status == FrameMetadata::FrameSuccess)
++		pdafProcess(buffer);
++	pdafVideo_->queueBuffer(buffer);
++}
++
++/*
++ * Shift between the two views in the focus window: horizontal differences of
++ * each line, sum of the absolute differences for every shift, two straight
++ * lines around the smallest one. Done on separate zones, whose weighted
++ * median drops the ones on another subject.
++ */
++std::optional<SimpleCameraData::PdafMeasure>
++SimpleCameraData::pdafMeasure(const uint8_t *data) const
++{
++	const int viewW = pdafMode_->views.width / 2;
++	const int viewH = pdafMode_->views.height / 2;
++
++	/* A small window has too few columns for the shifts looked for */
++	auto span = [](int pos, int size, int full, int least, int *start, int *length) {
++		*length = std::clamp(size * full / kBpsAfScale, least, full);
++		*start = std::clamp(pos * full / kBpsAfScale +
++				    (size * full / kBpsAfScale - *length) / 2,
++				    0, full - *length);
++	};
++	int x0, y0, w, h;
++	span(bpsAfWindow_.x, bpsAfWindow_.width, viewW, 100, &x0, &w);
++	span(bpsAfWindow_.y, bpsAfWindow_.height, viewH, 60, &y0, &h);
++	/* Sums of kBin lines: the noise goes down, vertical edges stay */
++	constexpr int kBin = 8;
++	const int stepY = std::max(h / (40 * kBin), 1) * kBin;
++	const int lines = h / stepY;
++
++	std::vector<float> left(w * lines), right(w * lines);
++	std::vector<double> sumL(w, 0.0), sumR(w, 0.0);
++	for (int j = 0; j < lines; j++) {
++		std::vector<int> a(w, 0), b(w, 0);
++		for (int k = 0; k < kBin; k++) {
++			const uint8_t *l = data + static_cast<size_t>(2 * (y0 + j * stepY + k)) * pdafStride_;
++			for (int i = 0; i < w; i++) {
++				const int x = x0 + i;
++				const uint8_t *g = l + x / 2 * 5;
++				const int c = x % 2 * 2;
++				a[i] += (g[c] << 2) | ((g[4] >> (2 * c)) & 3);
++				b[i] += (g[c + 1] << 2) | ((g[4] >> (2 * c + 2)) & 3);
++			}
++		}
++		for (int i = 0; i < w; i++) {
++			left[j * w + i] = a[i] - kBin * pdafMode_->black;
++			right[j * w + i] = b[i] - kBin * pdafMode_->black;
++			sumL[i] += left[j * w + i];
++			sumR[i] += right[j * w + i];
++		}
++	}
++
++	/* The shading of the two views differs: same mean around each column */
++	std::vector<float> scale(w);
++	for (int i = 0; i < w; i++) {
++		double l = 0.0, r = 0.0;
++		for (int k = std::max(i - 15, 0); k <= std::min(i + 15, w - 1); k++) {
++			l += sumL[k];
++			r += sumR[k];
++		}
++		scale[i] = l > 0 && r > 0 ? std::clamp(l / r, 0.25, 4.0) : 1.0;
++	}
++
++	/*
++	 * Four columns minus the four before: a filter with no answer to what
++	 * repeats every four columns, which pulls the shift of dark images to
++	 * two pixels on either side.
++	 */
++	const int columns = w - 7;
++	for (int j = 0; j < lines; j++) {
++		float *a = &left[j * w], *b = &right[j * w];
++		for (int i = 0; i < w; i++)
++			b[i] *= scale[i];
++		for (int i = 0; i < columns; i++) {
++			a[i] = a[i + 4] + a[i + 5] + a[i + 6] + a[i + 7] -
++			       a[i] - a[i + 1] - a[i + 2] - a[i + 3];
++			b[i] = b[i + 4] + b[i + 5] + b[i + 6] + b[i + 7] -
++			       b[i] - b[i + 1] - b[i + 2] - b[i + 3];
++		}
++	}
++
++	const int zonesX = std::clamp(w / 100, 1, 3);
++	const int zonesY = lines >= 20 ? 2 : 1;
++	struct Zone {
++		double shift, weight, noise;
++	};
++	std::vector<Zone> zones;
++	for (int zy = 0; zy < zonesY; zy++) {
++		for (int zx = 0; zx < zonesX; zx++) {
++			const int xa = zx * columns / zonesX, xb = (zx + 1) * columns / zonesX;
++			const int ya = zy * lines / zonesY, yb = (zy + 1) * lines / zonesY;
++			const int n = xb - xa - 2 * kPdafRange;
++			std::array<double, 2 * kPdafRange + 1> sad = {};
++			for (int j = ya; j < yb; j++) {
++				const float *a = &left[j * w + xa + kPdafRange];
++				const float *b = &right[j * w + xa];
++				for (unsigned int k = 0; k < sad.size(); k++) {
++					float sum = 0.0f;
++					for (int i = 0; i < n; i++)
++						sum += std::abs(a[i] - b[i + k]);
++					sad[k] += sum;
++				}
++			}
++
++			double mean = 0.0;
++			for (double &v : sad) {
++				v /= static_cast<double>(n) * (yb - ya) * kBin;
++				mean += v / sad.size();
++			}
++			const int k = std::min_element(sad.begin(), sad.end()) - sad.begin();
++			if (k == 0 || k == 2 * kPdafRange)
++				continue;
++
++			/* It has to stand out from the shifts far from it */
++			std::vector<double> others;
++			double sum = 0.0, square = 0.0;
++			for (int m = 0; m <= 2 * kPdafRange; m++) {
++				if (std::abs(m - k) <= 4)
++					continue;
++				others.push_back(sad[m]);
++				sum += sad[m];
++				square += sad[m] * sad[m];
++			}
++			const double count = others.size();
++			const double deviation = std::sqrt(std::max(square / count - sum * sum / (count * count), 0.0));
++			std::nth_element(others.begin(), others.begin() + others.size() / 2, others.end());
++			if (others[others.size() / 2] - sad[k] < 6 * deviation)
++				continue;
++
++			const double den = std::max(sad[k - 1], sad[k + 1]) - sad[k];
++			double shift = static_cast<double>(k) - kPdafRange;
++			if (den > 0)
++				shift += 0.5 * (sad[k - 1] - sad[k + 1]) / den;
++			zones.push_back({ shift, mean - sad[k], sad[k] / mean });
++		}
++	}
++	if (zones.empty())
++		return std::nullopt;
++
++	std::sort(zones.begin(), zones.end(),
++		  [](const Zone &a, const Zone &b) { return a.shift < b.shift; });
++	double total = 0.0, sum = 0.0, noise = 0.0;
++	for (const Zone &z : zones)
++		total += z.weight;
++	for (const Zone &z : zones)
++		noise += z.weight * z.noise / total;
++	double median = zones.back().shift;
++	for (const Zone &z : zones) {
++		sum += z.weight;
++		if (sum >= total / 2) {
++			median = z.shift;
++			break;
++		}
++	}
++	double weight = 0.0, shift = 0.0, spread = 0.0;
++	for (const Zone &z : zones) {
++		if (std::abs(z.shift - median) < 1.0) {
++			shift += z.weight * z.shift;
++			weight += z.weight;
++		}
++	}
++	shift /= weight;
++	for (const Zone &z : zones)
++		spread += z.weight * std::abs(z.shift - shift) / total;
++
++	return PdafMeasure{ shift, spread, noise, static_cast<unsigned int>(zones.size()) };
++}
++
++void SimpleCameraData::pdafProcess(const FrameBuffer *buffer)
++{
++	if (bpsAfManual_ || bpsAeFrozen_ || bpsAfState_ == BpsAfState::Off)
++		return;
++
++	if (pdafWait_) {
++		pdafWait_--;
++		return;
++	}
++
++	const bool locked = bpsAfState_ == BpsAfState::Locked;
++	if (locked && pdafFrame_++ % kPdafWatch)
++		return;
++
++	const auto measure = pdafMeasure(pdafMaps_[buffer]->planes()[0].data());
++	const double error = measure ? measure->shift - kPdafZero : 0.0;
++	const double target = bpsAfPos_ - error * pdafMode_->steps;
++	const double margin = pdafMode_->steps;
++	const bool noisy = measure && measure->noise > kPdafNoisy;
++	const bool usable = measure && measure->spread < 0.6 &&
++			    target > bpsAfMin_ - margin && target < bpsAfMax_ + margin;
++
++	if (measure)
++		LOG(SimplePipeline, Debug)
++			<< "Phase autofocus: lens " << bpsAfPos_ << " shift " << measure->shift
++			<< " spread " << measure->spread << " noise " << measure->noise
++			<< " zones " << measure->zones << (usable ? "" : ", not usable");
++
++	if (locked) {
++		if (!usable) {
++			/* Out of reach: the contrast search looks for it */
++			if (pdafTrusted_ && ++pdafMisses_ >= 5) {
++				pdafTrusted_ = false;
++				pdafMisses_ = 0;
++				/* Hardly there before: not another scene */
++				if (pdafNoise_ > 0.8 * kPdafNoisy)
++					return;
++				LOG(SimplePipeline, Info) << "Phase autofocus: lost, search";
++				bpsAfRestarts_ = 0;
++				bpsAfNoPeak_ = 0;
++				bpsAfRetry_ = 0;
++				bpsAfBeginScan();
++			}
++			return;
++		}
++
++		pdafMisses_ = 0;
++		pdafNoise_ = measure->noise;
++		if (noisy) {
++			pdafTrusted_ = false;
++			pdafDrift_ = 0;
++			return;
++		}
++		pdafTrusted_ = true;
++		bpsAfRetry_ = 0;
++		const bool steady = std::abs(error - pdafLast_) < 0.2;
++		pdafLast_ = error;
++		pdafDrift_ = std::abs(error) > kPdafMoved && steady ? pdafDrift_ + 1 : 0;
++		if (pdafDrift_ < 2)
++			return;
++		/* Another distance: straight there */
++		bpsAfBeginScan();
++	}
++
++	if (!usable) {
++		if (pdafSearch_ && ++pdafMisses_ >= 3) {
++			/* From here on, but the phase may come back */
++			const auto start = bpsAfStartTime_;
++			const unsigned int moves = pdafMoves_;
++			const int32_t found = pdafFound_;
++			bpsAfBeginScan();
++			bpsAfStartTime_ = start;
++			pdafMoves_ = moves;
++			pdafFound_ = found;
++			pdafSearch_ = false;
++		}
++		return;
++	}
++
++	/* The two do not agree: leave it to the contrast */
++	if (!pdafSearch_ && pdafMoves_ >= 6)
++		return;
++
++	pdafSearch_ = true;
++	pdafMisses_ = 0;
++	const int32_t position = std::clamp<int32_t>(std::lround(target), bpsAfMin_, bpsAfMax_);
++	pdafFound_ = position;
++	if (std::abs(error) < (noisy ? 2 : 1) * kPdafSharp || position == bpsAfPos_ || pdafMoves_ >= 6) {
++		if (noisy) {
++			/* Close, but not to the step: the contrast from here */
++			const auto start = bpsAfStartTime_;
++			bpsAfBeginScan();
++			bpsAfStartTime_ = start;
++			pdafSearch_ = false;
++			pdafMoves_ = 6;
++			pdafFound_ = bpsAfPos_;
++			return;
++		}
++		pdafTrusted_ = true;
++		pdafNoise_ = measure->noise;
++		pdafLast_ = error;
++		pdafDrift_ = 0;
++		pdafMisses_ = 0;
++		pdafSearch_ = false;
++		bpsAfNoPeak_ = 0;
++		bpsAfRetry_ = 0;
++		bpsAfNeedRef_ = true;
++		bpsAfLastGood_ = bpsAfPos_;
++		bpsAfState_ = BpsAfState::Locked;
++		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++			std::chrono::steady_clock::now() - bpsAfStartTime_).count();
++		LOG(SimplePipeline, Info)
++			<< "BPS autofocus: lens at " << bpsAfPos_ << " (phase, shift "
++			<< measure->shift << ", " << pdafMoves_ << " moves, " << ms << " ms)";
++		return;
++	}
++
++	pdafMoves_++;
++	bpsAfMove(position);
++}
++
+ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+ {
+ 	if (bpsAfManual_)
+ 		return;
+ 
++	/* The phase leads: measure again once the contrast has to */
++	if (pdafActive_ && bpsAfState_ == BpsAfState::Scan && pdafSearch_)
++		return;
++	if (pdafActive_ && bpsAfState_ == BpsAfState::Locked && pdafTrusted_) {
++		bpsAfNeedRef_ = true;
++		return;
++	}
++
+ 	if (bpsAfWait_) {
+ 		bpsAfWait_--;
+ 		return;
+@@ -2428,7 +2983,12 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+ 	/* Nothing sharp yet (far from the peak): double steps */
+ 	const int32_t stride = clear ? bpsAfStep_ : 2 * bpsAfStep_;
+ 	const int32_t next = bpsAfDir_ > 0 ? bpsAfHi_ + stride : bpsAfLo_ - stride;
+-	const bool inRange = bpsAfDir_ > 0 ? bpsAfHi_ < bpsAfMax_ : bpsAfLo_ > bpsAfMin_;
++	/* Around where the phase led, when it did: no peak of noise far from it */
++	const int32_t rangeMin = pdafFound_ >= 0 ?
++		std::max(pdafFound_ - kPdafAround, bpsAfMin_) : bpsAfMin_;
++	const int32_t rangeMax = pdafFound_ >= 0 ?
++		std::min(pdafFound_ + kPdafAround, bpsAfMax_) : bpsAfMax_;
++	const bool inRange = bpsAfDir_ > 0 ? bpsAfHi_ < rangeMax : bpsAfLo_ > rangeMin;
+ 
+ 	if (!past) {
+ 		if (inRange) {
+@@ -2442,7 +3002,7 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+ 		 * also when the best measure is the last one. A blurred image
+ 		 * often gets slowly sharper towards an end without any peak there.
+ 		 */
+-		const bool otherSide = bpsAfDir_ > 0 ? bpsAfLo_ > bpsAfMin_ : bpsAfHi_ < bpsAfMax_;
++		const bool otherSide = bpsAfDir_ > 0 ? bpsAfLo_ > rangeMin : bpsAfHi_ < rangeMax;
+ 		const bool atEnd = best.first == (bpsAfDir_ > 0 ? bpsAfHi_ : bpsAfLo_);
+ 		if ((!clear || atEnd) && otherSide) {
+ 			bpsAfDir_ = -bpsAfDir_;
+@@ -2457,7 +3017,8 @@ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+ 
+ 	if (best.second < 1.1 * low) {
+ 		/* No texture or too dark: towards infinity, wait for a change */
+-		bpsAfLock(bpsAfMin_ + (bpsAfMax_ - bpsAfMin_) / 5, best.second, mean,
++		bpsAfLock(pdafFound_ >= 0 ? pdafFound_ : bpsAfMin_ + (bpsAfMax_ - bpsAfMin_) / 5,
++			  best.second, mean,
+ 			  "no peak");
+ 		/* Look again in about a second, twice at most for one scene */
+ 		if (bpsAfNoPeak_++ < 2)
+@@ -3015,6 +3576,22 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 		    captureSize.height >= maxRawStreamSize.height) {
+ 			bool aspect = sameAspect(captureSize);
+ 			bool currentAspect = pipeConfig_ && sameAspect(pipeConfig_->captureSize);
++			/*
++			 * The mode with phase images reduced by the IPE to the
++			 * size asked for, rather than a mode of that size
++			 * without them.
++			 */
++			auto phase = [&](const SimpleCameraData::Configuration *c) {
++				return c && !rawCount && c->captureSize.width > 2048 &&
++				       c->outputSizes.max == maxProcessedStreamSize &&
++				       c->captureSize != c->outputSizes.max && sameAspect(c->captureSize) &&
++				       data_->pdafMode(c->sensorSize);
++			};
++			if (phase(pipeConfig) != phase(pipeConfig_)) {
++				if (phase(pipeConfig))
++					pipeConfig_ = pipeConfig;
++				continue;
++			}
+ 			if (!pipeConfig_ || (aspect && !currentAspect) ||
+ 			    (aspect == currentAspect && captureSize < pipeConfig_->captureSize) ||
+ 			    /* Same mode, reduced by the IPE: the closest size */
+@@ -3379,6 +3956,14 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	if (ret < 0)
+ 		return ret;
+ 	data->setSensorCrop(*config, pipeConfig->sensorSize);
++	if (config->phase())
++		ret = data->pdafConfigure();
++	else
++		data->pdafMode_ = nullptr;
++	if (ret < 0)
++		LOG(SimplePipeline, Warning)
++			<< "Phase autofocus: no second channel (" << strerror(-ret)
++			<< "), contrast only";
+ 
+ 	/* Configure the video node, taking into account any Bayer pattern change. */
+ 	V4L2PixelFormat videoFormat;
+@@ -3573,6 +4158,8 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 		if (!data->rawStream_)
+ 			for (std::unique_ptr<FrameBuffer> &buffer : data->conversionBuffers_)
+ 				video->queueBuffer(buffer.get());
++
++		data->pdafStart();
+ 	}
+ 
+ 	return 0;
+@@ -3590,6 +4177,8 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 							 &DelayedControls::applyControls);
+ 	}
+ 
++	data->pdafStop();
++
+ 	if (data->useConversion_) {
+ 		if (data->converter_)
+ 			data->converter_->stop();
+@@ -3599,6 +4188,7 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 
+ 	video->streamOff();
+ 	video->releaseBuffers();
++	data->pdafRelease();
+ 
+ 	video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);
+ 
+-- 
+2.43.0
+
