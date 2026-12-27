@@ -42,6 +42,11 @@ Retour au [README principal](../README.md).
     précédent, et la photo passait de 50 à 33 ms à la 4e image. libcamera `0031` ;
   - principale (S5KHP1, BPS) : VBLANK et exposition envoyés ensemble, l'exposition était bornée à l'ancienne
     limite (2584 lignes au lieu de 5190) et l'aperçu restait sombre. libcamera `0032`.
+- **Aperçu de la caméra en retard** : l'ISP n'y est pour rien (BPS et IPE tiennent 60 et 30 i/s sans image perdue). La
+  conversion en RVB de plasma-camera prenait 71 % d'un cœur, sur un petit cœur en profil `low-power`, et les images en
+  retard étaient toutes affichées. Patch 0008 : conversion vectorisée hors des petits cœurs (18 % à 60 i/s), seule la
+  dernière image est affichée. Ne pas passer le NV12 directement à Qt (6.12) : son shader inverse les coefficients
+  rouge et bleu du BT.601 pleine plage.
 - **Vibreur** : aucun pilote mainline pour le bloc haptique haute tension du PM8350B ; le patch noyau `0904` ajoute un pilote minimal (vibration constante, ff-memless, séquence du pilote `qcom-hv-haptics`, Vmax 2000 mV) et le nœud DT. Plasma Mobile vibre par feedbackd (`org.sigxcpu.Feedback.Haptic`) ; diting-device en dépend et installe la règle udev `90-diting-vibreur.rules` (`FEEDBACKD_TYPE=vibra`). Test : `diting-vibrate 300 100` ou `fbcli -e phone-incoming-call`. Pour tester sans recompiler le paquet : `extra/pm8350b-haptics/`.
 - **PolicyKit** : sans règle, appels et USSD sont refusés à plasma-dialer ; diting-device installe `50-diting-modemmanager.rules` (groupe wheel).
 - **Waydroid : « espace insuffisant » dans le Play Store**, stockage partagé jamais monté : le manifeste du vendor déclare le HAL OMX sans service, `mediaserver` l'attend sans fin. Correction par un overlay Waydroid, voir [waydroid-stockage-mediaserver.md](waydroid-stockage-mediaserver.md).
