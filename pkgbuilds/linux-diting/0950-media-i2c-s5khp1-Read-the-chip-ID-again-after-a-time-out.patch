@@ -1,0 +1,25 @@
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 17:40:00 +0300
+Subject: [PATCH] media: i2c: s5khp1: Read the chip ID again after a time-out
+
+The CCI times out now and then at boot; no camera at all was left when it
+was during this read.
+
+---
+--- a/drivers/media/i2c/s5khp1.c
++++ b/drivers/media/i2c/s5khp1.c
+@@ -907,7 +907,13 @@
+ 	u64 val;
+ 	int ret;
+ 
+-	ret = cci_read(s5khp1->regmap, S5KHP1_REG_CHIP_ID, &val, NULL);
++	/* The I2C controller may time out now and then at boot */
++	for (int i = 0; i < 5; i++) {
++		ret = cci_read(s5khp1->regmap, S5KHP1_REG_CHIP_ID, &val, NULL);
++		if (!ret)
++			break;
++		msleep(50);
++	}
+ 	if (ret) {
+ 		dev_err(s5khp1->dev, "failed to read chip id: %d\n", ret);
+ 		return ret;

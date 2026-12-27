@@ -824,8 +824,9 @@ Constaté sur le téléphone (12 Mpx, 14 à 16 ms par image) :
   divise le bruit par 2 à 3 mais efface les détails : non retenu.
 
 **Dans Plasma Camera** (patch 0015) : l'IPE accentue l'image issue de la fusion ; seule la
-différence qu'elle apporte est ajoutée, moins 3 fois le bruit restant. Contours +44 %, bruit
-inchangé (1,82 contre 1,81) ; l'ancienne accentuation donnait +4 %. 30 ms. Sans fichier de réglage
+différence qu'elle apporte est ajoutée, et seulement sur les contours de plusieurs pixels (patch
+0019) : sinon le bruit des ombres, creusé puis éclairci, donne des points noirs. Contours +27 %, 536
+points noirs par Mpx contre 848 avec l'ancienne accentuation. 30 ms. Sans fichier de réglage
 ou sans IPE (frontal, macro) : accentuation du processeur, comme avant.
 
 Les fichiers se fabriquent sur le téléphone, avec `camera.qcom.so`, `libipebpsstriping.so` et les
@@ -838,4 +839,29 @@ python3 ipe-striping.py $D/libipebpsstriping.so 4096 3072 --reglage /tmp/r.bin -
 python3 camx-ipe.py tout $D/camera.qcom.so $D/com.qti.tuned.diting_sunny_s5k4h7_ultra.bin --instance 468 --gain 8 --taille 3264x2448 -o /tmp/r.bin
 python3 ipe-striping.py $D/libipebpsstriping.so 3264 2448 --reglage /tmp/r.bin --params /tmp
 sudo cp /tmp/ipe-params-4096x3072-4096x3072.bin /tmp/ipe-params-3264x2448-3264x2448.bin /lib/firmware/
+```
+
+## Photo 50 Mpx et zoom continu (27 déc. 2026)
+
+- **50 Mpx** : mode 8192 × 6144 du HP1 (22 i/s). 20 bandes pour le BPS (24 Ko : patch noyau 0949), 29 pour
+  l'IPE ; IPE 36 ms par image. libcamera n'annonce la taille que si `bps-params-8192x6144.bin` existe
+  (patch 0040). Plasma Camera (0017) : bouton 12M / 50M, 5 images fusionnées au plus, 5 s en tout, JPEG
+  de 20 Mo en qualité 95 ; il faut 2,6 Go de mémoire disponible.
+- **Zoom** (0016) : 1× à 10×, mode 2× du capteur à partir de 2×, recadrage après la fusion pour le reste.
+- **HDR** (0018) : les images sombres suivent le mouvement de la caméra, interpolé entre les blocs ; un
+  rideau qui bouge donnait des bords carrés.
+- **Démarrage** : le bus I2C des caméras a parfois un délai ; s'il tombe sur l'identification du HP1, plus
+  aucune caméra. `camera-icp.service` relance la détection, et le pilote relit l'identifiant (0950).
+
+Fabrication des fichiers, dans `tools/camera`, avec `D=~/device-data` et `F=/lib/firmware/bps-params-4096x3072.bin` :
+
+```sh
+L=$(./bps-lsc.py hp1-eeprom.bin 8192x6144 --iq); R=$(./bps-lsc.py hp1-eeprom.bin 8192x6144 --table lsc8.bin)
+IQ=$(./bps-bloc.py $F | sed -n 's/.*BpsIQSettings : //p')
+./bps-striping.py $D/libipebpsstriping.so 8192 6144 --iq $IQ,$L --in-format 2 --bayer 3 -o sl8.bin
+./bps-bloc.py $F bps-params-8192x6144.bin --taille 8192x6144 --sl sl8.bin --lsc lsc8.bin --iq $L --regs $R
+./camx-abf.py $D/camera.qcom.so $D/com.qti.tuned.diting_semco_s5khp1_wide.bin --taille 8192x6144 --gains bps-abf-8192x6144.bin
+./camx-ipe.py tout $D/camera.qcom.so $D/com.qti.tuned.diting_semco_s5khp1_wide.bin --instance 228 --gain 8 --taille 8192x6144 -o r.bin
+./ipe-striping.py $D/libipebpsstriping.so 8192 6144 --reglage r.bin --params .
+sudo cp bps-params-8192x6144.bin bps-abf-8192x6144.bin ipe-params-8192x6144-8192x6144.bin /lib/firmware/
 ```

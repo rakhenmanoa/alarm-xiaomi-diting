@@ -21,6 +21,8 @@ Type=oneshot
 RemainAfterExit=yes
 Environment=LIBCAMERA_QCOM_BPS=0
 ExecStartPre=/usr/bin/modprobe -a v4l2-mem2mem videobuf2-dma-contig
+# Un capteur dont l'identification a échoué au démarrage (délai du bus I2C) : nouvel essai
+ExecStartPre=-/bin/sh -c 'for t in 1 2 3; do r=0; for n in s5khp1 s5k4h7 imx596 gc02m1; do for f in $$(grep -lx $$n /sys/bus/i2c/devices/*/name); do d=$${f%%/name}; [ -e $$d/driver ] || { r=1; echo $${d##*/} > /sys/bus/i2c/drivers/$$n/bind; }; done; done; [ $$r = 0 ] && exit; sleep 1; done'
 ExecStart=/usr/bin/cam -c /base/soc@0/cci@ac15000/i2c-bus@1/camera@10 -s role=raw --capture=5
 ExecStart=/usr/bin/modprobe qcom-camss-icp
 TimeoutStartSec=60

@@ -78,7 +78,7 @@ reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
 | Matrice selon la température de couleur | ✅ | patch 0025, table `bps-ccm.bin` |
 | Autofocus | ✅ | contraste (0022, 0027) : montée depuis la position actuelle par pas de 1/12 de la course (doubles tant que tout est flou), vers l'infini d'abord, sommet d'une gaussienne, vérification de l'autre côté après une butée ; 130 à 900 ms, médiane ≈ 400 ms (avant : 1,5 à 2,5 s) ; nouvelle mise au point sur changement de cadrage (miniature 16 × 12, 15 %, `LIBCAMERA_QCOM_BPS_AF_SCENE`), nouvel essai 0,5 s après un échec ; `LIBCAMERA_QCOM_BPS_AF=0` le coupe |
 | plasma-camera | ✅ | aperçu 1920 × 1080 (60 à 120 i/s selon la lumière), autofocus, photo 12 Mpx en JPEG qualité 100 (`plasma-camera-diting` pkgrel 6) |
-| Photo pleine résolution | 🟡 | 12 Mpx ✅ (patch 0024) ; 50 Mpx demande découpage et bloc |
+| Photo pleine résolution | ✅ | 12 Mpx (patch 0024), 50 Mpx (0040, 27 déc. 2026) |
 | Mode nuit : rafale fusionnée | 🟡 | `plasma-camera-diting` -7 (patch 0005) : 4 à 15 images selon la lumière, alignées par blocs de 64 pixels, moyennées sauf ce qui bouge, ombres remontées ; 15 images de 12 Mpx fusionnées en ≈ 1,4 s, prise ≈ 1,4 s ; rafale simulée : +4,4 dB à 8 images ; vérifié sur la frontale en pièce sombre, reste à juger sur les caméras arrière et à main levée |
 | HDR | 🟡 | `plasma-camera-diting` -9 (patch 0006), libcamera 0033 et 0034 : quand plus de 0,4 % de l'image est blanche, 3 images à -3 EV après la rafale, alignées et fondues dans les zones brûlées ; vérifié en contre-jour sur la principale et l'ultra grand-angle ; pas sur la frontale et la macro (ISP logiciel, sans `ExposureValue`) |
 
@@ -140,4 +140,5 @@ Fichiers propriétaires, jamais dans le dépôt (sauvegarde HyperOS) : `libipebp
 | Flash | ✅ | éteint, auto, allumé ; lampe continue pendant la rafale, après stabilisation de l'exposition ; pas l'éclair bref à pleine puissance (`flash_strobe`) |
 | HDR | ✅ | quatre caméras ; `AeEnable` et `ExposureValue` ajoutés à l'ISP logiciel (patch libcamera 0039) ; vérifié sur la macro et les deux arrière, pas encore déclenché sur la frontale |
 | Zoom 2×, mise au point tactile et manuelle | ✅ | |
-| Netteté et débruitage de l'IPE, PDAF, 50 Mpx, zoom 4× | ⬜ | |
+| Netteté de l'IPE, 50 Mpx, zoom continu jusqu'à 10× | ✅ | 27 déc. 2026 |
+| PDAF | ⬜ | |

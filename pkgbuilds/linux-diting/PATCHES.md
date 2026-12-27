@@ -48,3 +48,4 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0945** : plus de messages de débogage du pilote ICP à chaque image (90 000 lignes en un quart d'heure)
 - **0948** : l'IPE accepte des registres et des tables (netteté ASF, débruitage HNR), depuis son fichier de paramètres (version 2) ou à chaud par le contrôle « IPE Tuning »
 - **0949** : place pour le découpage de 8192 × 6144 dans le pilote du BPS (21 bandes, 24 Ko)
+- **0950** : le capteur principal relit son identifiant après un délai du bus I2C au démarrage (sinon, plus aucune caméra)
