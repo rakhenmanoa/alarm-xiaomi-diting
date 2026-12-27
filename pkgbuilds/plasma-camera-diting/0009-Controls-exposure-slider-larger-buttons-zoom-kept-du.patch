@@ -1,4 +1,4 @@
-From c36513da70c499b456069b423fea4f459c7c8d2c Mon Sep 17 00:00:00 2001
+From fa4e3163098cbec89142fa8eb083e45a8e0d9616 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sun, 27 Dec 2026 08:12:19 +0300
 Subject: [PATCH] Controls: exposure slider, larger buttons, zoom kept during a
@@ -9,15 +9,15 @@ buttons moved the focus, the zoom button vanished while a photo was computed,
 the same point touched twice did not focus again.
 ---
  src/contents/ui/camera/CameraControls.qml     |  5 ++
- .../ui/camera/CameraExtraControls.qml         | 43 ++++++---
+ .../ui/camera/CameraExtraControls.qml         | 58 ++++++++----
  src/contents/ui/camera/CameraPage.qml         |  3 +-
  .../ui/camera/ExposureSelectStrip.qml         | 89 +++++++++----------
  src/contents/ui/camera/FocusSelectStrip.qml   |  6 +-
  src/plasmacamera.cpp                          | 21 ++++-
- src/plasmacamera.h                            |  3 +
+ src/plasmacamera.h                            |  5 +-
  src/plasmacamera/settings.cpp                 |  5 +-
  src/plasmacamera/settings.h                   |  1 +
- 9 files changed, 110 insertions(+), 66 deletions(-)
+ 9 files changed, 122 insertions(+), 71 deletions(-)
 
 diff --git a/src/contents/ui/camera/CameraControls.qml b/src/contents/ui/camera/CameraControls.qml
 index 70bc658..538751f 100644
@@ -36,7 +36,7 @@ index 70bc658..538751f 100644
          id: controlsLayout
          width: parent.width
 diff --git a/src/contents/ui/camera/CameraExtraControls.qml b/src/contents/ui/camera/CameraExtraControls.qml
-index 24bdb37..fa7c1e2 100644
+index 24bdb37..78c1201 100644
 --- a/src/contents/ui/camera/CameraExtraControls.qml
 +++ b/src/contents/ui/camera/CameraExtraControls.qml
 @@ -16,6 +16,7 @@ Rectangle {
@@ -65,7 +65,7 @@ index 24bdb37..fa7c1e2 100644
      ColumnLayout {
          id: controlsLayout
          spacing: Kirigami.Units.smallSpacing
-@@ -46,26 +55,27 @@ Rectangle {
+@@ -46,32 +55,40 @@ Rectangle {
  
              spacing: Kirigami.Units.largeSpacing
              Layout.fillWidth: true
@@ -97,8 +97,25 @@ index 24bdb37..fa7c1e2 100644
 +                Layout.preferredHeight: root.buttonSize
                  text: root.zoomActive ? "2×" : "1×"
                  display: QQC2.ToolButton.TextOnly
-                 font.weight: Font.Bold
-@@ -79,19 +89,25 @@ Rectangle {
+-                font.weight: Font.Bold
+-                Kirigami.Theme.inherit: false
+-                Kirigami.Theme.textColor: "white"
+-                palette.buttonText: "white"
++                leftPadding: 0
++                rightPadding: 0
++                // The Breeze style draws the text in the colour of the theme,
++                // or not at all: our own label
++                contentItem: QQC2.Label {
++                    text: zoomButton.text
++                    color: "white"
++                    font.weight: Font.Bold
++                    horizontalAlignment: Text.AlignHCenter
++                    verticalAlignment: Text.AlignVCenter
++                }
+                 visible: root.zoomEnabled
+                 Accessible.name: i18n("Zoom")
+                 onClicked: root.zoomRequested(!root.zoomActive)
+@@ -79,19 +96,25 @@ Rectangle {
  
              QQC2.ToolButton {
                  id: exposureControlsButton
@@ -128,7 +145,7 @@ index 24bdb37..fa7c1e2 100644
                  icon.name: manualFocusActive ? 'crosshairs' : 'crosshairs-symbolic'
                  icon.color: "white"
                  text: i18n("Manual Focus")
-@@ -99,10 +115,10 @@ Rectangle {
+@@ -99,10 +122,10 @@ Rectangle {
                  visible: root.manualFocusEnabled
                  checkable: true
                  checked: focusSelectStrip.shown
@@ -143,7 +160,7 @@ index 24bdb37..fa7c1e2 100644
              }
  
              Item { Layout.fillWidth: true }
-@@ -112,6 +128,7 @@ Rectangle {
+@@ -112,6 +135,7 @@ Rectangle {
              id: exposureSelectStrip
              visible: root.exposureValueEnabled
              shown: false // Set by exposureControlsButton
@@ -371,7 +388,7 @@ index 1882227..9f4898b 100644
      Q_EMIT focusPointChanged();
  
 diff --git a/src/plasmacamera.h b/src/plasmacamera.h
-index e675ecb..cdd235e 100644
+index e675ecb..8c438ea 100644
 --- a/src/plasmacamera.h
 +++ b/src/plasmacamera.h
 @@ -7,6 +7,8 @@
@@ -383,6 +400,15 @@ index e675ecb..cdd235e 100644
  #include <QVideoFrame>
  
  
+@@ -196,7 +198,7 @@ public:
+      */
+     float manualFocus() const;
+     void setManualFocus(float position);
+-    void resetManualFocus();
++    Q_INVOKABLE void resetManualFocus();
+ 
+     // Brightness
+     int iso() const;
 @@ -345,6 +347,7 @@ private:
  
      // Whether the camera is in a task (ex. taking photo) and controls should be blocked
