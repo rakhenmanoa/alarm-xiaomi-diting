@@ -611,7 +611,9 @@ Plus de réveil ni de variable à la main :
 - essayé sur la 7.4 le 23 déc. 2026 (nœud activé à la main) : 5 images brutes, `HFI ready`, BPS sur
   `/dev/video18`. Restent trois `i2c-qcom-cci … timeout` après la capture, cause inconnue.
 
-### OIS de la caméra principale : autonome (28 nov. 2026)
+### OIS de la caméra principale : recherche sur le bus caméra (28 nov. 2026)
+
+**Conclusion corrigée le 28 déc. 2026 : l'OIS n'est pas autonome, voir la fin du document.**
 
 Recherche complète, sans rien trouver à piloter :
 - module CamX `diting_semco_s5khp1_wide` : section OIS (`diting_ois`) entièrement vide,
@@ -960,3 +962,20 @@ Patch `0023` de plasma-camera (`gyroscope.cpp`, `stabilizer.cpp`). `PLASMA_CAMER
   6,3 au zoom numérique 1,5, 6,2 à 3 et 3,9 à 5 ; l'erreur de mesure limite le gain à 7,8.
 - **Limites** : rien sans marge (1x, et 2x exactement où le capteur lit juste la partie affichée) ;
   caméra principale seulement ; les photos restent centrées.
+
+## OIS par le processeur de capteurs : piste (28 décembre 2026)
+
+Pas encore vérifié sur le téléphone. Lu dans `camera.qcom.so` (`OIS::Create`, `NCSIntfQSEE::SendConfigRequest`,
+`NCSIntfQSEE::ConfigureOisMgrMode`) :
+
+- CamX pilote l'OIS par le SLPI, avec un capteur virtuel `ois_manager` (type interne 0x11) : cela
+  expliquerait l'absence de noeud OIS dans le dtbo, la section `diting_ois` vide et le silence du bus CCI.
+- Même transport que le gyroscope (QRTR, service 400). Demande de configuration : message 525 (0x20d),
+  `sns_ois_config` = mode, xgain, ygain, xdelay, ydelay, xoffset, yoffset, sans regroupement. Changement
+  de mode : message 526 (0x20e), `sns_set_ois_mode` = mode, position (x << 16 | y), drift.
+  Au démarrage, mode 0 (« enable ») ou 5 (« centering »).
+- Gains et retards : EEPROM du module, `oisGainXOffset` 0x1a46, `oisDelayXOffset` 0x1a48,
+  `oisGainYOffset` 0x1a66, `oisDelayYOffset` 0x1a68, remplis en usine sur ce téléphone.
+  Décalage du gyroscope : `/mnt/vendor/persist/sensors/gyro_caldata.txt`.
+- Reste à faire : vérifier que le firmware `slpi.mbn` connaît `ois_manager`, et lire les numéros de
+  champs des deux messages dans `libsnsapi.so`.
