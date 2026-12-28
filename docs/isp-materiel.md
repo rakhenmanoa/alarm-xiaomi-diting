@@ -1069,7 +1069,9 @@ conteneur et l'EXIF (`heifwriter.cpp`). Sur cinq photos prises en JPEG 100, à Q
   libcamera. Écrit par `dngwriter.cpp`, 10 bits non compressés, noir 64. Vérifié avec LibRaw sur un fichier synthétique, et
   sur des photos : les trois couleurs s'équilibrent à 6 % près avec la balance enregistrée (HP1).
 
-## Mode portrait : étude (28 déc. 2026, rien d'installé)
+## Mode portrait (28 déc. 2026)
+
+Étude, puis première version (`plasma-camera-diting` 0032, `portrait.cpp`).
 
 - **Détourage** : RobustVideoMatting (MobileNetV3, 7,5 Mo en fp16) donne un masque à bords doux, meilleur que
   u2netp et U²-Net humain sur le portrait d'essai. OpenCV 5.1, déjà présent, l'exécute seul (écart de 0,0005 avec ONNX Runtime ;
@@ -1080,3 +1082,11 @@ conteneur et l'EXIF (`heifwriter.cpp`). Sur cinq photos prises en JPEG 100, à Q
   profondeur de 0,6 à 0,9 pixel, mais 20 à 34 % des zones seulement sont exploitables (il faut des contours verticaux et de la
   lumière). Assez pour dire si un objet est au niveau du sujet ou derrière lui, pas pour une carte de profondeur complète.
 - **Limite du modèle seul** : les personnes uniquement ; un objet tenu en main part dans le flou.
+- **Réglage du réseau** : image de 1024 pixels de long, vue d'ensemble à 384 et deux passages. À 512, un trou restait dans
+  les vêtements.
+- **Demi-précision** : sur ARM, OpenCV 5.1 rend les sorties du réseau en `CV_16F` ; lues comme des `float`, elles donnent un
+  masque faux et un plantage. Les convertir.
+- **Personne ou non** : au moins 1,5 % de l'image, et 65 % du masque franc (au-dessus de 0,9, rapporté à ce qui dépasse 0,1).
+  Portraits d'essai : 0,94 à 0,97 ; pièce sombre sans portrait : 0,03 à 0,56, une fois 0,82.
+- **Bords** : filtre guidé par la photo pleine taille, couleurs du sujet corrigées de celles du fond.
+- Le réseau est téléchargé par le PKGBUILD depuis la page de ses auteurs (code en GPL-3.0, licence des poids non précisée).
