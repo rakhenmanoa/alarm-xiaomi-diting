@@ -80,6 +80,7 @@ reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
 | plasma-camera | ✅ | aperçu 1920 × 1080 (60 à 120 i/s selon la lumière), autofocus, photo 12 Mpx en JPEG qualité 100 (`plasma-camera-diting` pkgrel 6) |
 | Photo pleine résolution | ✅ | 12 Mpx (patch 0024), 50 Mpx (0040, 27 déc. 2026) |
 | Mode nuit : rafale fusionnée | 🟡 | `plasma-camera-diting` -7 (patch 0005) : 4 à 15 images selon la lumière, alignées par blocs de 64 pixels, moyennées sauf ce qui bouge, ombres remontées ; 15 images de 12 Mpx fusionnées en ≈ 1,4 s, prise ≈ 1,4 s ; rafale simulée : +4,4 dB à 8 images ; vérifié sur la frontale en pièce sombre, reste à juger sur les caméras arrière et à main levée |
+| Nuit : poses longues | 🟡 | `plasma-camera-diting` 0022 et libcamera 0043 (28 déc. 2026) : poses jusqu'à 0,4 s et 3 s en tout selon le mouvement mesuré, bruit divisé par 2 à 3 téléphone posé, caméra principale et ultra grand-angle ; reste à essayer à la main et avec des sujets mobiles |
 | HDR | 🟡 | `plasma-camera-diting` -9 (patch 0006), libcamera 0033 et 0034 : quand plus de 0,4 % de l'image est blanche, 3 images à -3 EV après la rafale, alignées et fondues dans les zones brûlées ; vérifié en contre-jour sur la principale et l'ultra grand-angle ; pas sur la frontale et la macro (ISP logiciel, sans `ExposureValue`) |
 
 ## Fonctions du matériel (fiche technique), à couvrir

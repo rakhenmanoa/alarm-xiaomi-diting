@@ -698,6 +698,27 @@ mode 1080p et autofocus à contraste.
   de l'appli : environ 0,1 s de plus. Processeur : 27 % d'un cœur contre 15 %.
 - **Reste** : sujets faits de lignes horizontales seules (le contraste s'en charge).
 
+### Poses longues de nuit (28 déc. 2026)
+
+libcamera 0043 accepte `ExposureTime` et `AnalogueGain` avec `AeEnable` à faux (jusqu'à la longueur
+d'image maximale du capteur, 0,42 s sur le S5KHP1) et les donne dans les métadonnées de chaque image.
+`plasma-camera-diting` 0022 s'en sert :
+
+- **Quand** : gain du capteur au-delà de 35 % de son maximum, lampe éteinte.
+- **Pose** : le mouvement est mesuré dans l'aperçu (une translation par moindres carrés sur des cases
+  de 8 × 8 pixels, toutes les 0,2 s, médiane des 4 dernières) ; la pose permet 2,5 pixels de bougé au
+  plus, 0,4 s au plus. Si elle ne dépasse pas 1,7 fois celle de l'aperçu, photo normale.
+- **Durée** : 3 s de lumière dans le noir, moins quand il y en a plus ; 4 à 15 images. Image éclaircie
+  jusqu'à une moyenne de 80, pas plus.
+- **Résultat**, même scène, téléphone posé : bruit divisé par 2,2 à 3,1 sur la caméra principale
+  (8 × 400 ms à gain 10,6 au lieu de 15 × 16,5 ms à gain 64), par 2,3 à 2,9 sur l'ultra grand-angle.
+- `PLASMA_CAMERA_NIGHT=0` coupe la fonction. Capteur frontal et macro (ISP logiciel) : pas concernés.
+- Pas encore essayé : téléphone tenu à la main, sujets en mouvement.
+
+**Fautes mémoire à l'arrêt brutal** : tuer l'appli de force (1 fois sur 6 à l'essai) laisse le VFE finir
+une image de phase dans une mémoire rendue ; le SMMU la bloque, sans conséquence. À corriger dans 0951
+en attendant aussi la dernière image du dernier flux.
+
 ### Reflets roses (27 déc. 2026)
 
 Petits reflets de la lampe roses sur les photos (rouge et bleu à 255, vert vers 220). Le capteur n'y

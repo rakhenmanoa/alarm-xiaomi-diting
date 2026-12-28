@@ -1,0 +1,488 @@
+From 0219b24ad122bba529b6b8ce7c08c087181bdc3a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 07:01:38 +0300
+Subject: [PATCH] Night photos: long exposures when the phone is still (diting)
+
+At a high sensor gain, look at how much the viewfinder moves and take the
+images of the photo with the longest exposure this allows, up to 0.4 s each
+and 3 s in all, at a lower gain.
+---
+ po/fr/plasma-camera.po                        |   5 +
+ src/contents/ui/camera/CameraPage.qml         |   9 ++
+ .../ui/camera/ViewfinderHoldStillOverlay.qml  |  63 ++++++++++
+ src/plasmacamera.cpp                          |   3 +
+ src/plasmacamera.h                            |   1 +
+ src/plasmacamera/fusion.cpp                   |  53 ++++++++
+ src/plasmacamera/fusion.h                     |  11 ++
+ src/plasmacamera/worker.cpp                   | 115 +++++++++++++++++-
+ src/plasmacamera/worker.h                     |  21 ++++
+ src/resources.qrc                             |   1 +
+ 10 files changed, 278 insertions(+), 4 deletions(-)
+ create mode 100644 src/contents/ui/camera/ViewfinderHoldStillOverlay.qml
+
+diff --git a/po/fr/plasma-camera.po b/po/fr/plasma-camera.po
+index b5a68ca..ed20373 100644
+--- a/po/fr/plasma-camera.po
++++ b/po/fr/plasma-camera.po
+@@ -256,6 +256,11 @@ msgstr "Andrew Wang"
+ msgid "Devin Lin"
+ msgstr "Devin Lin"
+ 
++#: contents/ui/camera/ViewfinderHoldStillOverlay.qml:32
++#, kde-format
++msgid "Night: hold still…"
++msgstr "Nuit : ne bougez plus…"
++
+ #~ msgid "Took a photo"
+ #~ msgstr "Photo prise"
+ 
+diff --git a/src/contents/ui/camera/CameraPage.qml b/src/contents/ui/camera/CameraPage.qml
+index c061b02..fc7c710 100644
+--- a/src/contents/ui/camera/CameraPage.qml
++++ b/src/contents/ui/camera/CameraPage.qml
+@@ -175,6 +175,15 @@ Kirigami.Page {
+             captureController: root.captureController
+         }
+ 
++        // Long exposures at night
++        ViewfinderHoldStillOverlay {
++            anchors.horizontalCenter: parent.horizontalCenter
++            anchors.bottom: parent.bottom
++            anchors.bottomMargin: controlContainer.height + Kirigami.Units.largeSpacing
++
++            camera: root.camera
++        }
++
+         // Video recording duration overlay
+         ViewfinderVideoDurationOverlay {
+             anchors.horizontalCenter: parent.horizontalCenter
+diff --git a/src/contents/ui/camera/ViewfinderHoldStillOverlay.qml b/src/contents/ui/camera/ViewfinderHoldStillOverlay.qml
+new file mode 100644
+index 0000000..494c666
+--- /dev/null
++++ b/src/contents/ui/camera/ViewfinderHoldStillOverlay.qml
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++import QtQuick
++import QtQuick.Controls as QQC2
++import QtQuick.Layouts
++
++import org.kde.kirigami as Kirigami
++import org.kde.plasmacamera
++
++// Asks to hold the phone still during the long exposures of a night photo
++Rectangle {
++    id: root
++
++    required property PlasmaCamera camera
++
++    visible: progress.running
++    radius: Kirigami.Units.cornerRadius
++    color: Qt.rgba(0, 0, 0, 0.6)
++    implicitWidth: layout.implicitWidth + 2 * Kirigami.Units.largeSpacing
++    implicitHeight: layout.implicitHeight + 2 * Kirigami.Units.largeSpacing
++
++    ColumnLayout {
++        id: layout
++        anchors.centerIn: parent
++        spacing: Kirigami.Units.smallSpacing
++
++        QQC2.Label {
++            Layout.alignment: Qt.AlignHCenter
++            text: i18n("Night: hold still…")
++            color: "white"
++        }
++
++        Rectangle {
++            Layout.preferredWidth: Kirigami.Units.gridUnit * 10
++            Layout.preferredHeight: Kirigami.Units.smallSpacing
++            color: Qt.rgba(1, 1, 1, 0.3)
++
++            Rectangle {
++                id: bar
++                height: parent.height
++                color: "white"
++
++                NumberAnimation on width {
++                    id: progress
++                    running: false
++                    from: 0
++                    to: Kirigami.Units.gridUnit * 10
++                }
++            }
++        }
++    }
++
++    Connections {
++        target: root.camera
++        function onLongExposure(milliseconds: int): void {
++            progress.stop();
++            if (milliseconds > 0) {
++                progress.duration = milliseconds;
++                progress.start();
++            }
++        }
++    }
++}
+diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
+index 3f52d7a..56b0afd 100644
+--- a/src/plasmacamera.cpp
++++ b/src/plasmacamera.cpp
+@@ -66,10 +66,13 @@ PlasmaCamera::PlasmaCamera(QObject *parent) : QObject(parent)
+         m_cameraWorker->frameShown();
+         Q_EMIT viewFinderFrame(frame);
+     });
++    connect(m_cameraWorker, &Worker::longExposure, this, &PlasmaCamera::longExposure);
+     connect(m_cameraWorker, &Worker::imagesTaken, this, [this]() {
++        Q_EMIT longExposure(0);
+         setBusy(false);
+     });
+     connect(m_cameraWorker, &Worker::captureFailed, this, [this]() {
++        Q_EMIT longExposure(0);
+         Q_EMIT captureFailed();
+         setBusy(false);
+         photoEnded();
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index 86d44b4..7c04ee2 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -245,6 +245,7 @@ Q_SIGNALS:
+     void cameraFormatChanged();
+     void busyChanged();
+     void photosInProgressChanged();
++    void longExposure(int milliseconds); // the phone must not move for that long; 0: done
+     void captureFailed(); // the last photo asked for will not come
+ 
+     // Photos
+diff --git a/src/plasmacamera/fusion.cpp b/src/plasmacamera/fusion.cpp
+index 1986b90..df505a3 100644
+--- a/src/plasmacamera/fusion.cpp
++++ b/src/plasmacamera/fusion.cpp
+@@ -534,6 +534,59 @@ float meanLuma(const uint8_t *y, size_t stride, int width, int height, int step)
+     return n ? static_cast<float>(sum) / n : 0;
+ }
+ 
++Thumbnail thumbnail(const uint8_t *y, size_t stride, int width, int height)
++{
++    constexpr int kCell = 8;
++    Thumbnail t;
++    t.width = width / kCell;
++    t.height = height / kCell;
++    t.y.resize(static_cast<size_t>(t.width) * t.height);
++    std::vector<uint16_t> sums(t.width);
++    for (int j = 0; j < t.height; j++) {
++        std::fill(sums.begin(), sums.end(), 0);
++        for (int k = 0; k < kCell; k += 2) {
++            const uint8_t *l = y + static_cast<size_t>(j * kCell + k) * stride;
++            for (int i = 0; i < t.width; i++) {
++                const uint8_t *p = l + i * kCell;
++                sums[i] = static_cast<uint16_t>(sums[i] + p[0] + p[1] + p[2] + p[3] + p[4] + p[5] + p[6] + p[7]);
++            }
++        }
++        for (int i = 0; i < t.width; i++) {
++            t.y[static_cast<size_t>(j) * t.width + i] = sums[i] / 32.0f;
++        }
++    }
++    return t;
++}
++
++float movement(const Thumbnail &before, const Thumbnail &after)
++{
++    if (before.width != after.width || before.height != after.height || before.width < 16 || before.height < 16) {
++        return -1;
++    }
++    /* One translation for the whole image, by least squares on the gradients */
++    const int w = before.width, h = before.height;
++    double xx = 0, xy = 0, yy = 0, xt = 0, yt = 0;
++    for (int j = 1; j < h - 1; j++) {
++        const float *a = &before.y[static_cast<size_t>(j) * w], *b = &after.y[static_cast<size_t>(j) * w];
++        for (int i = 1; i < w - 1; i++) {
++            const double gx = (a[i + 1] - a[i - 1] + b[i + 1] - b[i - 1]) / 4;
++            const double gy = (a[i + w] - a[i - w] + b[i + w] - b[i - w]) / 4;
++            const double d = b[i] - a[i];
++            xx += gx * gx;
++            xy += gx * gy;
++            yy += gy * gy;
++            xt += gx * d;
++            yt += gy * d;
++        }
++    }
++    const double det = xx * yy - xy * xy;
++    const double n = static_cast<double>(w - 2) * (h - 2);
++    if (std::min(xx, yy) < 0.25 * n || det < 0.02 * xx * yy) {
++        return -1;
++    }
++    return static_cast<float>(8 * std::hypot((yy * xt - xy * yt) / det, (xx * yt - xy * xt) / det));
++}
++
+ float clippedShare(const uint8_t *y, size_t stride, int width, int height, int step)
+ {
+     uint64_t bright = 0, n = 0;
+diff --git a/src/plasmacamera/fusion.h b/src/plasmacamera/fusion.h
+index f11aaa0..0361f46 100644
+--- a/src/plasmacamera/fusion.h
++++ b/src/plasmacamera/fusion.h
+@@ -68,6 +68,17 @@ Frame fromRGB32(const uint8_t *rgb, size_t stride, int width, int height, int r,
+ /* Mean luma, on a grid */
+ float meanLuma(const uint8_t *y, size_t stride, int width, int height, int step = 1);
+ 
++/* Luma in cells of 8 x 8 pixels, to follow the movement of the phone */
++struct Thumbnail {
++    int width = 0;
++    int height = 0;
++    std::vector<float> y;
++};
++Thumbnail thumbnail(const uint8_t *y, size_t stride, int width, int height);
++
++/* How far the image moved between the two, in pixels; negative if there is nothing to follow */
++float movement(const Thumbnail &before, const Thumbnail &after);
++
+ /* Share of the image near white, on a grid */
+ float clippedShare(const uint8_t *y, size_t stride, int width, int height, int step = 1);
+ 
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 33b32fa..ae2760e 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -144,6 +144,19 @@ static int availableMemoryMB()
+     return 0;
+ }
+ 
++/*
++ * Night photos: from this share of the largest sensor gain on, exposures of up
++ * to kNightLongest ms that let the image move by kNightBlur pixels at most.
++ * kNightTotal ms in all in the dark, less when there is more light.
++ * No brighter than kNightMean, a night has to look like one.
++ */
++static constexpr float kNightGain = 0.35f;
++static constexpr float kNightLongest = 400;
++static constexpr float kNightBlur = 2.5f;
++static constexpr float kNightTotal = 3000;
++static constexpr float kNightMean = 80;
++static constexpr int kNightWait = 14;
++
+ static int burstLength(float mean)
+ {
+     return mean < 45 ? 15 : mean < 90 ? 8 : 4;
+@@ -250,6 +263,7 @@ void Worker::capture()
+     m_darkFrames = 0;
+     m_darkWait = 0;
+     m_darkMean = -1;
++    m_nightTime = 0;
+     m_captureTime.start();
+ 
+     if (m_state != State::Running) {
+@@ -262,6 +276,7 @@ void Worker::capture()
+     if (m_settings.flashAvailable() && (flash == 2 || (flash == 1 && m_viewMean < kFlashMean))) {
+         setLamp(true);
+     }
++    planNight();
+ 
+     // From the second stream: the viewfinder already has the exposure and the
+     // focus (a search in progress is waited for)
+@@ -442,9 +457,15 @@ void Worker::setControls(libcamera::Request *request)
+     // wait for before the images of the photo
+     const bool hold = m_hold && m_stillConfig && !getNativeFormats().contains(m_format)
+         && m_camera->controls().count(&libcamera::controls::AeEnable);
+-    if (m_dark || hold) {
++    const bool night = m_nightTime && m_mode == CaptureMode::StillImage;
++    if (m_dark || hold || night) {
+         request->controls().set(libcamera::controls::AeEnable, false);
+         request->controls().set(libcamera::controls::ExposureValue, m_dark ? -kDarkStops : 0.0f);
++        // Not on the viewfinder images around a photo from the second stream
++        if (!m_dark && m_nightTime && m_mode == CaptureMode::StillImage) {
++            request->controls().set(libcamera::controls::ExposureTime, m_nightTime);
++            request->controls().set(libcamera::controls::AnalogueGain, m_nightGain);
++        }
+     }
+ }
+ 
+@@ -461,7 +482,7 @@ void Worker::requestNextFrame()
+         // During a photo from the second stream: its images only, and no more
+         // than needed (4 are always useful, the length comes with the first)
+         const bool still = m_direct && m_stillAsked;
+-        if (still && !m_dark && m_stillQueued >= (m_burst ? (m_burstLength ? m_burstLength : 4) : 1)) {
++        if (still && !m_dark && m_stillQueued >= (m_burst ? (m_burstLength ? m_burstLength + m_nightSkipped : m_nightTime ? kNightWait + 1 : 4) : 1)) {
+             return;
+         }
+         QQueue<libcamera::Request *> &queue = still ? m_stillFree : m_freeQueue;
+@@ -512,6 +533,72 @@ void Worker::showFrame(const QVideoFrame &frame)
+     Q_EMIT viewFinderFrame(frame);
+ }
+ 
++float Worker::gainShare() const
++{
++    const auto info = m_camera->controls().find(&libcamera::controls::AnalogueGain);
++    return info == m_camera->controls().end() ? 0 : m_viewGain / info->second.max().get<float>();
++}
++
++void Worker::followMovement(libcamera::Request *request, const Image *view)
++{
++    m_viewGain = request->metadata().get(libcamera::controls::AnalogueGain).value_or(1.0f);
++    m_viewExposure = static_cast<float>(request->metadata().get(libcamera::controls::ExposureTime).value_or(0)) / 1000;
++    if (gainShare() < kNightGain) {
++        m_movement.clear();
++        m_thumbnail = {};
++        return;
++    }
++    const qint64 now = request->metadata().get(libcamera::controls::SensorTimestamp).value_or(0) / 1000000;
++    const qint64 passed = now - m_thumbnailTime;
++    if (passed >= 0 && passed < 180) {
++        return;
++    }
++    Fusion::Thumbnail next = Fusion::thumbnail(view->data(0).data(), m_converter.stride(), m_size.width(), m_size.height());
++    if (passed > 0 && passed < 600 && !m_thumbnail.y.empty()) {
++        const float moved = Fusion::movement(m_thumbnail, next);
++        // Nothing to follow: as if held by hand
++        m_movement.append(moved < 0 ? 0.02f : moved * 4096 / static_cast<float>(m_size.width()) / static_cast<float>(passed));
++        if (m_movement.size() > 4) {
++            m_movement.removeFirst();
++        }
++    }
++    m_thumbnail = std::move(next);
++    m_thumbnailTime = now;
++}
++
++void Worker::planNight()
++{
++    m_nightTime = 0;
++    m_nightSkipped = 0;
++    m_nightSeen = 0;
++    m_nightStamp = 0;
++    m_nightStops = 0;
++    if (qEnvironmentVariable("PLASMA_CAMERA_NIGHT") == QLatin1String("0") || !m_burst || m_lamp || gainShare() < kNightGain || m_viewExposure <= 0 || m_movement.isEmpty()
++        || !m_camera->controls().count(&libcamera::controls::ExposureTime)) {
++        return;
++    }
++    // Not the largest: at this gain, the noise alone moves the image
++    QList<float> sorted = m_movement;
++    std::sort(sorted.begin(), sorted.end());
++    const float speed = sorted.at(sorted.size() / 2);
++    // Brighter, unless the user wants it darker
++    const bool darker = m_settings.isSetExposureValue() && m_settings.getExposureValue() < 0;
++    const float light = darker ? 1 : std::clamp(std::pow(kNightMean / std::max(m_viewMean, 1.0f), 2.2f), 1.0f, 4.0f);
++    // Not longer than the lowest gain needs
++    const float time = std::min({kNightBlur / std::max(speed, 0.0001f), kNightLongest, m_viewExposure * m_viewGain * light});
++    if (time < 1.7f * m_viewExposure) {
++        qInfo() << "Night: the phone moves by" << speed * 1000 << "pixels a second, normal exposures";
++        return;
++    }
++    m_nightGain = std::max(m_viewExposure * m_viewGain * light / time, 1.0f);
++    m_nightStops = std::log2(light);
++    m_nightTime = static_cast<int>(time * 1000);
++    m_nightLength = std::clamp(static_cast<int>(std::lround(kNightTotal * gainShare() / time)), 4, 15);
++    qInfo() << "Night:" << m_nightLength << "images of" << time << "ms at gain" << m_nightGain << "instead of" << m_viewExposure << "ms at gain" << m_viewGain << ", moves by"
++            << speed * 1000 << "pixels a second";
++    Q_EMIT longExposure(static_cast<int>(static_cast<float>(m_nightLength + 1) * time) + 400);
++}
++
+ void Worker::askStillImages()
+ {
+     m_stillAsked = true;
+@@ -666,6 +753,7 @@ void Worker::processRequestDataAndEmit()
+         if (m_framesInFlight < kMaxFramesInFlight && request->buffers().count(m_stream)) {
+             const Image *view = m_mappedBuffers[request->buffers().at(m_stream)].get();
+             m_viewMean = Fusion::meanLuma(view->data(0).data(), m_converter.stride(), m_size.width(), m_size.height(), 32);
++            followMovement(request, view);
+             frame = nativeFrame(view);
+         }
+         recycleRequest(request);
+@@ -797,7 +885,23 @@ bool Worker::collectBurst()
+                                       : ((m_stillFrame > (m_hold ? 1 : kStillFrames + 1) && stable) || m_stillFrame >= kSettleFrames)
+                     && (!m_focusing || m_captureTime.elapsed() >= kFocusWaitMs);
+             m_viewMean = mean;
+-            if (m_direct || ready) {
++            if (m_nightTime) {
++                // Once the sensor takes the long images
++                const qint64 stamp = request->metadata().get(libcamera::controls::SensorTimestamp).value_or(0) / 1000;
++                if (m_nightStamp && stamp - m_nightStamp >= m_nightTime * 9LL / 10) {
++                    m_nightSeen++;
++                }
++                m_nightStamp = stamp;
++                if (m_nightSeen >= 1) {
++                    m_nightSkipped = m_stillFrame - 1;
++                    m_burstLength = m_high ? std::min(m_nightLength, kHighBurst) : m_nightLength;
++                } else if (m_stillFrame >= kNightWait) {
++                    qWarning() << "Night: no long exposure from the sensor";
++                    m_nightSkipped = m_stillFrame - 1;
++                    m_nightStops = 0;
++                    m_burstLength = m_high ? std::min(burstLength(mean), kHighBurst) : burstLength(mean);
++                }
++            } else if (m_direct || ready) {
+                 m_burstLength = m_high ? std::min(burstLength(mean), kHighBurst) : burstLength(mean);
+             }
+             m_burstMean = mean;
+@@ -821,6 +925,9 @@ bool Worker::collectBurst()
+             m_dark = true;
+         }
+     }
++    if (m_dark && m_nightTime && !m_darkWait) {
++        Q_EMIT longExposure(0); // the short images do not mind
++    }
+     if (m_dark) {
+         complete = m_darkFrames >= kDarkFrames || m_darkWait >= kDarkWait;
+     }
+@@ -854,7 +961,7 @@ void Worker::fuseBurst()
+ {
+     Fusion::Options options;
+     options.darkFrames = m_darkFrames;
+-    options.darkStops = kDarkStops;
++    options.darkStops = kDarkStops + m_nightStops;
+     options.plainGamma = getNativeFormats().contains(m_format); // software ISP
+     options.sharpener = [width = m_burstFrames[0].width, height = m_burstFrames[0].height](const uint8_t *nv12, uint8_t *luma) {
+         return Ipe::sharpen(nv12, luma, width, height);
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index 57bf4b1..6f5f251 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -59,6 +59,7 @@ Q_SIGNALS:
+     //		- it looks like slots with queued connection might work really nicely?
+     void viewFinderFrame(const QVideoFrame &frame); // connect to this to get new frames
+     void stillCaptureFrames(const QQueue<QImage> &frames); // connect to this to get captures
++    void longExposure(int milliseconds); // hold still for that long; 0: done
+     void imagesTaken(); // the camera is free again, the photo comes later
+     void captureFailed(); // no image will come for the capture
+ 
+@@ -214,6 +215,26 @@ private:
+     bool settled(float mean);
+     bool m_lamp = false;
+     float m_viewMean = 100; // of the last viewfinder image
++
++    /*
++     * Night: images exposed for much longer than those of the viewfinder, as
++     * long as the movement seen just before allows, at a lower gain.
++     */
++    void followMovement(libcamera::Request *request, const Image *view);
++    void planNight();
++    float gainShare() const; // of the largest sensor gain
++    float m_viewGain = 1; // sensor gain of the viewfinder
++    float m_viewExposure = 0; // ms
++    Fusion::Thumbnail m_thumbnail;
++    qint64 m_thumbnailTime = 0; // ms
++    QList<float> m_movement; // latest, full resolution pixels per ms
++    int m_nightTime = 0; // us, 0: a normal photo
++    float m_nightGain = 1;
++    float m_nightStops = 0; // brighter than the viewfinder
++    int m_nightLength = 0;
++    int m_nightSkipped = 0;
++    int m_nightSeen = 0;
++    qint64 m_nightStamp = 0;
+     int m_lampFrames = 0;
+     int m_lampStable = 0;
+ 
+diff --git a/src/resources.qrc b/src/resources.qrc
+index 9d2d5c9..e175ce6 100644
+--- a/src/resources.qrc
++++ b/src/resources.qrc
+@@ -17,6 +17,7 @@
+         <file alias="camera/PreviewArea.qml">contents/ui/camera/PreviewArea.qml</file>
+         <file alias="camera/TimerSelectStrip.qml">contents/ui/camera/TimerSelectStrip.qml</file>
+         <file alias="camera/Viewfinder.qml">contents/ui/camera/Viewfinder.qml</file>
++        <file alias="camera/ViewfinderHoldStillOverlay.qml">contents/ui/camera/ViewfinderHoldStillOverlay.qml</file>
+         <file alias="camera/ViewfinderTimerOverlay.qml">contents/ui/camera/ViewfinderTimerOverlay.qml</file>
+         <file alias="camera/ExposureSelectStrip.qml">contents/ui/camera/ExposureSelectStrip.qml</file>
+         <file alias="camera/ZoomSelectStrip.qml">contents/ui/camera/ZoomSelectStrip.qml</file>
+-- 
+2.43.0
+
