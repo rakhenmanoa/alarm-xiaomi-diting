@@ -51,3 +51,4 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0950** : le capteur principal relit son identifiant après un délai du bus I2C au démarrage (sinon, plus aucune caméra)
 - **0951** : deux canaux virtuels d'un capteur en même temps (image et pixels de phase du S5KHP1) : ce que deux nœuds vidéo partagent démarre avec le premier et s'arrête avec le dernier
 - **0952** : le BPS et l'IPE travaillent en même temps ; le pilote les faisait attendre l'un l'autre (44 i/s au lieu de 60 en 4096 × 2304 réduit en 1080p)
+- **0953** : encodeur vidéo matériel (H.264 et HEVC) : son tampon ARP va dans le contexte sécurisé « non-pixel » du SMMU, sans quoi le firmware se bloquait et le SoC redémarrait ; portage de [linux-perpetua PR 206](https://github.com/denialwm/linux-perpetua/pull/206) (Martin Farias), à essayer sur le diting
