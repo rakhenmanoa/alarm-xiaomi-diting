@@ -1036,3 +1036,19 @@ conteneur et l'EXIF (`heifwriter.cpp`). Sur cinq photos prises en JPEG 100, à Q
   deux fois, la seconde est jetée.
 - Les réglages de qualité doivent précéder le recadrage (`S_SELECTION`) : le pilote y calcule la taille des tampons codés.
 - L'encodeur ne marque pas ses images clés (`V4L2_BUF_FLAG_KEYFRAME` absent) : il faut lire le type des unités.
+
+## Ralentis (28 déc. 2026)
+
+1080p à 120 et 240 i/s avec la caméra principale (`plasma-camera-diting` 0030, libcamera 0047, noyau 0956 et 0957).
+
+- **Mode du capteur** : `CameraConfiguration::sensorConfig` avec une sortie de 1920 × 1080 choisit `mode6`, au lieu du
+  4096 × 2304 réduit par l'IPE. `mode7` (240 i/s) n'en diffère que par la trame, 1302 lignes au lieu de 2606 : le
+  pilote laisse VBLANK descendre jusque-là, et `FrameDurationLimits` fixe la cadence.
+- **BPS** : 3,7 ms par image à 480 MHz (265 i/s au mieux), pour 4,2 ms disponibles : 8 % des images perdues. À 600 MHz et
+  avec 12 tampons au lieu de 4 (50 ms d'avance au lieu de 17), aucune : 5 052 images en 21 s, écart maximal 4,7 ms.
+- **Boucles d'exposition et de mise au point** : elles comptent en images. Une image sur 2 ou sur 4 leur suffit ; sinon
+  l'objectif n'a que 20 ms pour se poser et la recherche ne trouve rien.
+- **Lumière** : la pose ne dépasse pas 8,3 ms à 120 i/s et 4,2 ms à 240, les vidéos sont donc sombres en intérieur, et une
+  lampe sur secteur peut y papilloter.
+- **Fichier** : images étirées à 30 i/s, 1,5 fois le débit d'une vidéo HD. L'encodeur compte son débit d'après les
+  dates des images, pas d'après la cadence annoncée. `mode8` (720p, 480 i/s) reste à essayer.

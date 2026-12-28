@@ -54,3 +54,5 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0953** : encodeur vidéo matériel (H.264 et HEVC) : son tampon ARP va dans le contexte sécurisé « non-pixel » du SMMU, sans quoi le firmware se bloquait et le SoC redémarrait ; portage de [linux-perpetua PR 206](https://github.com/denialwm/linux-perpetua/pull/206) (Martin Farias). Essayé sur le diting : 1080p à 458 i/s en H.264 et 578 en HEVC, 4K à 132 et 163 ; 320 × 240 refusé dans certains réglages. L'encodeur n'apparaît qu'avec `modprobe qcom_iris encoder=1`
 - **0954** : mode 8K du HP1 (7680 × 4320, 30 i/s)
 - **0955** : BPS à 600 MHz, tension comprise, pour les images de plus de 30 Mpx (8K : 29 ms par image à 480 MHz sans charge, trop avec)
+- **0956** : mode 1080p du HP1 jusqu'à 240 i/s (VBLANK plus court)
+- **0957** : BPS à 600 MHz aussi au-delà de 450 Mpx/s, cadence annoncée par `VIDIOC_S_PARM` (1080p à 240 i/s)

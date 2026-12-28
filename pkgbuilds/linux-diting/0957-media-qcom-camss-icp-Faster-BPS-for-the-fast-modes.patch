@@ -1,0 +1,138 @@
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 20:30:00 +0300
+Subject: [PATCH] media: qcom: camss-icp: Faster BPS for the fast modes
+
+A 1920x1080 image takes 3.7 ms at 480 MHz, and there are 4.2 ms at 240 fps: one
+image in twelve was lost. Take the frame duration with VIDIOC_S_PARM, and use
+the clock of the largest images above 450 Mpixel per second.
+---
+--- a/drivers/media/platform/qcom/camss/camss-bps.c
++++ b/drivers/media/platform/qcom/camss/camss-bps.c
+@@ -183,7 +183,9 @@
+ 	struct v4l2_pix_format cap;	/* CAPTURE queue: NV12 */
+ 	const struct bps_fmt *out_fmt;
+ 	u32 out_seq, cap_seq;
+-	bool boosted;
++	bool boosted, streaming;
++	struct v4l2_fract frame;	/* duration announced, 0/0: unknown */
++	struct mutex boost_lock;
+ 
+ 	struct work_struct work;
+ 
+@@ -756,6 +758,62 @@
+ 	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
+ }
+ 
++/*
++ * The largest images, or many of them: 1920x1080 takes 3.7 ms at the usual
++ * rate, for the 4.2 ms of 240 images per second.
++ */
++#define BPS_LARGE_IMAGE		30000000
++#define BPS_MANY_PIXELS		450000000	/* per second */
++
++static void bps_update_boost(struct bps_ctx *ctx)
++{
++	u64 pixels = (u64)ctx->out.width * ctx->out.height;
++	bool boost = false;
++
++	guard(mutex)(&ctx->boost_lock);
++	if (ctx->streaming) {
++		boost = pixels > BPS_LARGE_IMAGE;
++		if (ctx->frame.numerator)
++			boost |= div_u64(pixels * ctx->frame.denominator,
++					 ctx->frame.numerator) > BPS_MANY_PIXELS;
++	}
++	if (boost == ctx->boosted)
++		return;
++	icp_boost(ctx->bps->hfi, boost);
++	ctx->boosted = boost;
++}
++
++static int bps_g_parm(struct file *file, void *priv, struct v4l2_streamparm *p)
++{
++	struct bps_ctx *ctx = file_to_ctx(file);
++
++	if (p->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
++		return -EINVAL;
++
++	memset(&p->parm, 0, sizeof(p->parm));
++	p->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
++	p->parm.output.timeperframe = ctx->frame;
++	return 0;
++}
++
++/* Only for the clock: the images are processed as they come */
++static int bps_s_parm(struct file *file, void *priv, struct v4l2_streamparm *p)
++{
++	struct bps_ctx *ctx = file_to_ctx(file);
++	struct v4l2_fract frame = p->parm.output.timeperframe;
++
++	if (p->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
++		return -EINVAL;
++
++	if (!frame.numerator || !frame.denominator ||
++	    frame.denominator / frame.numerator > 1000)
++		frame = (struct v4l2_fract){ 0, 0 };
++	scoped_guard(mutex, &ctx->boost_lock)
++		ctx->frame = frame;
++	bps_update_boost(ctx);
++	return bps_g_parm(file, priv, p);
++}
++
+ static int bps_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	struct bps_ctx *ctx = vb2_get_drv_priv(q);
+@@ -766,10 +824,8 @@
+ 	}
+ 
+ 	ctx->out_seq = 0;
+-	if (!ctx->boosted && ctx->out.width * ctx->out.height > 30000000) {
+-		icp_boost(ctx->bps->hfi, true);
+-		ctx->boosted = true;
+-	}
++	ctx->streaming = true;
++	bps_update_boost(ctx);
+ 	return 0;
+ }
+ 
+@@ -791,9 +847,9 @@
+ 	/* a new format may follow: close the firmware session */
+ 	bps_fw_close(ctx);
+ 
+-	if (V4L2_TYPE_IS_OUTPUT(q->type) && ctx->boosted) {
+-		icp_boost(ctx->bps->hfi, false);
+-		ctx->boosted = false;
++	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
++		ctx->streaming = false;
++		bps_update_boost(ctx);
+ 	}
+ }
+ 
+@@ -1021,6 +1077,8 @@
+ 	.vidioc_s_fmt_vid_cap = bps_s_fmt_cap,
+ 
+ 	.vidioc_enum_framesizes = bps_enum_framesizes,
++	.vidioc_g_parm = bps_g_parm,
++	.vidioc_s_parm = bps_s_parm,
+ 
+ 	.vidioc_g_selection = bps_g_selection,
+ 	.vidioc_s_selection = bps_s_selection,
+@@ -1059,6 +1117,7 @@
+ 
+ 	ctx->bps = bps;
+ 	mutex_init(&ctx->params_lock);
++	mutex_init(&ctx->boost_lock);
+ 	INIT_WORK(&ctx->work, bps_work);
+ 
+ 	ctx->out.pixelformat = V4L2_PIX_FMT_SGBRG10P;
+--- a/drivers/media/platform/qcom/camss/camss-icp.c
++++ b/drivers/media/platform/qcom/camss/camss-icp.c
+@@ -528,7 +528,7 @@
+ 
+ static uint boost_bps_rate = 600000000;
+ module_param(boost_bps_rate, uint, 0644);
+-MODULE_PARM_DESC(boost_bps_rate, "Rate of the BPS for images above 30 Mpixel, in Hz (0: as the others)");
++MODULE_PARM_DESC(boost_bps_rate, "Rate of the BPS for the largest images or the fastest ones, in Hz (0: as the others)");
+ 
+ static struct clk *icp_clk(struct camss_icp *icp, const char *name)
+ {
