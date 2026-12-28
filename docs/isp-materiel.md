@@ -1021,3 +1021,18 @@ largeur du capteur ; la macro n'a pas de mode 16:9, l'ISP y découpe 1536 × 864
 L'encodeur du SoC refuse les images dont la largeur n'est pas un multiple de 128 (`session error 0x1000005` à
 1600, 1632 et 3264 de large, bon à 3200 et 3328) ; la hauteur est libre. L'ultra grand-angle (3264 × 1836) est donc
 enregistré sur ses 3200 × 1800 pixels du centre.
+
+## Photos HEIF (28 déc. 2026)
+
+`plasma-camera-diting` 0029, réglage « Photo format ». L'encodeur du SoC fait du HEVC 8 bits à qualité constante
+(`FRAME_RC_ENABLE` à 0, QP 14, 18 pour le 50 Mpx), pleine plage BT.601 comme le JPEG ; l'application écrit le
+conteneur et l'EXIF (`heifwriter.cpp`). Sur cinq photos prises en JPEG 100, à QP 14 : 1,0 à 4,4 Mo au lieu de 6,8 à
+15,2, PSNR 39 à 44 dB, entre un JPEG 90 et un JPEG 95 pour un peu moins que le poids du premier.
+
+- **Tuiles** d'environ 1024 × 1536 : libheif les décode en parallèle. 12 Mpx d'un seul bloc : 1,2 s à l'ouverture ;
+  en 4 × 2 : 0,45 s, même poids, pas d'écart mesurable aux jointures. Cela règle aussi les largeurs qui ne sont pas des
+  multiples de 128.
+- **GOP** : même à 1, le micrologiciel met une image prédite après chaque image clé. Chaque tuile est envoyée
+  deux fois, la seconde est jetée.
+- Les réglages de qualité doivent précéder le recadrage (`S_SELECTION`) : le pilote y calcule la taille des tampons codés.
+- L'encodeur ne marque pas ses images clés (`V4L2_BUF_FLAG_KEYFRAME` absent) : il faut lire le type des unités.
