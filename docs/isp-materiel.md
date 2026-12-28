@@ -1113,3 +1113,15 @@ optique : la vidéo prend 2944 × 1656 pixels des 3264 × 1836, et le reste suit
 - Marge : 160 pixels de chaque côté, environ 6° au centre. La distorsion de l'objectif n'est pas prise en compte : les bords peuvent
   onduler.
 - **Portraits** de nuit : poses limitées à 60 ms au lieu de 400.
+
+## Arrière-plan et démarrage de l'appli (28 déc. 2026)
+
+`plasma-camera-diting` 0035.
+
+- **Fenêtre cachée** (écran verrouillé, autre application) pendant 1,5 s : la caméra, le gyroscope et la stabilisation s'arrêtent.
+  Charge de l'appli : 110 % d'un cœur avant, 0 après. Au retour, première image en 0,2 à 0,55 s, avec le même zoom et le même mode.
+  Une vidéo, une photo ou le retardateur en cours vont jusqu'au bout avant l'arrêt.
+- **Démarrage** : la caméra part pendant la construction de l'interface, et OpenCV (une centaine de bibliothèques) n'est chargé
+  qu'au premier portrait, depuis `/usr/lib/plasma-camera/plasma-camera-portrait.so`. Du lancement à la première image : environ
+  1,3 s au lieu de 1,75 (essai dans un KWin caché, fichiers déjà en mémoire).
+- Reste : environ 0,25 s de construction de l'interface, avant que la fenêtre s'affiche.
