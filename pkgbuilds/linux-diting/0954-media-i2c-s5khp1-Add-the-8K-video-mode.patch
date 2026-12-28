@@ -1,0 +1,40 @@
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 17:05:00 +0300
+Subject: [PATCH] media: i2c: s5khp1: Add the 8K video mode
+
+7680x4320 at 30 fps, 2x2 binned, from the centre 15360x8640 of the array.
+---
+--- a/drivers/media/i2c/s5khp1.c
++++ b/drivers/media/i2c/s5khp1.c
+@@ -142,9 +142,9 @@
+ 	"vddd",		/* digital core */
+ };
+ 
+-#define S5KHP1_NUM_MODES		5
++#define S5KHP1_NUM_MODES		6
+ /* Modes set by size; the last one is set by its crop */
+-#define S5KHP1_NUM_SIZES		4
++#define S5KHP1_NUM_SIZES		5
+ 
+ struct s5khp1 {
+ 	struct device *dev;
+@@ -240,6 +240,19 @@
+ 		.table = "mode6",
+ 	},
+ 	{
++		/* 2x2 binned 16:9, 30 fps: 8K video */
++		.width = 7680,
++		.height = 4320,
++		.hts = 10032,
++		.vts = 4520,
++		.exposure = 4300,
++		.pixel_rate = 1360339200,
++		.again_max = S5KHP1_AGAIN_MAX,
++		.link_freq_index = 1,
++		.crop = { 512, 1824, 15360, 8640 },
++		.table = "mode9",
++	},
++	{
+ 		/*
+ 		 * 2x2 binned, centre half of the array, 30 fps: 2x zoom with
+ 		 * the size of the first mode, selected with the crop.
