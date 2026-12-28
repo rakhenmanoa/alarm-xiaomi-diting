@@ -5,7 +5,7 @@
 pkgname=plasma-camera-diting
 _tag=v26.08.2
 pkgver=26.08.2
-pkgrel=37
+pkgrel=38
 pkgdesc="Appareil photo de Plasma Mobile, aperçu réduit et photos en pleine résolution (Xiaomi diting)"
 arch=(aarch64)
 url="https://invent.kde.org/plasma-mobile/plasma-camera"
@@ -39,8 +39,9 @@ source=("plasma-camera::git+https://github.com/KDE/plasma-camera.git#tag=${_tag}
         0021-Viewfinder-and-50-MP-no-pink-rim-around-the-glints-d.patch
         0022-Night-photos-long-exposures-when-the-phone-is-still-.patch
         0023-Stabilisation-of-the-zoomed-viewfinder-diting.patch
+        0024-Optical-stabilisation-of-the-main-camera-diting.patch
         72-lampe-camera.rules)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd plasma-camera
@@ -76,6 +77,7 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0021-Viewfinder-and-50-MP-no-pink-rim-around-the-glints-d.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0022-Night-photos-long-exposures-when-the-phone-is-still-.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0023-Stabilisation-of-the-zoomed-viewfinder-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0024-Optical-stabilisation-of-the-main-camera-diting.patch"
 }
 
 build() {

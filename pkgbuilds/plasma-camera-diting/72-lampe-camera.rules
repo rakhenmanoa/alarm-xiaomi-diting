@@ -1,2 +1,4 @@
 # lampe du téléphone : le flash de plasma-camera la commande sans être root (groupe video)
 ACTION!="remove", SUBSYSTEM=="leds", KERNEL=="white:flash", RUN+="/usr/bin/chgrp video /sys%p/brightness", RUN+="/usr/bin/chmod g+w /sys%p/brightness"
+# mémoire du module caméra principal : plasma-camera y lit les réglages d'usine de la stabilisation optique
+ACTION!="remove", SUBSYSTEM=="i2c", DRIVER=="at24", ATTR{name}=="p24c128f", RUN+="/usr/bin/chgrp video /sys%p/eeprom", RUN+="/usr/bin/chmod g+r /sys%p/eeprom"

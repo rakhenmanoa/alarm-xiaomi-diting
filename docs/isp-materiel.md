@@ -613,7 +613,7 @@ Plus de réveil ni de variable à la main :
 
 ### OIS de la caméra principale : recherche sur le bus caméra (28 nov. 2026)
 
-**Conclusion corrigée le 28 déc. 2026 : l'OIS n'est pas autonome, voir la fin du document.**
+**Conclusion corrigée le 28 déc. 2026 : l'OIS est piloté par le processeur de capteurs, voir la fin du document.**
 
 Recherche complète, sans rien trouver à piloter :
 - module CamX `diting_semco_s5khp1_wide` : section OIS (`diting_ois`) entièrement vide,
@@ -963,19 +963,22 @@ Patch `0023` de plasma-camera (`gyroscope.cpp`, `stabilizer.cpp`). `PLASMA_CAMER
 - **Limites** : rien sans marge (1x, et 2x exactement où le capteur lit juste la partie affichée) ;
   caméra principale seulement ; les photos restent centrées.
 
-## OIS par le processeur de capteurs : piste (28 décembre 2026)
+## OIS par le processeur de capteurs (28 décembre 2026)
 
-Pas encore vérifié sur le téléphone. Lu dans `camera.qcom.so` (`OIS::Create`, `NCSIntfQSEE::SendConfigRequest`,
-`NCSIntfQSEE::ConfigureOisMgrMode`) :
+**Fonctionne.** L'OIS de la caméra principale est piloté par le SLPI (capteur virtuel `ois_manager`, vendeur
+« Xiaomi »), qui attend qu'un client le démarre : d'où l'absence de noeud OIS dans le dtbo, la section
+`diting_ois` vide et le silence du bus CCI. Format lu dans `camera.qcom.so` et `libsnsapi.so`.
 
-- CamX pilote l'OIS par le SLPI, avec un capteur virtuel `ois_manager` (type interne 0x11) : cela
-  expliquerait l'absence de noeud OIS dans le dtbo, la section `diting_ois` vide et le silence du bus CCI.
-- Même transport que le gyroscope (QRTR, service 400). Demande de configuration : message 525 (0x20d),
-  `sns_ois_config` = mode, xgain, ygain, xdelay, ydelay, xoffset, yoffset, sans regroupement. Changement
-  de mode : message 526 (0x20e), `sns_set_ois_mode` = mode, position (x << 16 | y), drift.
-  Au démarrage, mode 0 (« enable ») ou 5 (« centering »).
-- Gains et retards : EEPROM du module, `oisGainXOffset` 0x1a46, `oisDelayXOffset` 0x1a48,
-  `oisGainYOffset` 0x1a66, `oisDelayYOffset` 0x1a68, remplis en usine sur ce téléphone.
-  Décalage du gyroscope : `/mnt/vendor/persist/sensors/gyro_caldata.txt`.
-- Reste à faire : vérifier que le firmware `slpi.mbn` connaît `ois_manager`, et lire les numéros de
-  champs des deux messages dans `libsnsapi.so`.
+- Même transport que le gyroscope (QRTR, service 400). Démarrage : message 525, `sns_set_ois_mode`, sept
+  int32 : 1 xgain, 2 ygain, 3 xdelay, 4 ydelay, 5 xoffset, 6 yoffset, 7 mode. Arrêt : message 10.
+  Message 526, `sns_ois_config` (non essayé) : 1 mode, 2 position (x << 16 | y), 3 drift.
+- Modes essayés : 0 stabilise, 1 et 5 gardent l'objectif au centre, 2 à 4 variantes (4 revient plus vite).
+- Gains et retards : EEPROM du module, octets de poids fort d'abord, gain sur 16 bits puis retard sur 8 :
+  X en 0x1a46, Y en 0x1a66. Décalage en rad/s x 1e6, ajouté à x et retranché de y dans la mesure rendue.
+- Mesures : message 1024, 1000 par seconde, six flottants : rotation x et y (degrés/s), position demandée
+  x et y, position de l'objectif x et y (centre 2128, 1984).
+- **Mesure en main** (HP1, 1280 x 720, 6 s sans puis 9 s avec) : mouvement de l'image 0,34 px par image sans,
+  0,075 avec ; image / gyroscope de 1,0 à 1,2 sans, 0,03 à 0,12 entre 1 et 6 Hz avec (0,33 au pire, x, 6 à 12 Hz).
+- `plasma-camera-diting` 0024 le démarre avec la caméra principale (aperçu et photos) et apprend le décalage
+  quand le téléphone est posé. `PLASMA_CAMERA_OIS=0` le coupe ; le viseur zoomé est alors stabilisé par
+  l'image (0023), les deux ne s'ajoutent pas.

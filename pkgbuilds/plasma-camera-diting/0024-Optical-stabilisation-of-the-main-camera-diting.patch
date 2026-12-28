@@ -1,0 +1,1108 @@
+From ee79a5b136f236856c9ff696af590f74cd6f57b4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 10:45:07 +0300
+Subject: [PATCH] Optical stabilisation of the main camera (diting)
+
+The sensor processor drives the lens; it only waits for a client that turns
+it on. While it runs, the viewfinder is not moved as well.
+---
+ src/CMakeLists.txt                     |   2 +
+ src/plasmacamera/gyroscope.cpp         | 346 ++-----------------------
+ src/plasmacamera/gyroscope.h           |  11 +-
+ src/plasmacamera/opticalstabilizer.cpp | 145 +++++++++++
+ src/plasmacamera/opticalstabilizer.h   |  39 +++
+ src/plasmacamera/sensorhub.cpp         | 336 ++++++++++++++++++++++++
+ src/plasmacamera/sensorhub.h           |  37 +++
+ src/plasmacamera/worker.cpp            |  10 +-
+ src/plasmacamera/worker.h              |   2 +
+ 9 files changed, 590 insertions(+), 338 deletions(-)
+ create mode 100644 src/plasmacamera/opticalstabilizer.cpp
+ create mode 100644 src/plasmacamera/opticalstabilizer.h
+ create mode 100644 src/plasmacamera/sensorhub.cpp
+ create mode 100644 src/plasmacamera/sensorhub.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 72421f3..2c10151 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -13,7 +13,9 @@ set(plasma-camera_SRCS
+     plasmacamera/gyroscope.cpp
+     plasmacamera/ipe.cpp
+     plasmacamera/image.cpp
++    plasmacamera/opticalstabilizer.cpp
+     plasmacamera/path.cpp
++    plasmacamera/sensorhub.cpp
+     plasmacamera/settings.cpp
+     plasmacamera/stabilizer.cpp
+     plasmacamera/worker.cpp
+diff --git a/src/plasmacamera/gyroscope.cpp b/src/plasmacamera/gyroscope.cpp
+index d3572e7..dfa7634 100644
+--- a/src/plasmacamera/gyroscope.cpp
++++ b/src/plasmacamera/gyroscope.cpp
+@@ -3,29 +3,12 @@
+ 
+ #include "gyroscope.h"
+ 
+-#include <QDebug>
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
+ #include <ctime>
+-#include <initializer_list>
+ 
+-#ifdef __linux__
+-#include <linux/qrtr.h>
+-#include <poll.h>
+-#include <sys/socket.h>
+-#include <unistd.h>
+-#endif
+-
+-/*
+- * Protocol: QMI service 400 of the sensor processor, whose messages hold
+- * protobufs (those of libssc: data/ssc-common.proto). Only what the gyroscope
+- * needs is here.
+- */
+-static constexpr uint32_t kSensorService = 400;
+-static constexpr uint16_t kControl = 0x20; // QMI message
+-static constexpr uint64_t kLookupUid = 0xababababababababULL;
+-static constexpr uint32_t kLookup = 512, kFound = 768, kStream = 513, kStop = 10, kMeasure = 1025;
++static constexpr uint32_t kStream = 513;
+ static constexpr float kRate = 416; // Hz
+ static constexpr size_t kSamples = 512; // more than a second
+ static constexpr double kTicksPerSecond = 19200000; // system counter, also that of the sensor processor
+@@ -35,303 +18,15 @@ static constexpr float kStill = 0.02f; // rad/s, between the extremes of half a
+ static constexpr int kStillCount = 208;
+ static constexpr int64_t kAhead = 12000000; // ns: how far the latest measurement can be prolonged
+ 
+-#if defined(__linux__) && defined(__aarch64__)
+-
+-namespace
+-{
+-
+-using Bytes = std::vector<uint8_t>;
+-
+-uint64_t counter()
++static uint64_t counter()
+ {
++#ifdef __aarch64__
+     uint64_t value;
+     asm volatile("isb; mrs %0, cntvct_el0" : "=r"(value));
+     return value;
+-}
+-
+-void append(Bytes &out, const void *data, size_t size)
+-{
+-    const uint8_t *bytes = static_cast<const uint8_t *>(data);
+-    out.insert(out.end(), bytes, bytes + size);
+-}
+-
+-template<typename T>
+-void appendValue(Bytes &out, T value)
+-{
+-    append(out, &value, sizeof(value));
+-}
+-
+-/* Protobuf fields; the numbers and the lengths here are under 128 */
+-void fixed64(Bytes &out, int field, uint64_t value)
+-{
+-    out.push_back(static_cast<uint8_t>(field << 3 | 1));
+-    appendValue(out, value);
+-}
+-
+-void fixed32(Bytes &out, int field, uint32_t value)
+-{
+-    out.push_back(static_cast<uint8_t>(field << 3 | 5));
+-    appendValue(out, value);
+-}
+-
+-void small(Bytes &out, int field, uint8_t value)
+-{
+-    out.push_back(static_cast<uint8_t>(field << 3));
+-    out.push_back(value);
+-}
+-
+-void bytes(Bytes &out, int field, const Bytes &value)
+-{
+-    out.push_back(static_cast<uint8_t>(field << 3 | 2));
+-    out.push_back(static_cast<uint8_t>(value.size()));
+-    append(out, value.data(), value.size());
+-}
+-
+-struct Field {
+-    int number = 0;
+-    uint64_t value = 0;
+-    const uint8_t *data = nullptr; // of a length delimited field
+-    size_t size = 0;
+-};
+-
+-/* Reads the fields of a message one after the other */
+-struct Reader {
+-    const uint8_t *at, *end;
+-
+-    bool varint(uint64_t &value)
+-    {
+-        value = 0;
+-        for (int shift = 0; at < end && shift < 64; shift += 7) {
+-            const uint8_t byte = *at++;
+-            value |= static_cast<uint64_t>(byte & 127) << shift;
+-            if (!(byte & 128)) {
+-                return true;
+-            }
+-        }
+-        return false;
+-    }
+-
+-    bool next(Field &field)
+-    {
+-        uint64_t key;
+-        if (at == nullptr || !varint(key)) {
+-            return false;
+-        }
+-        field = {};
+-        field.number = static_cast<int>(key >> 3);
+-        const size_t left = static_cast<size_t>(end - at);
+-        switch (key & 7) {
+-        case 0:
+-            return varint(field.value);
+-        case 1:
+-        case 5: {
+-            const size_t size = (key & 7) == 1 ? 8 : 4;
+-            if (left < size) {
+-                return false;
+-            }
+-            memcpy(&field.value, at, size);
+-            at += size;
+-            return true;
+-        }
+-        case 2: {
+-            uint64_t size;
+-            if (!varint(size) || size > static_cast<uint64_t>(end - at)) {
+-                return false;
+-            }
+-            field.data = at;
+-            field.size = size;
+-            at += size;
+-            return true;
+-        }
+-        default:
+-            return false;
+-        }
+-    }
+-};
+-
+-Reader reader(const Field &field)
+-{
+-    return {field.data, field.data + field.size};
+-}
+-
+-struct Uid {
+-    uint64_t low = 0, high = 0;
+-    bool operator==(const Uid &) const = default;
+-};
+-
+-Uid readUid(const Field &field)
+-{
+-    Uid uid;
+-    Field part;
+-    for (Reader parts = reader(field); parts.next(part);) {
+-        (part.number == 1 ? uid.low : uid.high) = part.value;
+-    }
+-    return uid;
+-}
+-
+-/* A request to a sensor, for the application processor */
+-Bytes message(uint16_t transaction, const Uid &sensor, uint32_t id, const Bytes &content)
+-{
+-    Bytes uid, config, body, request;
+-    fixed64(uid, 1, sensor.low);
+-    fixed64(uid, 2, sensor.high);
+-    small(config, 1, 1);
+-    small(config, 2, 0);
+-    if (!content.empty()) {
+-        bytes(body, 2, content);
+-    }
+-    bytes(request, 1, uid);
+-    fixed32(request, 2, id);
+-    bytes(request, 3, config);
+-    bytes(request, 4, body);
+-
+-    const auto size = static_cast<uint16_t>(request.size());
+-    Bytes out;
+-    out.push_back(0);
+-    appendValue(out, transaction);
+-    appendValue(out, kControl);
+-    appendValue(out, static_cast<uint16_t>(3 + 2 + size + 4));
+-    out.push_back(1);
+-    appendValue(out, static_cast<uint16_t>(2 + size));
+-    appendValue(out, size);
+-    append(out, request.data(), size);
+-    out.push_back(0x10); // large reports
+-    appendValue(out, static_cast<uint16_t>(1));
+-    out.push_back(1);
+-    return out;
+-}
+-
+-}
+-
+-void Gyroscope::run()
+-{
+-    const int fd = socket(AF_QIPCRTR, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+-    if (fd < 0) {
+-        qInfo() << "Gyroscope: no QRTR";
+-        return;
+-    }
+-    sockaddr_qrtr control{}, service{};
+-    socklen_t length = sizeof(control);
+-    getsockname(fd, reinterpret_cast<sockaddr *>(&control), &length);
+-    control.sq_port = QRTR_PORT_CTRL;
+-    qrtr_ctrl_pkt lookup{};
+-    lookup.cmd = QRTR_TYPE_NEW_LOOKUP;
+-    lookup.server.service = kSensorService;
+-    if (sendto(fd, &lookup, sizeof(lookup), 0, reinterpret_cast<sockaddr *>(&control), sizeof(control)) < 0) {
+-        qInfo() << "Gyroscope: no QRTR name server";
+-        close(fd);
+-        return;
+-    }
+-
+-    uint16_t transaction = 0;
+-    const auto ask = [&](const Uid &sensor, uint32_t id, const Bytes &content) {
+-        const Bytes out = message(++transaction, sensor, id, content);
+-        sendto(fd, out.data(), out.size(), 0, reinterpret_cast<sockaddr *>(&service), sizeof(service));
+-    };
+-
+-    Uid sensor;
+-    bool found = false, asked = false;
+-    Bytes buffer(65536);
+-    while (m_running) {
+-        pollfd wait{fd, POLLIN, 0};
+-        if (poll(&wait, 1, 20) <= 0) {
+-            continue;
+-        }
+-        sockaddr_qrtr from{};
+-        length = sizeof(from);
+-        const ssize_t size = recvfrom(fd, buffer.data(), buffer.size(), 0, reinterpret_cast<sockaddr *>(&from), &length);
+-        if (size <= 0) {
+-            continue;
+-        }
+-        if (from.sq_port == QRTR_PORT_CTRL) {
+-            qrtr_ctrl_pkt packet{};
+-            memcpy(&packet, buffer.data(), std::min(sizeof(packet), static_cast<size_t>(size)));
+-            if (packet.cmd == QRTR_TYPE_NEW_SERVER && packet.server.service == kSensorService && !asked) {
+-                asked = true;
+-                service.sq_family = AF_QIPCRTR;
+-                service.sq_node = packet.server.node;
+-                service.sq_port = packet.server.port;
+-                Bytes type;
+-                bytes(type, 1, {'g', 'y', 'r', 'o'});
+-                ask({kLookupUid, kLookupUid}, kLookup, type);
+-            }
+-            continue;
+-        }
+-        // Indications, whose value of type 2 holds the reports
+-        if (from.sq_node != service.sq_node || from.sq_port != service.sq_port || size < 7 || buffer[0] != 4) {
+-            continue;
+-        }
+-        const uint8_t *at = buffer.data() + 7, *end = buffer.data() + size;
+-        while (end - at >= 3) {
+-            const uint8_t type = at[0];
+-            const size_t valueSize = at[1] | at[2] << 8;
+-            at += 3;
+-            if (static_cast<size_t>(end - at) < valueSize) {
+-                break;
+-            }
+-            if (type == 2 && valueSize > 2) {
+-                Uid origin;
+-                Field field, part;
+-                for (Reader report{at + 2, at + valueSize}; report.next(field);) {
+-                    if (field.number == 1) {
+-                        origin = readUid(field);
+-                        continue;
+-                    }
+-                    if (field.number != 2) {
+-                        continue;
+-                    }
+-                    uint64_t id = 0, ticks = 0;
+-                    Field content;
+-                    for (Reader parts = reader(field); parts.next(part);) {
+-                        if (part.number == 1) {
+-                            id = part.value;
+-                        } else if (part.number == 2) {
+-                            ticks = part.value;
+-                        } else if (part.number == 3) {
+-                            content = part;
+-                        }
+-                    }
+-                    if (id == kFound && origin.low == kLookupUid && !found) {
+-                        for (Reader parts = reader(content); parts.next(part);) {
+-                            if (part.number == 2 && !found) {
+-                                found = true;
+-                                sensor = readUid(part);
+-                                uint32_t rate;
+-                                memcpy(&rate, &kRate, sizeof(rate));
+-                                Bytes config;
+-                                fixed32(config, 1, rate);
+-                                ask(sensor, kStream, config);
+-                                qInfo() << "Gyroscope: started";
+-                            }
+-                        }
+-                    } else if (id == kMeasure && origin == sensor) {
+-                        float rate[3];
+-                        int count = 0;
+-                        for (Reader parts = reader(content); parts.next(part);) {
+-                            if (part.number != 1) {
+-                                continue;
+-                            }
+-                            if (part.data) { // packed
+-                                for (size_t i = 0; i + 4 <= part.size && count < 3; i += 4) {
+-                                    memcpy(&rate[count++], part.data + i, 4);
+-                                }
+-                            } else if (count < 3) {
+-                                memcpy(&rate[count++], &part.value, 4);
+-                            }
+-                        }
+-                        if (count == 3) {
+-                            add(ticks, rate);
+-                        }
+-                    }
+-                }
+-            }
+-            at += valueSize;
+-        }
+-    }
+-    if (found) {
+-        ask(sensor, kStop, {});
+-    }
+-    close(fd);
++#else
++    return 0;
++#endif
+ }
+ 
+ void Gyroscope::add(uint64_t ticks, const float *raw)
+@@ -388,18 +83,6 @@ void Gyroscope::add(uint64_t ticks, const float *raw)
+     }
+ }
+ 
+-#else
+-
+-void Gyroscope::run()
+-{
+-}
+-
+-void Gyroscope::add(uint64_t, const float *)
+-{
+-}
+-
+-#endif
+-
+ Gyroscope::~Gyroscope()
+ {
+     stop();
+@@ -407,20 +90,21 @@ Gyroscope::~Gyroscope()
+ 
+ void Gyroscope::start()
+ {
+-    if (m_running) {
++    if (m_sensor) {
+         return;
+     }
+-    m_running = true;
+-    m_thread = std::thread(&Gyroscope::run, this);
++    SensorHub::Bytes config(5, 1 << 3 | 5); // field 1: the rate
++    memcpy(&config[1], &kRate, sizeof(kRate));
++    m_sensor = std::make_unique<SensorHub>("gyro", kStream, config, [this](uint64_t ticks, const std::vector<float> &values) {
++        if (values.size() >= 3) {
++            add(ticks, values.data());
++        }
++    });
+ }
+ 
+ void Gyroscope::stop()
+ {
+-    if (!m_running) {
+-        return;
+-    }
+-    m_running = false;
+-    m_thread.join();
++    m_sensor.reset();
+     const std::lock_guard lock(m_mutex);
+     m_samples.clear();
+     m_next = 0;
+diff --git a/src/plasmacamera/gyroscope.h b/src/plasmacamera/gyroscope.h
+index 93b487d..bae2ce6 100644
+--- a/src/plasmacamera/gyroscope.h
++++ b/src/plasmacamera/gyroscope.h
+@@ -10,11 +10,12 @@
+ 
+ #pragma once
+ 
++#include "sensorhub.h"
++
+ #include <array>
+-#include <atomic>
+ #include <cstdint>
++#include <memory>
+ #include <mutex>
+-#include <thread>
+ #include <vector>
+ 
+ class Gyroscope
+@@ -39,12 +40,8 @@ private:
+         Angles angles;
+     };
+ 
+-    void run();
+     void add(uint64_t ticks, const float *rate);
+ 
+-    std::thread m_thread;
+-    std::atomic<bool> m_running = false;
+-
+     mutable std::mutex m_mutex;
+     std::vector<Sample> m_samples; // ring
+     size_t m_next = 0;
+@@ -54,4 +51,6 @@ private:
+     std::array<float, 3> m_offset{};
+     std::array<float, 3> m_low{}, m_high{}, m_sum{};
+     int m_count = 0;
++
++    std::unique_ptr<SensorHub> m_sensor; // last: uses the others
+ };
+diff --git a/src/plasmacamera/opticalstabilizer.cpp b/src/plasmacamera/opticalstabilizer.cpp
+new file mode 100644
+index 0000000..2a208fd
+--- /dev/null
++++ b/src/plasmacamera/opticalstabilizer.cpp
+@@ -0,0 +1,145 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "opticalstabilizer.h"
++
++#include <QDebug>
++#include <QDir>
++#include <QFile>
++#include <QSettings>
++#include <QtEnvironmentVariables>
++#include <algorithm>
++#include <cmath>
++
++static constexpr uint32_t kSetMode = 525;
++static constexpr int kEnabled = 0; // 1 and 5: centred
++/* Calibration in the memory of the module: gain (16 bits, big endian) then delay */
++static constexpr int kCalibrationX = 0x1a46, kCalibrationY = 0x1a66;
++static constexpr int kStillCount = 1000; // measurements in a second
++static constexpr float kStill = 0.8f; // degrees/s, between the extremes (0.6 at rest)
++static constexpr double kMicroRadians = M_PI / 180 * 1e6;
++static constexpr int kOffsetMost = 50000;
++
++struct Calibration {
++    int gain = 11000, delay = 12; // close to those of the modules, if they cannot be read
++};
++
++static std::array<Calibration, 2> readCalibration()
++{
++    std::array<Calibration, 2> result;
++    const QDir devices(QStringLiteral("/sys/bus/i2c/devices"));
++    for (const QString &name : devices.entryList({QStringLiteral("*-0051")})) {
++        QFile file(devices.filePath(name) + QStringLiteral("/eeprom"));
++        if (!file.open(QIODevice::ReadOnly | QIODevice::Unbuffered)) {
++            continue;
++        }
++        const int places[] = {kCalibrationX, kCalibrationY};
++        std::array<Calibration, 2> read;
++        bool right = true;
++        for (int i = 0; i < 2; i++) {
++            const QByteArray data = file.seek(places[i]) ? file.read(3) : QByteArray();
++            right &= data.size() == 3;
++            if (right) {
++                read[i].gain = static_cast<uint8_t>(data[0]) << 8 | static_cast<uint8_t>(data[1]);
++                read[i].delay = static_cast<signed char>(data[2]);
++                right = read[i].gain > 5000 && read[i].gain < 20000 && std::abs(read[i].delay) < 60;
++            }
++        }
++        if (right) {
++            return read;
++        }
++    }
++    qInfo() << "Optical stabilisation: no calibration of the module, typical values";
++    return result;
++}
++
++static QSettings settings()
++{
++    return QSettings(QStringLiteral("plasma-camera"), QStringLiteral("stabilisation"));
++}
++
++/* int32 field of a protobuf */
++static void append(SensorHub::Bytes &out, int field, int value)
++{
++    out.push_back(static_cast<uint8_t>(field << 3));
++    auto bits = static_cast<uint64_t>(static_cast<int64_t>(value));
++    for (; bits > 127; bits >>= 7) {
++        out.push_back(static_cast<uint8_t>(bits | 128));
++    }
++    out.push_back(static_cast<uint8_t>(bits));
++}
++
++OpticalStabilizer::~OpticalStabilizer()
++{
++    stop();
++}
++
++void OpticalStabilizer::start()
++{
++    if (m_sensor || qEnvironmentVariable("PLASMA_CAMERA_OIS") == QLatin1String("0")) {
++        return;
++    }
++    const std::array<Calibration, 2> calibration = readCalibration();
++    {
++        const QSettings saved = settings();
++        m_offset = {std::clamp(saved.value(QStringLiteral("offsetX"), 0).toInt(), -kOffsetMost, kOffsetMost),
++                    std::clamp(saved.value(QStringLiteral("offsetY"), 0).toInt(), -kOffsetMost, kOffsetMost)};
++    }
++    m_count = 0;
++    m_learnt = false;
++    const int values[] = {calibration[0].gain, calibration[1].gain, calibration[0].delay, calibration[1].delay, m_offset[0], m_offset[1], kEnabled};
++    SensorHub::Bytes config;
++    for (int i = 0; i < 7; i++) {
++        append(config, i + 1, values[i]);
++    }
++    qInfo("Optical stabilisation: gains %d %d, delays %d %d, offsets %d %d", values[0], values[1], values[2], values[3], values[4], values[5]);
++    m_sensor = std::make_unique<SensorHub>("ois_manager", kSetMode, config, [this](uint64_t, const std::vector<float> &values) {
++        measure(values);
++    });
++}
++
++void OpticalStabilizer::stop()
++{
++    m_sensor.reset();
++    m_active = false;
++}
++
++/* Rotation (x, y, degrees/s), position asked, position of the lens; repeated */
++void OpticalStabilizer::measure(const std::vector<float> &values)
++{
++    if (values.size() < 6) {
++        return;
++    }
++    m_active = true;
++    if (m_learnt) {
++        return;
++    }
++    for (size_t k = 0; k + 6 <= values.size(); k += 6) {
++        bool still = true;
++        for (int i = 0; i < 2; i++) {
++            const float value = values[k + i];
++            m_low[i] = m_count ? std::min(m_low[i], value) : value;
++            m_high[i] = m_count ? std::max(m_high[i], value) : value;
++            m_sum[i] = (m_count ? m_sum[i] : 0) + value;
++            still &= m_high[i] - m_low[i] < kStill;
++        }
++        if (++m_count < kStillCount) {
++            continue;
++        }
++        m_count = 0;
++        if (!still) {
++            continue;
++        }
++        // What was given to it is added to x, and taken from y
++        const std::array<int, 2> offset = {m_offset[0] - static_cast<int>(m_sum[0] / kStillCount * kMicroRadians),
++                                           m_offset[1] + static_cast<int>(m_sum[1] / kStillCount * kMicroRadians)};
++        m_learnt = true;
++        if (std::max(std::abs(offset[0] - m_offset[0]), std::abs(offset[1] - m_offset[1])) > 300) {
++            QSettings saved = settings();
++            saved.setValue(QStringLiteral("offsetX"), offset[0]);
++            saved.setValue(QStringLiteral("offsetY"), offset[1]);
++            qInfo("Optical stabilisation: offsets %d %d for the next time", offset[0], offset[1]);
++        }
++        return;
++    }
++}
+diff --git a/src/plasmacamera/opticalstabilizer.h b/src/plasmacamera/opticalstabilizer.h
+new file mode 100644
+index 0000000..41f6cb4
+--- /dev/null
++++ b/src/plasmacamera/opticalstabilizer.h
+@@ -0,0 +1,39 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++/*
++ * Optical stabilisation of the main camera of the Xiaomi phones whose sensor
++ * processor drives it ("ois_manager", diting): it runs while asked for, with
++ * the gains measured in factory for this module. PLASMA_CAMERA_OIS=0 disables.
++ */
++
++#pragma once
++
++#include "sensorhub.h"
++
++#include <array>
++#include <atomic>
++#include <memory>
++
++class OpticalStabilizer
++{
++public:
++    ~OpticalStabilizer();
++
++    void start(); // does nothing when it runs
++    void stop(); // the lens is released
++    bool active() const { return m_active; }
++
++private:
++    void measure(const std::vector<float> &values);
++
++    std::atomic<bool> m_active = false; // the lens follows
++
++    // Offset of its gyroscope, learnt when the phone is still, for the next time
++    std::array<int, 2> m_offset{}; // rad/s x 1e6
++    std::array<float, 2> m_low{}, m_high{}, m_sum{};
++    int m_count = 0;
++    bool m_learnt = false;
++
++    std::unique_ptr<SensorHub> m_sensor; // last: uses the others
++};
+diff --git a/src/plasmacamera/sensorhub.cpp b/src/plasmacamera/sensorhub.cpp
+new file mode 100644
+index 0000000..b1276e2
+--- /dev/null
++++ b/src/plasmacamera/sensorhub.cpp
+@@ -0,0 +1,336 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "sensorhub.h"
++
++#include <QDebug>
++#include <algorithm>
++#include <cstring>
++
++#ifdef __linux__
++#include <linux/qrtr.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#endif
++
++/*
++ * Protocol: QMI service 400 of the sensor processor, whose messages hold
++ * protobufs (those of libssc: data/ssc-common.proto). Only what is needed for
++ * one sensor at a time is here.
++ */
++static constexpr uint32_t kSensorService = 400;
++static constexpr uint16_t kControl = 0x20; // QMI message
++static constexpr uint64_t kLookupUid = 0xababababababababULL;
++static constexpr uint32_t kLookup = 512, kFound = 768, kStop = 10, kMeasure = 1025, kOisMeasure = 1024;
++
++SensorHub::SensorHub(std::string type, uint32_t request, Bytes config, Measure measure)
++    : m_type(std::move(type))
++    , m_request(request)
++    , m_config(std::move(config))
++    , m_measure(std::move(measure))
++    , m_thread(&SensorHub::run, this)
++{
++}
++
++SensorHub::~SensorHub()
++{
++    m_running = false;
++    m_thread.join();
++}
++
++#if defined(__linux__) && defined(__aarch64__)
++
++namespace
++{
++
++using Bytes = SensorHub::Bytes;
++
++void append(Bytes &out, const void *data, size_t size)
++{
++    const uint8_t *bytes = static_cast<const uint8_t *>(data);
++    out.insert(out.end(), bytes, bytes + size);
++}
++
++template<typename T>
++void appendValue(Bytes &out, T value)
++{
++    append(out, &value, sizeof(value));
++}
++
++/* Protobuf fields; the numbers and the lengths here are under 128 */
++void fixed64(Bytes &out, int field, uint64_t value)
++{
++    out.push_back(static_cast<uint8_t>(field << 3 | 1));
++    appendValue(out, value);
++}
++
++void fixed32(Bytes &out, int field, uint32_t value)
++{
++    out.push_back(static_cast<uint8_t>(field << 3 | 5));
++    appendValue(out, value);
++}
++
++void small(Bytes &out, int field, uint8_t value)
++{
++    out.push_back(static_cast<uint8_t>(field << 3));
++    out.push_back(value);
++}
++
++void bytes(Bytes &out, int field, const Bytes &value)
++{
++    out.push_back(static_cast<uint8_t>(field << 3 | 2));
++    out.push_back(static_cast<uint8_t>(value.size()));
++    append(out, value.data(), value.size());
++}
++
++struct Field {
++    int number = 0;
++    uint64_t value = 0;
++    const uint8_t *data = nullptr; // of a length delimited field
++    size_t size = 0;
++};
++
++/* Reads the fields of a message one after the other */
++struct Reader {
++    const uint8_t *at, *end;
++
++    bool varint(uint64_t &value)
++    {
++        value = 0;
++        for (int shift = 0; at < end && shift < 64; shift += 7) {
++            const uint8_t byte = *at++;
++            value |= static_cast<uint64_t>(byte & 127) << shift;
++            if (!(byte & 128)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    bool next(Field &field)
++    {
++        uint64_t key;
++        if (at == nullptr || !varint(key)) {
++            return false;
++        }
++        field = {};
++        field.number = static_cast<int>(key >> 3);
++        const size_t left = static_cast<size_t>(end - at);
++        switch (key & 7) {
++        case 0:
++            return varint(field.value);
++        case 1:
++        case 5: {
++            const size_t size = (key & 7) == 1 ? 8 : 4;
++            if (left < size) {
++                return false;
++            }
++            memcpy(&field.value, at, size);
++            at += size;
++            return true;
++        }
++        case 2: {
++            uint64_t size;
++            if (!varint(size) || size > static_cast<uint64_t>(end - at)) {
++                return false;
++            }
++            field.data = at;
++            field.size = size;
++            at += size;
++            return true;
++        }
++        default:
++            return false;
++        }
++    }
++};
++
++Reader reader(const Field &field)
++{
++    return {field.data, field.data + field.size};
++}
++
++struct Uid {
++    uint64_t low = 0, high = 0;
++    bool operator==(const Uid &) const = default;
++};
++
++Uid readUid(const Field &field)
++{
++    Uid uid;
++    Field part;
++    for (Reader parts = reader(field); parts.next(part);) {
++        (part.number == 1 ? uid.low : uid.high) = part.value;
++    }
++    return uid;
++}
++
++/* A request to a sensor, for the application processor */
++Bytes message(uint16_t transaction, const Uid &sensor, uint32_t id, const Bytes &content)
++{
++    Bytes uid, config, body, request;
++    fixed64(uid, 1, sensor.low);
++    fixed64(uid, 2, sensor.high);
++    small(config, 1, 1);
++    small(config, 2, 0);
++    if (!content.empty()) {
++        bytes(body, 2, content);
++    }
++    bytes(request, 1, uid);
++    fixed32(request, 2, id);
++    bytes(request, 3, config);
++    bytes(request, 4, body);
++
++    const auto size = static_cast<uint16_t>(request.size());
++    Bytes out;
++    out.push_back(0);
++    appendValue(out, transaction);
++    appendValue(out, kControl);
++    appendValue(out, static_cast<uint16_t>(3 + 2 + size + 4));
++    out.push_back(1);
++    appendValue(out, static_cast<uint16_t>(2 + size));
++    appendValue(out, size);
++    append(out, request.data(), size);
++    out.push_back(0x10); // large reports
++    appendValue(out, static_cast<uint16_t>(1));
++    out.push_back(1);
++    return out;
++}
++
++}
++
++void SensorHub::run()
++{
++    const int fd = socket(AF_QIPCRTR, SOCK_DGRAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) {
++        qInfo() << "Sensors: no QRTR";
++        return;
++    }
++    sockaddr_qrtr control{}, service{};
++    socklen_t length = sizeof(control);
++    getsockname(fd, reinterpret_cast<sockaddr *>(&control), &length);
++    control.sq_port = QRTR_PORT_CTRL;
++    qrtr_ctrl_pkt lookup{};
++    lookup.cmd = QRTR_TYPE_NEW_LOOKUP;
++    lookup.server.service = kSensorService;
++    if (sendto(fd, &lookup, sizeof(lookup), 0, reinterpret_cast<sockaddr *>(&control), sizeof(control)) < 0) {
++        qInfo() << "Sensors: no QRTR name server";
++        close(fd);
++        return;
++    }
++
++    uint16_t transaction = 0;
++    const auto ask = [&](const Uid &sensor, uint32_t id, const Bytes &content) {
++        const Bytes out = message(++transaction, sensor, id, content);
++        sendto(fd, out.data(), out.size(), 0, reinterpret_cast<sockaddr *>(&service), sizeof(service));
++    };
++
++    Uid sensor;
++    bool found = false, asked = false;
++    Bytes buffer(65536);
++    while (m_running) {
++        pollfd wait{fd, POLLIN, 0};
++        if (poll(&wait, 1, 20) <= 0) {
++            continue;
++        }
++        sockaddr_qrtr from{};
++        length = sizeof(from);
++        const ssize_t size = recvfrom(fd, buffer.data(), buffer.size(), 0, reinterpret_cast<sockaddr *>(&from), &length);
++        if (size <= 0) {
++            continue;
++        }
++        if (from.sq_port == QRTR_PORT_CTRL) {
++            qrtr_ctrl_pkt packet{};
++            memcpy(&packet, buffer.data(), std::min(sizeof(packet), static_cast<size_t>(size)));
++            if (packet.cmd == QRTR_TYPE_NEW_SERVER && packet.server.service == kSensorService && !asked) {
++                asked = true;
++                service.sq_family = AF_QIPCRTR;
++                service.sq_node = packet.server.node;
++                service.sq_port = packet.server.port;
++                Bytes type;
++                bytes(type, 1, Bytes(m_type.begin(), m_type.end()));
++                ask({kLookupUid, kLookupUid}, kLookup, type);
++            }
++            continue;
++        }
++        // Indications, whose value of type 2 holds the reports
++        if (from.sq_node != service.sq_node || from.sq_port != service.sq_port || size < 7 || buffer[0] != 4) {
++            continue;
++        }
++        const uint8_t *at = buffer.data() + 7, *end = buffer.data() + size;
++        while (end - at >= 3) {
++            const uint8_t type = at[0];
++            const size_t valueSize = at[1] | at[2] << 8;
++            at += 3;
++            if (static_cast<size_t>(end - at) < valueSize) {
++                break;
++            }
++            if (type == 2 && valueSize > 2) {
++                Uid origin;
++                Field field, part;
++                for (Reader report{at + 2, at + valueSize}; report.next(field);) {
++                    if (field.number == 1) {
++                        origin = readUid(field);
++                        continue;
++                    }
++                    if (field.number != 2) {
++                        continue;
++                    }
++                    uint64_t id = 0, ticks = 0;
++                    Field content;
++                    for (Reader parts = reader(field); parts.next(part);) {
++                        if (part.number == 1) {
++                            id = part.value;
++                        } else if (part.number == 2) {
++                            ticks = part.value;
++                        } else if (part.number == 3) {
++                            content = part;
++                        }
++                    }
++                    if (id == kFound && origin.low == kLookupUid && !found) {
++                        for (Reader parts = reader(content); parts.next(part);) {
++                            if (part.number == 2 && !found) {
++                                found = true;
++                                sensor = readUid(part);
++                                ask(sensor, m_request, m_config);
++                                qInfo() << "Sensors: started" << m_type.c_str();
++                            }
++                        }
++                    } else if ((id == kMeasure || id == kOisMeasure) && origin == sensor) {
++                        std::vector<float> values;
++                        for (Reader parts = reader(content); parts.next(part);) {
++                            if (part.number != 1) {
++                                continue;
++                            }
++                            for (size_t k = 0; part.data && k + 4 <= part.size; k += 4) { // packed
++                                float value;
++                                memcpy(&value, part.data + k, 4);
++                                values.push_back(value);
++                            }
++                            if (!part.data) {
++                                float value;
++                                memcpy(&value, &part.value, 4);
++                                values.push_back(value);
++                            }
++                        }
++                        m_measure(ticks, values);
++                    }
++                }
++            }
++            at += valueSize;
++        }
++    }
++    if (found) {
++        ask(sensor, kStop, {});
++    }
++    close(fd);
++}
++
++#else
++
++void SensorHub::run()
++{
++}
++
++#endif
+diff --git a/src/plasmacamera/sensorhub.h b/src/plasmacamera/sensorhub.h
+new file mode 100644
+index 0000000..8fd5e63
+--- /dev/null
++++ b/src/plasmacamera/sensorhub.h
+@@ -0,0 +1,37 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++/*
++ * One sensor of the sensor processor of the Qualcomm SoCs, over QRTR, while the
++ * object lives. Nothing happens where the service or the sensor does not exist.
++ */
++
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <functional>
++#include <string>
++#include <thread>
++#include <vector>
++
++class SensorHub
++{
++public:
++    using Bytes = std::vector<uint8_t>;
++    using Measure = std::function<void(uint64_t ticks, const std::vector<float> &values)>; // on a thread of its own
++
++    /* The request that starts the sensor, with its protobuf */
++    SensorHub(std::string type, uint32_t request, Bytes config, Measure measure);
++    ~SensorHub(); // stops the sensor
++
++private:
++    void run();
++
++    const std::string m_type;
++    const uint32_t m_request;
++    const Bytes m_config;
++    const Measure m_measure;
++    std::atomic<bool> m_running = true;
++    std::thread m_thread; // last: uses the others
++};
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 8224797..a40ae27 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -248,6 +248,7 @@ void Worker::unsetCamera()
+         setState(State::Stopping);
+ 
+         stopViewFinder();
++        m_optical.stop();
+         if (m_mode == CaptureMode::StillImage) {
+             Q_EMIT captureFailed();
+         }
+@@ -826,7 +827,8 @@ void Worker::recycleRequest(libcamera::Request *request)
+ Stabilizer::Shift Worker::stabilize(const QRect &part, const libcamera::Request *request)
+ {
+     // Only with a margin around what is shown, for the lenses that are known
+-    if (!Stabilizer::wanted() || m_focal <= 0 || part.size() == m_size) {
++    // The lens does it already, for the photos too
++    if (m_optical.active() || !Stabilizer::wanted() || m_focal <= 0 || part.size() == m_size) {
+         m_stabilizer.stop();
+         return {};
+     }
+@@ -1066,6 +1068,12 @@ bool Worker::startViewFinder()
+         }
+     }
+     m_rotation = (360 - m_camera->properties().get(libcamera::properties::Rotation).value_or(0)) % 360;
++    // It goes on while the configuration changes for a photo
++    if (m_focal > 0) {
++        m_optical.start();
++    } else {
++        m_optical.stop();
++    }
+ 
+     if (!m_camera) {
+         return false;
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index ed52140..a559bc7 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -26,6 +26,7 @@
+ #include <QVideoFrameFormat>
+ #include "fusion.h"
+ #include "image.h"
++#include "opticalstabilizer.h"
+ #include "settings.h"
+ #include "stabilizer.h"
+ 
+@@ -148,6 +149,7 @@ private:
+ 
+     // Stabilisation of the zoomed viewfinder
+     Stabilizer m_stabilizer;
++    OpticalStabilizer m_optical;
+     std::vector<uint8_t> m_shifted;
+     float m_focal = 0; // of the lens, in widths of its whole image; 0: not known
+     int m_rotation = 0; // clockwise, of the display // from the NV12 of the hardware ISP
+-- 
+2.43.0
+
