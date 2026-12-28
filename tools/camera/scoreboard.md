@@ -24,7 +24,7 @@ reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
 | Stabilisation optique (OIS) | ✅ | mouvement de l'image divisé par 4,5 en main (28 déc. 2026) ; dans plasma-camera seulement ; mode vidéo à choisir |
 | Moteur de mise au point (AK7375) | ✅ | `focus_absolute` 0-1023, plus haut = plus proche ; ≈ 150 pour une pièce, plus bas pour le lointain |
 | Ultra grand-angle (S5K4H7) | 🟡 | 3264 × 2448 et 3264 × 1836, GBRG ; BPS avec ses propres fichiers (ombrage, débruitage, matrices du fichier de réglage du S5K4H7, patch libcamera 0029) : à essayer sur le téléphone |
-| Frontale (IMX596), macro (GC02M1) | ✅ | ISP logiciel, 30 i/s |
+| Frontale (IMX596), macro (GC02M1) | ✅ | ISP logiciel, 30 i/s ; 60 i/s en vidéo 1080p pour la frontale |
 | Numéro de caméra dans libcamera | ⚠️ | change à chaque démarrage : `cam -l \| grep i2c-bus@1/camera@10` pour le HP1 |
 
 ## ISP logiciel (libcamera, chemin par défaut)
@@ -104,6 +104,7 @@ oublier. Sources en bas de page.
 | Ultra grand-angle, mise au point fixe (infini) ; macro, mise au point fixe (~4 cm) | ✅ | rien à piloter |
 | Stabilisation électronique (EIS, gyroscope) | 🟡 | viseur zoomé de la caméra principale (`plasma-camera-diting` 0023) : gyroscope à 416 Hz, tremblement divisé par 4 à 6 sur un enregistrement en main rejoué ; rien à 1× ni à 2× exactement ; vidéo à faire |
 | Vidéo 1080p et 4K, 30 et 60 i/s, son AAC | ✅ | `plasma-camera-diting` 0026, encodeur `qcom_iris` (noyau 0953, `encoder=1`) ; aucune image perdue ; caméra et zoom changeables en cours de vidéo (0027, taille fixe) ; zoom 2× du capteur en 4K à 30 i/s ; 4K sur la principale seulement |
+| Vidéo 16:9, frontale, macro et ultra grand-angle | ✅ | `plasma-camera-diting` 0028, libcamera 0046 (28 déc. 2026) ; frontale 1080p et 1440p à 30 i/s, 1080p à 60 ; macro 1536 × 864 à 30 ; ultra grand-angle 1080p et 3200 × 1800 à 30 ; cadence tenue dans le noir, aucune image perdue |
 | Vidéo 8K (7680 × 4320) à 30 i/s, HEVC | ✅ | 28 déc. 2026, mieux que les 24 i/s d'HyperOS ; noyau 0954 et 0955, `bps-params-7680x4320.bin` ; 1 384 images de suite sans perte ; mise au point par phase (libcamera 0045) |
 | Ralentis jusqu'à 240 i/s, HDR10+ | ⬜ | modes 120 et 240 i/s du HP1 en 1080p |
 | Ralenti jusqu'à 1920 i/s (résolution réduite) | ⬜ | sans doute interpolé ou mode capteur dédié, faible priorité |

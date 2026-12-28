@@ -1,0 +1,133 @@
+From 92323eb11db166188f756fb4803fb159fe088129 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 18:25:03 +0300
+Subject: [PATCH] ipa: simple: FrameDurationLimits (diting)
+
+The exposure loop goes down to 20 images per second in the dark, less with the
+macro camera. A video needs a steady rate: keep the frames within the limits of
+the application, and make up for the exposure they take away with the digital
+gain.
+---
+ src/ipa/simple/algorithms/agc.cpp | 43 ++++++++++++++++++++++++++-----
+ src/ipa/simple/algorithms/agc.h   |  4 +++
+ 2 files changed, 41 insertions(+), 6 deletions(-)
+
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index 23b7b1a..e233989 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -62,6 +62,8 @@ static constexpr float kHighlightHoldMsv = 1.4;
+ static constexpr double kHighestMsv = 4.2;
+ /* Most that is added after the sensor for one, when it can give no more */
+ static constexpr double kDigitalMax = 4.0;
++/* Lines of a frame that are not exposure, about */
++static constexpr int32_t kFrameMargin = 16;
+ 
+ Agc::Agc()
+ 	: maxFrameDuration_(100ms), gainThreshold_(4.0),
+@@ -82,6 +84,8 @@ int Agc::init(IPAContext &context, const YamlObject &tuningData)
+ {
+ 	context.ctrlMap[&controls::AeEnable] = ControlInfo(false, true, true);
+ 	context.ctrlMap[&controls::ExposureValue] = ControlInfo(-6.0f, 4.0f, 0.0f);
++	context.ctrlMap[&controls::FrameDurationLimits] =
++		ControlInfo(INT64_C(8000), INT64_C(500000), INT64_C(33333));
+ 
+ 	maxFrameDuration_ = tuningData["maxFrameDuration"].get<double>(100000.0) * 1us;
+ 	gainThreshold_ = tuningData["gainThreshold"].get<double>(4.0);
+@@ -115,6 +119,28 @@ int Agc::configure(IPAContext &context,
+ 	return 0;
+ }
+ 
++/* In lines, for the frame duration of the application */
++int32_t Agc::exposureLongest(const IPAContext &context) const
++{
++	const auto &agc = context.configuration.agc;
++
++	if (frameMax_ <= 0us || agc.lineDuration <= 0us)
++		return agc.exposureMaxLong;
++	return std::clamp(static_cast<int32_t>(frameMax_ / agc.lineDuration) - kFrameMargin,
++			  agc.exposureMax, std::max(agc.exposureMax, agc.exposureMaxLong));
++}
++
++int32_t Agc::vblankFor(const IPAContext &context, int32_t exposure) const
++{
++	const auto &agc = context.configuration.agc;
++	int32_t lines = exposure;
++
++	if (agc.hasVblank && frameMin_ > 0us && agc.lineDuration > 0us)
++		lines = std::max(lines, static_cast<int32_t>(frameMin_ / agc.lineDuration) - kFrameMargin);
++	return std::min(agc.vblankDefault + std::max<int32_t>(0, lines - agc.exposureMax),
++			std::max(agc.vblankMax, agc.vblankDefault));
++}
++
+ /*
+  * Split a total exposure (exposure lines x analogue gain) into exposure
+  * time, gain and frame lengthening: exposure time up to the mode's frame
+@@ -129,7 +155,7 @@ void Agc::splitExposure(IPAContext &context, double total,
+ 	const double gainMax = agc.againMax;
+ 	const double gainThreshold = std::clamp(gainThreshold_, gainMin, gainMax);
+ 	const double shortMax = agc.exposureMax;
+-	const double longMax = agc.exposureMaxLong;
++	const double longMax = exposureLongest(context);
+ 	double exp;
+ 
+ 	total = std::clamp(total, agc.exposureMin * gainMin, longMax * gainMax);
+@@ -149,10 +175,9 @@ void Agc::splitExposure(IPAContext &context, double total,
+ 	}
+ 
+ 	exposure = std::clamp<int32_t>(std::lround(exp), agc.exposureMin,
+-				       agc.exposureMaxLong);
++				       exposureLongest(context));
+ 	gain = std::clamp(gain, gainMin, gainMax);
+-	vblank = agc.vblankDefault +
+-		 std::max<int32_t>(0, exposure - agc.exposureMax);
++	vblank = vblankFor(context, exposure);
+ }
+ 
+ void Agc::queueRequest([[maybe_unused]] IPAContext &context,
+@@ -163,11 +188,16 @@ void Agc::queueRequest([[maybe_unused]] IPAContext &context,
+ 	ev_ = std::clamp<double>(controls.get(controls::ExposureValue).value_or(0.0f),
+ 				 -6.0, 4.0);
+ 	frozen_ = !controls.get(controls::AeEnable).value_or(true);
++
++	const auto limits = controls.get(controls::FrameDurationLimits);
++	frameMin_ = limits ? (*limits)[0] * 1us : utils::Duration{ 0 };
++	frameMax_ = limits ? (*limits)[1] * 1us : utils::Duration{ 0 };
+ }
+ 
+ /*
+  * What the loop found, with the correction: beyond the longest exposure at the
+- * highest gain, the rest is digital.
++ * highest gain, the rest is digital. So is what a frame duration asked for by
++ * the application takes away.
+  */
+ void Agc::applyTotal(IPAContext &context)
+ {
+@@ -177,7 +207,8 @@ void Agc::applyTotal(IPAContext &context)
+ 	total_ = std::clamp(total_, limits.exposureMin * limits.againMin, longest);
+ 	const double total = total_ * std::pow(2.0, evLoop_);
+ 	splitExposure(context, total, agc.exposure, agc.again, agc.vblank);
+-	agc.digital = std::clamp(total / longest, 1.0, kDigitalMax);
++	const double sensor = exposureLongest(context) * limits.againMax;
++	agc.digital = std::clamp(total / sensor, 1.0, kDigitalMax);
+ }
+ 
+ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 6aaba10..a65b240 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -51,6 +51,10 @@ private:
+ 
+ 	/* Longest frame for long exposures in low light */
+ 	utils::Duration maxFrameDuration_;
++	/* Asked for by the application, 0: as it comes */
++	utils::Duration frameMin_{ 0 }, frameMax_{ 0 };
++	int32_t exposureLongest(const IPAContext &context) const;
++	int32_t vblankFor(const IPAContext &context, int32_t exposure) const;
+ 	/* Gain used before the frame is lengthened */
+ 	double gainThreshold_;
+ 	/* Mean sample value aimed at */
+-- 
+2.43.0
+

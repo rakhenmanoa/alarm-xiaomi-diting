@@ -1011,3 +1011,13 @@ en H.264 et 163 en HEVC.
 `bps-abf-7680x4320.bin` sont nécessaires (pas d'IPE). Le BPS prend 29 ms par image à 480 MHz et ne tient
 plus quand la mémoire est chargée : 600 MHz et tension nominale au-delà de 30 Mpx (noyau 0955). L'encodeur
 tient 43 i/s en HEVC.
+
+**Autres caméras en 16:9** (même jour, `plasma-camera-diting` 0028, libcamera 0046). La frontale filmait en 4:3
+et à 20 i/s dans le noir : l'ISP logiciel n'y était pour rien (9 à 12 ms par image), la boucle d'exposition
+allongeait la pose à 50 ms. `FrameDurationLimits` borne maintenant la durée d'image de l'ISP logiciel ; ce que la
+pose perd est rendu par le gain numérique, dans la limite de 4. La frontale prend son mode 2592 × 1458, toute la
+largeur du capteur ; la macro n'a pas de mode 16:9, l'ISP y découpe 1536 × 864.
+
+L'encodeur du SoC refuse les images dont la largeur n'est pas un multiple de 128 (`session error 0x1000005` à
+1600, 1632 et 3264 de large, bon à 3200 et 3328) ; la hauteur est libre. L'ultra grand-angle (3264 × 1836) est donc
+enregistré sur ses 3200 × 1800 pixels du centre.
