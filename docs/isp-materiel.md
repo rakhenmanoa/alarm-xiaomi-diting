@@ -688,6 +688,7 @@ mode 1080p et autofocus à contraste.
   | 4096 × 2304, 60 i/s | 1360 × 1152 | 155 | 16 | doublées |
   | 4096 × 3072, 30 i/s | 1360 × 1528 | 165 | 64 | doublées |
   | zoom 2×, 30 i/s | 1360 × 768 | 78 | 64 | uniques |
+  | 7680 × 4320, 30 i/s | 2560 × 1080 | 78 | 64 | uniques |
 
 - **Recherche** : un mouvement vers la cible, contrôle, 50 à 70 ms après une touche (200 à 700 ms avec
   le contraste). Mise au point tenue : 20 mesures par seconde, sans bouger l'objectif.

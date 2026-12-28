@@ -1,0 +1,65 @@
+From 47f55948a90cb18e9631b011e8a48a8f241569c4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 17:16:07 +0300
+Subject: [PATCH] libcamera: simple: Phase detection autofocus for the 8K and
+ zoomed videos (diting)
+
+2560x1080 phase images next to 7680x4320. The binning is the one of the 2x
+zoom, and so is the slope: 67 to 92 lens steps per pixel in the zones of a
+sweep, 78 in the best ones.
+
+The phase was for the viewfinders reduced by the IPE only: the videos that take
+the whole image, 8K and 2x zoom, had the contrast alone.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 26161e5..cc62460 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -653,11 +653,15 @@ public:
+ 	}
+ 
+ 	bool needConversion() const { return needConversion_; }
+-	/* A viewfinder reduced from a mode with phase images */
++	/*
++	 * A viewfinder reduced from a mode with phase images, or a video that
++	 * takes the whole of them: 8K, and 4K in the 2x zoom of the sensor
++	 */
+ 	bool phase() const
+ 	{
+ 		return needConversion_ && !isRaw(config_[0]) &&
+-		       config_[0].size != pipeConfig_->captureSize &&
++		       (config_[0].size != pipeConfig_->captureSize ||
++			pipeConfig_->sensorSize == Size(7680, 4320) || sensorConfig) &&
+ 		       data_->pdafMode(pipeConfig_->sensorSize);
+ 	}
+ 	const Transform &combinedTransform() const { return combinedTransform_; }
+@@ -2481,10 +2485,11 @@ void SimpleCameraData::bpsAfControls(const ControlList &controls)
+  */
+ const SimpleCameraData::PdafMode *SimpleCameraData::pdafMode(const Size &sensorSize, bool zoom) const
+ {
+-	static const std::array<PdafMode, 3> kModes = { {
++	static const std::array<PdafMode, 4> kModes = { {
+ 		{ { 4096, 2304 }, { 1360, 1152 }, 155.0, 16, 2, false },
+ 		{ { 4096, 3072 }, { 1360, 1528 }, 165.0, 64, 2, false },
+ 		{ { 4096, 3072 }, { 1360, 768 }, 78.0, 64, 1, true },
++		{ { 7680, 4320 }, { 2560, 1080 }, 78.0, 64, 1, false },
+ 	} };
+ 
+ 	if (!bps_ || !ipe_ || sensor_->model() != "s5khp1" || !sensor_->focusLens())
+@@ -2833,7 +2838,9 @@ void SimpleCameraData::pdafProcess(const FrameBuffer *buffer)
+ 	}
+ 
+ 	const bool locked = bpsAfState_ == BpsAfState::Locked;
+-	if (locked && pdafFrame_++ % kPdafWatch)
++	/* 60 phase images per second in the 4096x2304 mode, 30 in the others */
++	const unsigned int watch = pdafMode_->sensor.height == 2304 ? kPdafWatch : 1;
++	if (locked && pdafFrame_++ % watch)
+ 		return;
+ 
+ 	const auto measure = pdafMeasure(pdafMaps_[buffer]->planes()[0].data());
+-- 
+2.43.0
+
