@@ -1,7 +1,7 @@
 # Caméra et ISP matériel — état détaillé
 
 Suivi de la caméra du Xiaomi 12T Pro (`diting`) sous Linux : capteurs, ISP logiciel de libcamera,
-ISP matériel Qualcomm (Titan 680 : ICP, BPS, IPE). Mis à jour le 27 déc. 2026.
+ISP matériel Qualcomm (Titan 680 : ICP, BPS, IPE). Mis à jour le 28 déc. 2026.
 Retour au [scoreboard général](../../scoreboard.md) · détails techniques :
 [isp-materiel.md](../../docs/isp-materiel.md), [isp-pilote.md](../../docs/isp-pilote.md),
 reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
@@ -13,14 +13,14 @@ reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
 | Élément | État | Détails |
 |---|:---:|---|
 | Principale HP1 (S5KHP1, 200 Mpx) | ✅ | modes 1920 × 1080 (≈ 120 i/s), 4096 × 2304, 4096 × 3072 (30 i/s), 8192 × 6144 ; GBRG, noir à 64 (mesuré sur image noire) |
-| OIS | ➖ | autonome dans le module : aucun nœud OIS dans le dtbo du diting, section OIS vide dans CamX ; rien à piloter (docs/isp-materiel.md) |
+| OIS | ❌ | inactive (l'image suit exactement le gyroscope, 28 déc. 2026) ; aucun nœud OIS dans le dtbo du diting, section OIS vide dans CamX ; contrôleur à identifier (docs/isp-materiel.md) |
 | Démarrage automatique du BPS | ✅ | module et nœud DT dans le paquet `linux-diting` (7.4-8, patch `0939`), service `camera-icp`, BPS par défaut pour les caméras qui ont un bloc (patch libcamera 0026) ; vérifié : plasma-camera depuis le menu, frontale sur l'ISP logiciel |
 | Matrice de couleurs selon l'éclairage | ✅ | table `bps-ccm.bin` (`bps-ccm-table.py`, matrices CC 1.3 du fichier de réglage, indice 195-650 × 2300-7500 K), température estimée sur le lieu des corps noirs (patch libcamera 0025) ; vérifié : 4100-4400 K en intérieur éclairé par la fenêtre |
 | Photo 12 Mpx (BPS) | ✅ | aperçu 1920 × 1080, photo 4096 × 3072 (StillCapture), pose et gain total conservés entre les modes (patch libcamera 0024) |
 | Courbe de tons et saturation | ✅ | sRGB, noir écrasé 2,5, contraste 0,25, saturation 1,2 (`bps-gamma.py`, `bps-bloc.py --gamma --saturation`) ; balance des blancs sur la courbe du bloc (patch libcamera 0023) |
 | Exposition et gain en cours de flux | ✅ | appliqués dans tous les modes essayés ; en 1920 × 1080 (mode 120 i/s, pose limitée à 8 ms), la boucle du BPS peut allonger la trame jusqu'à 60 i/s par défaut (`LIBCAMERA_QCOM_BPS_MIN_FPS`, patch libcamera 0021) |
 | Autofocus à détection de phase (PDAF) | ✅ | aperçu 1080p (mode 4096 × 2304 à 60 i/s), 12 Mpx et zoom 2× du capteur ; noyau 0951-0952, libcamera 0041 : 50 à 70 ms après une touche au lieu de 200 à 700, sans balayage ; en pièce sombre, la phase approche et le contraste finit (220 à 350 ms) |
-| Stabilisation optique (OIS) | ➖ | autonome dans le module (voir la ligne OIS plus haut) : rien à piloter |
+| Stabilisation optique (OIS) | ❌ | aucune compensation : l'image suit exactement le gyroscope (mesure en main, 28 déc. 2026) ; contrôleur du module à trouver et à démarrer |
 | Moteur de mise au point (AK7375) | ✅ | `focus_absolute` 0-1023, plus haut = plus proche ; ≈ 150 pour une pièce, plus bas pour le lointain |
 | Ultra grand-angle (S5K4H7) | 🟡 | 3264 × 2448 et 3264 × 1836, GBRG ; BPS avec ses propres fichiers (ombrage, débruitage, matrices du fichier de réglage du S5K4H7, patch libcamera 0029) : à essayer sur le téléphone |
 | Frontale (IMX596), macro (GC02M1) | ✅ | ISP logiciel, 30 i/s |
@@ -101,7 +101,7 @@ oublier. Sources en bas de page.
 | Capteur de spectre de couleur / anti-scintillement | ⬜ | capteur d'ambiance annoncé (« colour spectrum sensor ») : aide pour la balance des blancs et le scintillement des éclairages ; à identifier |
 | Flash double LED bicolore | 🟡 | une seule voie pilotée (patch `0912`) ; la seconde teinte et le flash synchronisé à la prise de vue manquent |
 | Ultra grand-angle, mise au point fixe (infini) ; macro, mise au point fixe (~4 cm) | ✅ | rien à piloter |
-| Stabilisation électronique (EIS, gyroscope) | ⬜ | gyroscope disponible côté capteurs ; stabilisation logicielle ou par l'IPE |
+| Stabilisation électronique (EIS, gyroscope) | 🟡 | viseur zoomé de la caméra principale (`plasma-camera-diting` 0023) : gyroscope à 416 Hz, tremblement divisé par 4 à 6 sur un enregistrement en main rejoué ; rien à 1× ni à 2× exactement ; vidéo à faire |
 | Vidéo 8K 24 i/s, 4K 30/60 i/s, 1080p jusqu'à 240 i/s, HDR10+ | ⬜ | modes capteur ; encodeur matériel (pilote `qcom_iris` chargé, à essayer) ; débit mémoire/horloges du BPS-IPE |
 | Ralenti jusqu'à 1920 i/s (résolution réduite) | ⬜ | sans doute interpolé ou mode capteur dédié, faible priorité |
 | Photo RAW (DNG), formats HEIF/JPEG | 🟡 | brut disponible (`cam` rôle raw) ; JPEG matériel non commencé |

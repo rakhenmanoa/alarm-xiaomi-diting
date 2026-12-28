@@ -941,3 +941,22 @@ IQ=$(./bps-bloc.py $F | sed -n 's/.*BpsIQSettings : //p')
 ./ipe-striping.py $D/libipebpsstriping.so 8192 6144 --reglage r.bin --params .
 sudo cp bps-params-8192x6144.bin bps-abf-8192x6144.bin ipe-params-8192x6144-8192x6144.bin /lib/firmware/
 ```
+
+## Stabilisation du viseur zoomé (28 décembre 2026)
+
+Patch `0023` de plasma-camera (`gyroscope.cpp`, `stabilizer.cpp`). `PLASMA_CAMERA_EIS=0` désactive,
+`=log` écrit les angles.
+
+- **Gyroscope** : LSM6DSO du SLPI, lu directement par QRTR (service 400, noeud 9, protobufs de libssc),
+  type `gyro`, fréquences 26 à 416 Hz. À 416 Hz : 424 mesures/s mesurées, intervalle constant de
+  2,356 ms, reçues 4,5 ms après leur heure. L'horodatage est le compteur système à 19,2 MHz
+  (`cntvct_el0`), donc la même horloge que les images. Axes = ceux du téléphone.
+- **Mesure en main** (900 images 1280 x 720, HP1, comparées au gyroscope) : le mouvement de l'image
+  suit la rotation avec une cohérence de 0,99 entre 0,7 et 11 Hz, sans déphasage : sous Linux,
+  la stabilisation optique du HP1 ne compense rien (l'hypothèse d'un OIS autonome, plus haut, est fausse). Focale 0,73 fois la largeur de l'image, lecture du capteur
+  d'environ 15 ms en 4096 x 2304. Celles des autres modes sont calculées, pas mesurées.
+- **Filtre** : la vue suit la vitesse lissée du téléphone, avec un rappel lent, dans la limite de 35 % de
+  la partie affichée. Rejoué sur cet enregistrement, le tremblement (au-dessus de 2 Hz) est divisé par
+  6,3 au zoom numérique 1,5, 6,2 à 3 et 3,9 à 5 ; l'erreur de mesure limite le gain à 7,8.
+- **Limites** : rien sans marge (1x, et 2x exactement où le capteur lit juste la partie affichée) ;
+  caméra principale seulement ; les photos restent centrées.
