@@ -1,4 +1,4 @@
-From de05af749aec0e97d48aa2e49084f71592524a91 Mon Sep 17 00:00:00 2001
+From 1ab23a89bbfee6a0bb6e955825ade39154fac722 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 13:02:15 +0300
 Subject: [PATCH] Video with the encoder of the SoC, from the images of the ISP
@@ -7,10 +7,10 @@ Subject: [PATCH] Video with the encoder of the SoC, from the images of the ISP
 QMediaRecorder took the RGB images of the viewfinder at the rate of a timer,
 converted them back, and does not know the V4L2 encoders. Record the NV12 of
 the ISP instead, stabilised and with clean chroma, every image with the time of
-the sensor: H.264 or HEVC through FFmpeg (V4L2, else libx264), AAC from the
-microphone, in an MP4 that stays readable after a crash.
+the sensor: H.264 or HEVC with the V4L2 encoder of the SoC (libx264 without it),
+AAC from the microphone, in an MP4 that stays readable after a crash.
 ---
- src/CMakeLists.txt                     |   8 +-
+ src/CMakeLists.txt                     |   9 +-
  src/contents/ui/camera/CameraPage.qml  |   1 -
  src/contents/ui/camera/PreviewArea.qml |   3 +-
  src/main.cpp                           |   1 +
@@ -18,34 +18,39 @@ microphone, in an MP4 that stays readable after a crash.
  src/plasmacamera.h                     |   2 +
  src/plasmacamera/converter.cpp         |  10 +-
  src/plasmacamera/converter.h           |   4 +-
- src/plasmacamera/moviewriter.cpp       | 599 +++++++++++++++++++++++++
- src/plasmacamera/moviewriter.h         |  93 ++++
+ src/plasmacamera/moviewriter.cpp       | 680 +++++++++++++++++++++++++
+ src/plasmacamera/moviewriter.h         | 103 ++++
+ src/plasmacamera/v4l2encoder.cpp       | 326 ++++++++++++
+ src/plasmacamera/v4l2encoder.h         |  57 +++
  src/plasmacamera/worker.cpp            |  66 ++-
  src/plasmacamera/worker.h              |  12 +-
- src/plasmacameramanager.cpp            | 212 ++-------
+ src/plasmacameramanager.cpp            | 212 ++------
  src/plasmacameramanager.h              |  23 +-
- src/videorecorder.cpp                  | 138 ++++++
+ src/videorecorder.cpp                  | 138 +++++
  src/videorecorder.h                    |  63 +++
- 16 files changed, 1039 insertions(+), 201 deletions(-)
+ 18 files changed, 1514 insertions(+), 201 deletions(-)
  create mode 100644 src/plasmacamera/moviewriter.cpp
  create mode 100644 src/plasmacamera/moviewriter.h
+ create mode 100644 src/plasmacamera/v4l2encoder.cpp
+ create mode 100644 src/plasmacamera/v4l2encoder.h
  create mode 100644 src/videorecorder.cpp
  create mode 100644 src/videorecorder.h
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index b39934f..abee801 100644
+index b39934f..3be9882 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -8,6 +8,8 @@ set(plasma-camera_SRCS
+@@ -8,6 +8,9 @@ set(plasma-camera_SRCS
      main.cpp
      plasmacamera.cpp
      plasmacameramanager.cpp
 +    videorecorder.cpp
 +    plasmacamera/moviewriter.cpp
++    plasmacamera/v4l2encoder.cpp
      plasmacamera/converter.cpp
      plasmacamera/fringes.cpp
      plasmacamera/fusion.cpp
-@@ -26,7 +28,7 @@ set(plasma-camera_SRCS
+@@ -26,7 +29,7 @@ set(plasma-camera_SRCS
  find_package(Qt6 REQUIRED COMPONENTS Multimedia)
  
  # loops on 12 MP images
@@ -54,7 +59,7 @@ index b39934f..abee801 100644
  
  add_executable(plasma-camera ${plasma-camera_SRCS})
  target_compile_options(plasma-camera PUBLIC -fexceptions)
-@@ -46,6 +48,8 @@ target_link_libraries(
+@@ -46,6 +49,8 @@ target_link_libraries(
  
  find_package(PkgConfig)
  pkg_check_modules(LIBCAMERA REQUIRED IMPORTED_TARGET libcamera)
@@ -63,7 +68,7 @@ index b39934f..abee801 100644
  include_directories(${CMAKE_SOURCE_DIR} ${LIBCAMERA_INCLUDE_DIRS})
  
  kconfig_add_kcfg_files(plasma-camera GENERATE_MOC camerasettings.kcfgc)
-@@ -69,7 +73,7 @@ if(ANDROID)
+@@ -69,7 +74,7 @@ if(ANDROID)
  
      ecm_add_android_apk(plasma-camera ANDROID_DIR ${CMAKE_SOURCE_DIR})
  else()
@@ -195,10 +200,10 @@ index 0bb0ec9..0829faf 100644
  {
 diff --git a/src/plasmacamera/moviewriter.cpp b/src/plasmacamera/moviewriter.cpp
 new file mode 100644
-index 0000000..3440358
+index 0000000..9a619ef
 --- /dev/null
 +++ b/src/plasmacamera/moviewriter.cpp
-@@ -0,0 +1,599 @@
+@@ -0,0 +1,680 @@
 +// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -250,10 +255,11 @@ index 0000000..3440358
 +    }
 +}
 +
-+/* Whether there is an image, and how many bytes of parameter sets come first */
-+bool hasImage(const uint8_t *data, int size, bool hevc, int *headers)
++/* Whether there is an image, a key one, and how many bytes of parameter sets come first */
++bool hasImage(const uint8_t *data, int size, bool hevc, int *headers, bool *key)
 +{
 +    *headers = -1;
++    *key = false;
 +    bool image = false;
 +    for (int i = 0; i + 3 < size && !image; i++) {
 +        if (data[i] || data[i + 1] || data[i + 2] != 1) {
@@ -261,6 +267,7 @@ index 0000000..3440358
 +        }
 +        const int type = hevc ? (data[i + 3] >> 1) & 0x3f : data[i + 3] & 0x1f;
 +        image = hevc ? type < 32 : type >= 1 && type <= 5;
++        *key = hevc ? type >= 16 && type <= 21 : type == 5;
 +        const bool parameters = hevc ? type >= 32 && type <= 35 : type >= 7 && type <= 9; // with the delimiter
 +        if (!parameters && *headers < 0) {
 +            *headers = i > 0 && !data[i - 1] ? i - 1 : i;
@@ -384,62 +391,94 @@ index 0000000..3440358
 +
 +bool MovieWriter::openVideo(int width, int height)
 +{
-+    const std::vector<const char *> names = m_options.hevc ? std::vector<const char *>{"hevc_v4l2m2m", "h264_v4l2m2m", "libx264", "mpeg4"}
-+                                                           : std::vector<const char *>{"h264_v4l2m2m", "libx264", "mpeg4"};
-+    for (const char *name : names) {
-+        const AVCodec *codec = avcodec_find_encoder_by_name(name);
-+        if (!codec) {
++    const double rate = static_cast<double>(width) * height * m_options.fps * m_options.bitsPerPixel;
++    for (const bool hevc : {true, false}) {
++        if (hevc && !m_options.hevc) {
 +            continue;
 +        }
-+        const bool hevc = codec->id == AV_CODEC_ID_HEVC;
-+        m_video = avcodec_alloc_context3(codec);
-+        m_video->width = width;
-+        m_video->height = height;
-+        m_video->pix_fmt = codec->id == AV_CODEC_ID_MPEG4 ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_NV12;
-+        m_video->time_base = codec->id == AV_CODEC_ID_MPEG4 ? AVRational{1, 1000} : kVideoBase;
-+        m_video->framerate = av_d2q(m_options.fps, 1001000);
-+        m_video->gop_size = static_cast<int>(std::lround(m_options.fps));
-+        m_video->max_b_frames = 0;
-+        m_video->bit_rate = static_cast<int64_t>(static_cast<double>(width) * height * m_options.fps * m_options.bitsPerPixel * (hevc ? 0.65 : 1));
-+        m_video->color_range = AVCOL_RANGE_MPEG;
-+        m_video->colorspace = AVCOL_SPC_SMPTE170M;
-+        m_video->color_primaries = AVCOL_PRI_BT709;
-+        m_video->color_trc = AVCOL_TRC_BT709;
-+        AVDictionary *options = nullptr;
-+        if (!strcmp(name, "libx264")) {
-+            av_dict_set(&options, "preset", "ultrafast", 0);
-+            m_video->thread_count = 4;
++        m_soc = std::make_unique<V4l2Encoder>();
++        if (!m_soc->open({hevc, width, height, m_options.fps, static_cast<int>(std::min(rate * (hevc ? 0.65 : 1), 1e8)), static_cast<int>(std::lround(m_options.fps))})) {
++            fprintf(stderr, "Encoder of the SoC, %s %dx%d: %s\n", hevc ? "HEVC" : "H.264", width, height, m_soc->error().c_str());
++            m_soc.reset();
++            continue;
 +        }
-+        const int error = avcodec_open2(m_video, codec, &options);
-+        av_dict_free(&options);
-+        if (error >= 0) {
-+            m_encoder = name;
-+            break;
-+        }
-+        avcodec_free_context(&m_video);
-+    }
-+    if (!m_video) {
-+        fail("No video encoder");
-+        return false;
-+    }
++        m_encoder = hevc ? "HEVC of the SoC" : "H.264 of the SoC";
++        m_format = avcodec_parameters_alloc();
++        m_format->codec_type = AVMEDIA_TYPE_VIDEO;
++        m_format->codec_id = hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
++        m_format->format = AV_PIX_FMT_YUV420P;
++        m_format->width = width;
++        m_format->height = height;
++        m_format->profile = hevc ? AV_PROFILE_HEVC_MAIN : AV_PROFILE_H264_HIGH;
++        describeColours(m_format);
 +
-+    /* The encoder of the SoC does not write the colours in the stream */
-+    const bool h264 = m_video->codec_id == AV_CODEC_ID_H264, hevc = m_video->codec_id == AV_CODEC_ID_HEVC;
-+    if ((h264 || hevc) && m_encoder != "libx264") {
-+        const AVBitStreamFilter *filter = av_bsf_get_by_name(h264 ? "h264_metadata" : "hevc_metadata");
++        /* It does not write the colours in the stream */
++        const AVBitStreamFilter *filter = av_bsf_get_by_name(hevc ? "hevc_metadata" : "h264_metadata");
 +        if (filter && av_bsf_alloc(filter, &m_colours) >= 0) {
-+            avcodec_parameters_from_context(m_colours->par_in, m_video);
-+            m_colours->time_base_in = m_video->time_base;
++            avcodec_parameters_copy(m_colours->par_in, m_format);
++            m_colours->time_base_in = kVideoBase;
 +            av_opt_set_int(m_colours->priv_data, "video_full_range_flag", 0, 0);
-+            av_opt_set_int(m_colours->priv_data, "colour_primaries", AVCOL_PRI_BT709, 0);
-+            av_opt_set_int(m_colours->priv_data, "transfer_characteristics", AVCOL_TRC_BT709, 0);
-+            av_opt_set_int(m_colours->priv_data, "matrix_coefficients", AVCOL_SPC_SMPTE170M, 0);
++            av_opt_set_int(m_colours->priv_data, "colour_primaries", m_format->color_primaries, 0);
++            av_opt_set_int(m_colours->priv_data, "transfer_characteristics", m_format->color_trc, 0);
++            av_opt_set_int(m_colours->priv_data, "matrix_coefficients", m_format->color_space, 0);
 +            if (av_bsf_init(m_colours) < 0) {
 +                av_bsf_free(&m_colours);
 +            }
 +        }
++        return true;
 +    }
-+    return true;
++    return openSoftware(width, height);
++}
++
++void MovieWriter::describeColours(AVCodecParameters *parameters) const
++{
++    parameters->color_range = AVCOL_RANGE_MPEG;
++    parameters->color_space = AVCOL_SPC_SMPTE170M;
++    parameters->color_primaries = AVCOL_PRI_BT709;
++    parameters->color_trc = AVCOL_TRC_BT709;
++}
++
++bool MovieWriter::openSoftware(int width, int height)
++{
++    av_bsf_free(&m_colours);
++    avcodec_parameters_free(&m_format);
++    for (const char *name : {"libx264", "mpeg4"}) {
++        const AVCodec *codec = avcodec_find_encoder_by_name(name);
++        if (!codec) {
++            continue;
++        }
++        const bool mpeg4 = codec->id == AV_CODEC_ID_MPEG4;
++        m_video = avcodec_alloc_context3(codec);
++        m_video->width = width;
++        m_video->height = height;
++        m_video->pix_fmt = mpeg4 ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_NV12;
++        m_video->time_base = mpeg4 ? AVRational{1, 1000} : kVideoBase;
++        m_video->framerate = av_d2q(m_options.fps, 1001000);
++        m_video->gop_size = static_cast<int>(std::lround(m_options.fps));
++        m_video->max_b_frames = 0;
++        m_video->bit_rate = static_cast<int64_t>(static_cast<double>(width) * height * m_options.fps * m_options.bitsPerPixel);
++        m_video->thread_count = 4;
++        m_video->color_range = AVCOL_RANGE_MPEG;
++        m_video->colorspace = AVCOL_SPC_SMPTE170M;
++        m_video->color_primaries = AVCOL_PRI_BT709;
++        m_video->color_trc = AVCOL_TRC_BT709;
++        if (mpeg4) {
++            m_video->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
++        }
++        AVDictionary *options = nullptr;
++        av_dict_set(&options, "preset", "ultrafast", 0);
++        const int error = avcodec_open2(m_video, codec, &options);
++        av_dict_free(&options);
++        if (error >= 0) {
++            m_encoder = name;
++            m_format = avcodec_parameters_alloc();
++            avcodec_parameters_from_context(m_format, m_video);
++            return true;
++        }
++        avcodec_free_context(&m_video);
++    }
++    fail("No video encoder");
++    return false;
 +}
 +
 +bool MovieWriter::start(const std::vector<uint8_t> &headers)
@@ -453,10 +492,10 @@ index 0000000..3440358
 +            break;
 +        }
 +        m_videoStream = avformat_new_stream(m_file, nullptr);
-+        avcodec_parameters_from_context(m_videoStream->codecpar, m_video);
-+        m_videoStream->codecpar->codec_tag = m_video->codec_id == AV_CODEC_ID_HEVC ? MKTAG('h', 'v', 'c', '1') : 0;
++        avcodec_parameters_copy(m_videoStream->codecpar, m_format);
++        m_videoStream->codecpar->codec_tag = m_format->codec_id == AV_CODEC_ID_HEVC ? MKTAG('h', 'v', 'c', '1') : 0;
 +        m_videoStream->time_base = kVideoBase;
-+        m_videoStream->avg_frame_rate = m_video->framerate;
++        m_videoStream->avg_frame_rate = av_d2q(m_options.fps, 1001000);
 +        AVCodecParameters *par = m_videoStream->codecpar;
 +        if (!headers.empty()) {
 +            av_freep(&par->extradata);
@@ -504,19 +543,17 @@ index 0000000..3440358
 +    }
 +    m_started = true;
 +    for (AVPacket *packet : m_early) {
-+        packet->stream_index = m_audioStream->index;
-+        av_packet_rescale_ts(packet, m_audio->time_base, m_audioStream->time_base);
-+        av_interleaved_write_frame(m_file, packet);
++        write(packet, m_audioStream);
 +        av_packet_free(&packet);
 +    }
 +    m_early.clear();
 +    return true;
 +}
 +
-+bool MovieWriter::write(AVPacket *packet, const AVCodecContext *codec, const AVStream *stream)
++bool MovieWriter::write(AVPacket *packet, const AVStream *stream)
 +{
 +    packet->stream_index = stream->index;
-+    av_packet_rescale_ts(packet, codec->time_base, stream->time_base);
++    av_packet_rescale_ts(packet, stream == m_audioStream ? AVRational{1, kRate} : kVideoBase, stream->time_base);
 +    const int error = av_interleaved_write_frame(m_file, packet);
 +    if (error < 0) {
 +        fail("Could not write the video", error);
@@ -529,11 +566,15 @@ index 0000000..3440358
 +    if (m_colours && (av_bsf_send_packet(m_colours, packet) < 0 || av_bsf_receive_packet(m_colours, packet) < 0)) {
 +        return true; // no image in it
 +    }
-+    if (m_video->codec_id == AV_CODEC_ID_H264 || m_video->codec_id == AV_CODEC_ID_HEVC) {
++    if (m_format->codec_id == AV_CODEC_ID_H264 || m_format->codec_id == AV_CODEC_ID_HEVC) {
 +        int headers = 0;
-+        if (!hasImage(packet->data, packet->size, m_video->codec_id == AV_CODEC_ID_HEVC, &headers)) {
++        bool key = false;
++        if (!hasImage(packet->data, packet->size, m_format->codec_id == AV_CODEC_ID_HEVC, &headers, &key)) {
 +            m_headers.assign(packet->data, packet->data + packet->size);
 +            return true;
++        }
++        if (key) {
++            packet->flags |= AV_PKT_FLAG_KEY;
 +        }
 +        if (!m_started && headers > 0) {
 +            m_headers.assign(packet->data, packet->data + headers);
@@ -546,14 +587,53 @@ index 0000000..3440358
 +        packet->dts = packet->pts;
 +    }
 +    if (!packet->duration) {
-+        packet->duration = av_rescale_q(1, av_inv_q(m_video->framerate), m_video->time_base);
++        packet->duration = std::lround(static_cast<float>(kVideoBase.den) / m_options.fps);
 +    }
 +    const std::lock_guard lock(m_fileMutex);
-+    return write(packet, m_video, m_videoStream);
++    return write(packet, m_videoStream);
++}
++
++bool MovieWriter::encodeSoc(AVFrame *frame)
++{
++    const auto coded = [this](const uint8_t *data, size_t size, int64_t time, bool) {
++        AVPacket *packet = av_packet_alloc();
++        bool good = av_new_packet(packet, static_cast<int>(size)) >= 0;
++        if (good) {
++            memcpy(packet->data, data, size);
++            packet->pts = packet->dts = av_rescale(time, kVideoBase.den, 1000000);
++            good = writeVideo(packet);
++        }
++        av_packet_free(&packet);
++        return good;
++    };
++    return frame ? m_soc->encode(frame->data[0], frame->linesize[0], frame->data[1], frame->linesize[1], av_rescale(frame->pts, 1000000, kVideoBase.den), coded)
++                 : m_soc->finish(coded);
 +}
 +
 +bool MovieWriter::encode(AVFrame *frame)
 +{
++    if (m_soc) {
++        if (encodeSoc(frame)) {
++            return true;
++        }
++        if (m_started || !frame) {
++            fail("The video encoder stopped, " + m_soc->error());
++            return false;
++        }
++        /* It refuses these images: another one, from this image on */
++        fprintf(stderr, "Encoder of the SoC, %dx%d: %s\n", frame->width, frame->height, m_soc->error().c_str());
++        m_soc.reset();
++        m_headers.clear();
++        if (!openSoftware(frame->width, frame->height)) {
++            return false;
++        }
++        if (m_video->pix_fmt != frame->format) {
++            return true; // converted from the next one on
++        }
++    }
++    if (frame) {
++        frame->pts = av_rescale_q(frame->pts, kVideoBase, m_video->time_base);
++    }
 +    AVPacket *packet = av_packet_alloc();
 +    int error = avcodec_send_frame(m_video, frame);
 +    bool sent = error >= 0;
@@ -561,6 +641,7 @@ index 0000000..3440358
 +    while (good) {
 +        error = avcodec_receive_packet(m_video, packet);
 +        if (error >= 0) {
++            av_packet_rescale_ts(packet, m_video->time_base, kVideoBase);
 +            good = writeVideo(packet);
 +            av_packet_unref(packet);
 +            continue;
@@ -598,7 +679,7 @@ index 0000000..3440358
 +            frame = m_queue.front();
 +            m_queue.pop_front();
 +        }
-+        if (!m_video) {
++        if (!m_format) {
 +            const int height = m_options.height && m_options.height < frame->height ? m_options.height & ~1 : frame->height;
 +            const int width = height == frame->height ? frame->width : static_cast<int>(av_rescale(frame->width, height, frame->height)) & ~1;
 +            if (!openVideo(width, height)) {
@@ -607,14 +688,18 @@ index 0000000..3440358
 +            }
 +        }
 +        AVFrame *source = frame;
-+        if (frame->width != m_video->width || frame->height != m_video->height || m_video->pix_fmt != frame->format) {
-+            scaler = sws_getCachedContext(scaler, frame->width, frame->height, static_cast<AVPixelFormat>(frame->format), m_video->width, m_video->height,
-+                                          m_video->pix_fmt, SWS_AREA, nullptr, nullptr, nullptr);
++        if (frame->width != m_format->width || frame->height != m_format->height || (m_video && m_video->pix_fmt != frame->format)) {
++            const AVPixelFormat format = m_video ? m_video->pix_fmt : AV_PIX_FMT_NV12;
++            scaler = sws_getCachedContext(scaler, frame->width, frame->height, static_cast<AVPixelFormat>(frame->format), m_format->width, m_format->height,
++                                          format, SWS_AREA, nullptr, nullptr, nullptr);
++            if (scaled && scaled->format != format) {
++                av_frame_free(&scaled);
++            }
 +            if (!scaled) {
 +                scaled = av_frame_alloc();
-+                scaled->format = m_video->pix_fmt;
-+                scaled->width = m_video->width;
-+                scaled->height = m_video->height;
++                scaled->format = format;
++                scaled->width = m_format->width;
++                scaled->height = m_format->height;
 +                av_frame_get_buffer(scaled, 0);
 +            }
 +            av_frame_make_writable(scaled);
@@ -622,11 +707,10 @@ index 0000000..3440358
 +            scaled->pts = frame->pts;
 +            source = scaled;
 +        }
-+        source->pts = av_rescale_q(source->pts, kVideoBase, m_video->time_base);
-+        source->color_range = m_video->color_range;
-+        source->colorspace = m_video->colorspace;
-+        source->color_primaries = m_video->color_primaries;
-+        source->color_trc = m_video->color_trc;
++        source->color_range = m_format->color_range;
++        source->colorspace = m_format->color_space;
++        source->color_primaries = m_format->color_primaries;
++        source->color_trc = m_format->color_trc;
 +        const bool good = encode(source);
 +        if (good && av_frame_is_writable(frame)) {
 +            const std::lock_guard lock(m_mutex);
@@ -638,7 +722,7 @@ index 0000000..3440358
 +            break;
 +        }
 +    }
-+    if (m_video && !m_broken) {
++    if (m_format && !m_broken) {
 +        encode(nullptr);
 +    }
 +    sws_freeContext(scaler);
@@ -675,7 +759,7 @@ index 0000000..3440358
 +        while (avcodec_receive_packet(m_audio, packet) >= 0) {
 +            const std::lock_guard lock(m_fileMutex);
 +            if (m_started) {
-+                if (!write(packet, m_audio, m_audioStream)) {
++                if (!write(packet, m_audioStream)) {
 +                    break;
 +                }
 +            } else {
@@ -781,7 +865,9 @@ index 0000000..3440358
 +        m_file = nullptr;
 +    }
 +    av_bsf_free(&m_colours);
++    m_soc.reset();
 +    avcodec_free_context(&m_video);
++    avcodec_parameters_free(&m_format);
 +    avcodec_free_context(&m_audio);
 +    for (auto *list : {&m_early}) {
 +        for (AVPacket *packet : *list) {
@@ -800,10 +886,10 @@ index 0000000..3440358
 +}
 diff --git a/src/plasmacamera/moviewriter.h b/src/plasmacamera/moviewriter.h
 new file mode 100644
-index 0000000..ccc905b
+index 0000000..e4cd0ec
 --- /dev/null
 +++ b/src/plasmacamera/moviewriter.h
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,103 @@
 +// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -820,13 +906,17 @@ index 0000000..ccc905b
 +#include <cstdint>
 +#include <deque>
 +#include <functional>
++#include <memory>
 +#include <mutex>
 +#include <string>
 +#include <thread>
 +#include <vector>
 +
++#include "v4l2encoder.h"
++
 +struct AVBSFContext;
 +struct AVCodecContext;
++struct AVCodecParameters;
 +struct AVFormatContext;
 +struct AVFrame;
 +struct AVPacket;
@@ -866,10 +956,13 @@ index 0000000..ccc905b
 +    void encodeVideo();
 +    void recordAudio();
 +    bool openVideo(int width, int height);
-+    bool encode(AVFrame *frame);
++    bool openSoftware(int width, int height);
++    void describeColours(AVCodecParameters *parameters) const;
++    bool encode(AVFrame *frame); // nullptr: what is left
++    bool encodeSoc(AVFrame *frame);
 +    bool writeVideo(AVPacket *packet);
 +    bool start(const std::vector<uint8_t> &headers);
-+    bool write(AVPacket *packet, const AVCodecContext *codec, const AVStream *stream);
++    bool write(AVPacket *packet, const AVStream *stream); // times of the encoder: 1/90000 s, or 1/48000 s
 +    void fail(const std::string &what, int error = 0);
 +
 +    const Options m_options;
@@ -890,12 +983,410 @@ index 0000000..ccc905b
 +    std::vector<AVPacket *> m_early;
 +    bool m_started = false;
 +
-+    AVCodecContext *m_video = nullptr, *m_audio = nullptr;
++    std::unique_ptr<V4l2Encoder> m_soc; // the encoder of the SoC, or
++    AVCodecContext *m_video = nullptr; // another one
++    AVCodecParameters *m_format = nullptr; // of the video
++    AVCodecContext *m_audio = nullptr;
 +    AVBSFContext *m_colours = nullptr;
 +    std::vector<uint8_t> m_headers; // sent apart from the first image
 +    std::string m_encoder;
 +
 +    std::thread m_videoThread, m_audioThread;
++};
+diff --git a/src/plasmacamera/v4l2encoder.cpp b/src/plasmacamera/v4l2encoder.cpp
+new file mode 100644
+index 0000000..1002f6a
+--- /dev/null
++++ b/src/plasmacamera/v4l2encoder.cpp
+@@ -0,0 +1,326 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "v4l2encoder.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <cmath>
++#include <cstring>
++
++#include <fcntl.h>
++#include <linux/videodev2.h>
++#include <poll.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++namespace
++{
++
++constexpr uint32_t kRaw = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, kStream = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++
++int xioctl(int fd, unsigned long request, void *argument)
++{
++    int result;
++    do {
++        result = ioctl(fd, request, argument);
++    } while (result < 0 && errno == EINTR);
++    return result;
++}
++
++bool offers(int fd, uint32_t type, uint32_t format)
++{
++    v4l2_fmtdesc description{};
++    description.type = type;
++    for (; !xioctl(fd, VIDIOC_ENUM_FMT, &description); description.index++) {
++        if (description.pixelformat == format) {
++            return true;
++        }
++    }
++    return false;
++}
++
++}
++
++V4l2Encoder::~V4l2Encoder()
++{
++    close();
++}
++
++bool V4l2Encoder::fail(const char *what)
++{
++    m_error = std::string(what) + ": " + strerror(errno);
++    return false;
++}
++
++bool V4l2Encoder::control(uint32_t id, int32_t value)
++{
++    v4l2_control c{id, value};
++    return !xioctl(m_fd, VIDIOC_S_CTRL, &c);
++}
++
++bool V4l2Encoder::open(const Settings &settings)
++{
++    close();
++    m_error = "no encoder";
++    const uint32_t codec = settings.hevc ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264;
++    for (int i = 0; i < 64; i++) {
++        m_fd = ::open(("/dev/video" + std::to_string(i)).c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
++        if (m_fd < 0) {
++            continue;
++        }
++        v4l2_capability capability{};
++        if (!xioctl(m_fd, VIDIOC_QUERYCAP, &capability) && (capability.device_caps & V4L2_CAP_VIDEO_M2M_MPLANE) && offers(m_fd, kStream, codec)
++            && offers(m_fd, kRaw, V4L2_PIX_FMT_NV12)) {
++            if (configure(settings)) {
++                return true;
++            }
++            close();
++            return false;
++        }
++        ::close(m_fd);
++        m_fd = -1;
++    }
++    return false;
++}
++
++bool V4l2Encoder::configure(const Settings &settings)
++{
++    m_width = settings.width;
++    m_height = settings.height;
++
++    v4l2_format coded{};
++    coded.type = kStream;
++    coded.fmt.pix_mp.width = settings.width;
++    coded.fmt.pix_mp.height = settings.height;
++    coded.fmt.pix_mp.pixelformat = settings.hevc ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264;
++    coded.fmt.pix_mp.num_planes = 1;
++    v4l2_format raw{};
++    raw.type = kRaw;
++    raw.fmt.pix_mp.width = settings.width;
++    raw.fmt.pix_mp.height = settings.height;
++    raw.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
++    raw.fmt.pix_mp.num_planes = 1;
++    raw.fmt.pix_mp.field = V4L2_FIELD_NONE;
++    raw.fmt.pix_mp.colorspace = V4L2_COLORSPACE_REC709;
++    raw.fmt.pix_mp.ycbcr_enc = V4L2_YCBCR_ENC_601;
++    raw.fmt.pix_mp.quantization = V4L2_QUANTIZATION_LIM_RANGE;
++    raw.fmt.pix_mp.xfer_func = V4L2_XFER_FUNC_709;
++    if (xioctl(m_fd, VIDIOC_S_FMT, &coded) || xioctl(m_fd, VIDIOC_S_FMT, &raw)) {
++        return fail("format");
++    }
++    m_stride = raw.fmt.pix_mp.plane_fmt[0].bytesperline;
++    m_lines = raw.fmt.pix_mp.height;
++    if (static_cast<int>(m_stride) < m_width || static_cast<int>(m_lines) < m_height || raw.fmt.pix_mp.plane_fmt[0].sizeimage < m_stride * m_lines * 3 / 2) {
++        errno = ERANGE;
++        return fail("size of the images");
++    }
++
++    /* What is seen of the lines and columns added for the encoder */
++    v4l2_selection crop{};
++    crop.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
++    crop.target = V4L2_SEL_TGT_CROP;
++    crop.r = {0, 0, static_cast<uint32_t>(m_width), static_cast<uint32_t>(m_height)};
++    if (xioctl(m_fd, VIDIOC_S_SELECTION, &crop) && (static_cast<int>(raw.fmt.pix_mp.width) != m_width || static_cast<int>(m_lines) != m_height)) {
++        return fail("crop");
++    }
++
++    v4l2_streamparm rate{};
++    rate.type = kRaw;
++    rate.parm.output.timeperframe = {1000, static_cast<uint32_t>(std::lround(settings.fps * 1000))};
++    xioctl(m_fd, VIDIOC_S_PARM, &rate);
++    control(V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
++    control(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
++    control(V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, std::min(settings.bitrate / 2 * 3, 100000000));
++    control(V4L2_CID_MPEG_VIDEO_BITRATE, std::min(settings.bitrate, 100000000));
++    control(V4L2_CID_MPEG_VIDEO_GOP_SIZE, settings.gop);
++    control(V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
++
++    if (!map(kRaw, 6, m_images) || !map(kStream, 6, m_coded)) {
++        return false;
++    }
++    for (size_t i = 0; i < m_images.size(); i++) {
++        m_free.push_back(static_cast<int>(i));
++    }
++    for (size_t i = 0; i < m_coded.size(); i++) {
++        v4l2_plane plane{};
++        v4l2_buffer buffer{};
++        buffer.type = kStream;
++        buffer.memory = V4L2_MEMORY_MMAP;
++        buffer.index = static_cast<uint32_t>(i);
++        buffer.m.planes = &plane;
++        buffer.length = 1;
++        if (xioctl(m_fd, VIDIOC_QBUF, &buffer)) {
++            return fail("coded buffer");
++        }
++    }
++    for (uint32_t type : {kRaw, kStream}) {
++        if (xioctl(m_fd, VIDIOC_STREAMON, &type)) {
++            return fail("start");
++        }
++    }
++    return true;
++}
++
++bool V4l2Encoder::map(uint32_t type, int count, std::vector<Buffer> &buffers)
++{
++    v4l2_requestbuffers request{};
++    request.type = type;
++    request.memory = V4L2_MEMORY_MMAP;
++    request.count = static_cast<uint32_t>(count);
++    if (xioctl(m_fd, VIDIOC_REQBUFS, &request) || !request.count) {
++        return fail("buffers");
++    }
++    for (uint32_t i = 0; i < request.count; i++) {
++        v4l2_plane plane{};
++        v4l2_buffer buffer{};
++        buffer.type = type;
++        buffer.memory = V4L2_MEMORY_MMAP;
++        buffer.index = i;
++        buffer.m.planes = &plane;
++        buffer.length = 1;
++        if (xioctl(m_fd, VIDIOC_QUERYBUF, &buffer)) {
++            return fail("buffer");
++        }
++        void *data = mmap(nullptr, plane.length, PROT_READ | PROT_WRITE, MAP_SHARED, m_fd, plane.m.mem_offset);
++        if (data == MAP_FAILED) {
++            return fail("mmap");
++        }
++        buffers.push_back({static_cast<uint8_t *>(data), plane.length});
++    }
++    return true;
++}
++
++bool V4l2Encoder::take(const Coded &coded, bool wait, bool *last)
++{
++    if (wait) {
++        /* Something of either side; an encoder that says nothing for 3 s is lost */
++        pollfd p{m_fd, static_cast<short>(POLLIN | (last ? 0 : POLLOUT)), 0};
++        const int ready = poll(&p, 1, 3000);
++        if (ready <= 0) {
++            errno = ready ? errno : ETIMEDOUT;
++            return fail("no answer");
++        }
++    }
++    while (true) {
++        v4l2_plane plane{};
++        v4l2_buffer buffer{};
++        buffer.type = kStream;
++        buffer.memory = V4L2_MEMORY_MMAP;
++        buffer.m.planes = &plane;
++        buffer.length = 1;
++        if (xioctl(m_fd, VIDIOC_DQBUF, &buffer)) {
++            if (errno == EPIPE && last) {
++                *last = true;
++                break;
++            }
++            if (errno == EAGAIN) {
++                break;
++            }
++            return fail("coded image");
++        }
++        const size_t offset = std::min<size_t>(plane.data_offset, plane.bytesused);
++        const bool good = !(buffer.flags & V4L2_BUF_FLAG_ERROR);
++        const int64_t time = buffer.timestamp.tv_sec * 1000000LL + buffer.timestamp.tv_usec;
++        if (good && plane.bytesused > offset
++            && !coded(m_coded[buffer.index].data + offset, plane.bytesused - offset, time, buffer.flags & V4L2_BUF_FLAG_KEYFRAME)) {
++            errno = EIO;
++            return fail("writing");
++        }
++        if (last && (buffer.flags & V4L2_BUF_FLAG_LAST)) {
++            *last = true;
++            break;
++        }
++        plane = {};
++        if (xioctl(m_fd, VIDIOC_QBUF, &buffer)) {
++            return fail("coded buffer");
++        }
++    }
++    while (true) {
++        v4l2_plane plane{};
++        v4l2_buffer buffer{};
++        buffer.type = kRaw;
++        buffer.memory = V4L2_MEMORY_MMAP;
++        buffer.m.planes = &plane;
++        buffer.length = 1;
++        if (xioctl(m_fd, VIDIOC_DQBUF, &buffer)) {
++            return errno == EAGAIN || errno == EPIPE ? true : fail("image");
++        }
++        m_free.push_back(static_cast<int>(buffer.index));
++    }
++}
++
++bool V4l2Encoder::encode(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int64_t time, const Coded &coded)
++{
++    if (!take(coded, false)) {
++        return false;
++    }
++    while (m_free.empty()) {
++        if (!take(coded, true)) {
++            return false;
++        }
++    }
++    const int index = m_free.back();
++    m_free.pop_back();
++    uint8_t *out = m_images[index].data;
++    for (int j = 0; j < m_height; j++) {
++        memcpy(out + j * m_stride, y + j * stride, m_width);
++    }
++    out += m_stride * m_lines;
++    for (int j = 0; j < m_height / 2; j++) {
++        memcpy(out + j * m_stride, uv + j * uvStride, m_width);
++    }
++
++    v4l2_plane plane{};
++    plane.bytesused = static_cast<uint32_t>(m_stride * m_lines * 3 / 2);
++    plane.length = static_cast<uint32_t>(m_images[index].size);
++    v4l2_buffer buffer{};
++    buffer.type = kRaw;
++    buffer.memory = V4L2_MEMORY_MMAP;
++    buffer.index = static_cast<uint32_t>(index);
++    buffer.m.planes = &plane;
++    buffer.length = 1;
++    buffer.field = V4L2_FIELD_NONE;
++    buffer.timestamp.tv_sec = time / 1000000;
++    buffer.timestamp.tv_usec = time % 1000000;
++    return !xioctl(m_fd, VIDIOC_QBUF, &buffer) || fail("image");
++}
++
++bool V4l2Encoder::finish(const Coded &coded)
++{
++    if (m_fd < 0) {
++        return true;
++    }
++    v4l2_encoder_cmd stop{};
++    stop.cmd = V4L2_ENC_CMD_STOP;
++    if (xioctl(m_fd, VIDIOC_ENCODER_CMD, &stop)) {
++        return fail("stop");
++    }
++    bool last = false;
++    while (!last) {
++        if (!take(coded, true, &last)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++void V4l2Encoder::close()
++{
++    if (m_fd < 0) {
++        return;
++    }
++    for (uint32_t type : {kRaw, kStream}) {
++        xioctl(m_fd, VIDIOC_STREAMOFF, &type);
++    }
++    for (auto *buffers : {&m_images, &m_coded}) {
++        for (const Buffer &buffer : *buffers) {
++            munmap(buffer.data, buffer.size);
++        }
++        buffers->clear();
++    }
++    m_free.clear();
++    ::close(m_fd);
++    m_fd = -1;
++}
+diff --git a/src/plasmacamera/v4l2encoder.h b/src/plasmacamera/v4l2encoder.h
+new file mode 100644
+index 0000000..0daaced
+--- /dev/null
++++ b/src/plasmacamera/v4l2encoder.h
+@@ -0,0 +1,57 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <string>
++#include <vector>
++
++/*
++ * The video encoder of the SoC (V4L2 stateful encoder). Not through FFmpeg:
++ * its wrapper reads past the end of the images when the encoder wants more
++ * lines than there are, and asks for parameters that this one refuses.
++ */
++class V4l2Encoder
++{
++public:
++    struct Settings {
++        bool hevc = false;
++        int width = 0, height = 0;
++        float fps = 30;
++        int bitrate = 0; // bit/s
++        int gop = 30;
++    };
++    /* A coded image; the first one starts with the parameter sets */
++    using Coded = std::function<bool(const uint8_t *data, size_t size, int64_t time, bool key)>;
++
++    ~V4l2Encoder();
++
++    bool open(const Settings &settings); // false: none, or not that
++    /* NV12, 16-235 BT.601; time in us. Blocks while the encoder is full */
++    bool encode(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int64_t time, const Coded &coded);
++    bool finish(const Coded &coded); // the images still inside
++    void close();
++
++    const std::string &error() const { return m_error; }
++
++private:
++    struct Buffer {
++        uint8_t *data = nullptr;
++        size_t size = 0;
++    };
++    bool configure(const Settings &settings);
++    bool fail(const char *what);
++    bool map(uint32_t type, int count, std::vector<Buffer> &buffers);
++    bool take(const Coded &coded, bool wait, bool *last = nullptr); // coded images that are ready
++    bool control(uint32_t id, int32_t value);
++
++    int m_fd = -1;
++    int m_width = 0, m_height = 0;
++    size_t m_stride = 0, m_lines = 0;
++    std::vector<Buffer> m_images, m_coded;
++    std::vector<int> m_free;
++    std::string m_error;
 +};
 diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
 index fc5a37c..982717a 100644
