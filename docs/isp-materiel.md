@@ -1068,3 +1068,15 @@ conteneur et l'EXIF (`heifwriter.cpp`). Sur cinq photos prises en JPEG 100, à Q
 - **DNG** : après la rafale, une configuration brute seule (`StreamRole::Raw`), 4e image gardée, exposition reprise par
   libcamera. Écrit par `dngwriter.cpp`, 10 bits non compressés, noir 64. Vérifié avec LibRaw sur un fichier synthétique, et
   sur des photos : les trois couleurs s'équilibrent à 6 % près avec la balance enregistrée (HP1).
+
+## Mode portrait : étude (28 déc. 2026, rien d'installé)
+
+- **Détourage** : RobustVideoMatting (MobileNetV3, 7,5 Mo en fp16) donne un masque à bords doux, meilleur que
+  u2netp et U²-Net humain sur le portrait d'essai. OpenCV 5.1, déjà présent, l'exécute seul (écart de 0,0005 avec ONNX Runtime ;
+  demander les six sorties à `forward`). Sur le processeur du téléphone : 0,33 s en 768 × 1024.
+- **Flou** : disque en lumière linéaire, 0,05 s au quart de la taille pour 12 Mpx. Le fond se floute sans les pixels du
+  sujet (poids 1 - masque), sinon une auréole entoure la personne.
+- **Phase** (4096 × 2304, scène d'intérieur, 12 images) : décalage mesuré à 0,03-0,05 pixel près par zone, pour des écarts de
+  profondeur de 0,6 à 0,9 pixel, mais 20 à 34 % des zones seulement sont exploitables (il faut des contours verticaux et de la
+  lumière). Assez pour dire si un objet est au niveau du sujet ou derrière lui, pas pour une carte de profondeur complète.
+- **Limite du modèle seul** : les personnes uniquement ; un objet tenu en main part dans le flou.
