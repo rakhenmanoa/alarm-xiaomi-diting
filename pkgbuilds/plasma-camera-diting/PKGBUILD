@@ -5,7 +5,7 @@
 pkgname=plasma-camera-diting
 _tag=v26.08.2
 pkgver=26.08.2
-pkgrel=44
+pkgrel=45
 pkgdesc="Appareil photo de Plasma Mobile, aperçu réduit et photos en pleine résolution (Xiaomi diting)"
 arch=(aarch64)
 url="https://invent.kde.org/plasma-mobile/plasma-camera"
@@ -42,8 +42,9 @@ source=("plasma-camera::git+https://github.com/KDE/plasma-camera.git#tag=${_tag}
         0024-Optical-stabilisation-of-the-main-camera-diting.patch
         0025-No-pink-nor-blue-on-the-finest-details-fusion-after-.patch
         0026-Video-with-the-encoder-of-the-SoC-from-the-images-of.patch
+        0027-Zoom-during-the-videos-diting.patch
         72-lampe-camera.rules)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd plasma-camera
@@ -82,6 +83,7 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0024-Optical-stabilisation-of-the-main-camera-diting.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0025-No-pink-nor-blue-on-the-finest-details-fusion-after-.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0026-Video-with-the-encoder-of-the-SoC-from-the-images-of.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0027-Zoom-during-the-videos-diting.patch"
 }
 
 build() {

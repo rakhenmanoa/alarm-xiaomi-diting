@@ -103,7 +103,7 @@ oublier. Sources en bas de page.
 | Flash double LED bicolore | 🟡 | une seule voie pilotée (patch `0912`) ; la seconde teinte et le flash synchronisé à la prise de vue manquent |
 | Ultra grand-angle, mise au point fixe (infini) ; macro, mise au point fixe (~4 cm) | ✅ | rien à piloter |
 | Stabilisation électronique (EIS, gyroscope) | 🟡 | viseur zoomé de la caméra principale (`plasma-camera-diting` 0023) : gyroscope à 416 Hz, tremblement divisé par 4 à 6 sur un enregistrement en main rejoué ; rien à 1× ni à 2× exactement ; vidéo à faire |
-| Vidéo 1080p et 4K, 30 et 60 i/s, son AAC | ✅ | `plasma-camera-diting` 0026, encodeur `qcom_iris` (noyau 0953, `encoder=1`) ; aucune image perdue ; caméra changeable en cours de vidéo ; zoom 2× du capteur en 4K à 30 i/s ; 4K sur la principale seulement |
+| Vidéo 1080p et 4K, 30 et 60 i/s, son AAC | ✅ | `plasma-camera-diting` 0026, encodeur `qcom_iris` (noyau 0953, `encoder=1`) ; aucune image perdue ; caméra et zoom changeables en cours de vidéo (0027, taille fixe) ; zoom 2× du capteur en 4K à 30 i/s ; 4K sur la principale seulement |
 | Vidéo 8K (7680 × 4320) à 30 i/s, HEVC | ✅ | 28 déc. 2026, mieux que les 24 i/s d'HyperOS ; noyau 0954 et 0955, `bps-params-7680x4320.bin` ; 1 384 images de suite sans perte ; mise au point par phase (libcamera 0045) |
 | Ralentis jusqu'à 240 i/s, HDR10+ | ⬜ | modes 120 et 240 i/s du HP1 en 1080p |
 | Ralenti jusqu'à 1920 i/s (résolution réduite) | ⬜ | sans doute interpolé ou mode capteur dédié, faible priorité |
