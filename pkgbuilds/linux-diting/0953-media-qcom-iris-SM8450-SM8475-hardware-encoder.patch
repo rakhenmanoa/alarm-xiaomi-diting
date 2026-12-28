@@ -15,10 +15,28 @@ Also: Iris2 encoder buffer sizes, one DPB for each reconstructed frame, crop
 on the bitstream port only, CSC and SECURE properties, DRAIN answered without
 flags, and no wait on the interrupt thread while the VPU is powered off.
 
+The encoder is registered with qcom_iris.encoder=1 only, until it is proven here.
+
 Co-developed-by: Martin Farias
 Co-developed-by: Mingxuan Guo
 Co-developed-by: wkai343
 ---
+--- a/arch/arm64/boot/dts/qcom/sm8450.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8450.dtsi
+@@ -3288,6 +3288,13 @@
+ 			 */
+ 			status = "disabled";
+ 
++			/* Encoder ARP buffer, isolated in CP_NON_PIXEL */
++			secure-non-pixel {
++				compatible = "qcom,sm8450-iris-cp-nonpixel";
++				iommus = <&apps_smmu 0x2184 0x400>;
++				dma-noncoherent;
++			};
++
+ 			iris_opp_table: opp-table {
+ 				compatible = "operating-points-v2";
+ 
 --- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.h
 +++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.h
 @@ -6,9 +6,12 @@
@@ -159,22 +177,6 @@ Co-developed-by: wkai343
  
  	return &qsmmu->smmu;
  }
---- a/arch/arm64/boot/dts/qcom/sm8450.dtsi
-+++ b/arch/arm64/boot/dts/qcom/sm8450.dtsi
-@@ -3288,6 +3288,13 @@
- 			 */
- 			status = "disabled";
- 
-+			/* Encoder ARP buffer, isolated in CP_NON_PIXEL */
-+			secure-non-pixel {
-+				compatible = "qcom,sm8450-iris-cp-nonpixel";
-+				iommus = <&apps_smmu 0x2184 0x400>;
-+				dma-noncoherent;
-+			};
-+
- 			iris_opp_table: opp-table {
- 				compatible = "operating-points-v2";
- 
 --- a/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
 +++ b/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
 @@ -2397,6 +2397,122 @@
@@ -323,19 +325,33 @@ Co-developed-by: wkai343
  #include <linux/pm_domain.h>
  #include <linux/pm_opp.h>
  #include <linux/pm_runtime.h>
-@@ -206,6 +208,11 @@
+@@ -201,11 +203,25 @@
+ 	return ret;
+ }
+ 
++/*
++ * With isolated_arp only: a firmware that hangs in the encoder resets the SoC,
++ * so that the encoder is asked for until it is proven on the device.
++ */
++static bool encoder;
++module_param(encoder, bool, 0444);
++MODULE_PARM_DESC(encoder, "Register the encoder on SM8450/SM8475 (default: N)");
++
+ static int iris_register_video_device(struct iris_core *core, enum domain_type type)
+ {
  	struct video_device *vdev;
  	int ret;
  
 +	if (type == ENCODER && core->iris_platform_data->isolated_arp && !core->arp_dev) {
-+		dev_warn(core->dev, "no isolated ARP context, exposing decoder only\n");
++		dev_info(core->dev, "%s, exposing decoder only\n",
++			 encoder ? "no isolated ARP context" : "encoder not asked for");
 +		return 0;
 +	}
 +
  	vdev = video_device_alloc();
  	if (!vdev)
  		return -ENOMEM;
-@@ -251,9 +258,11 @@
+@@ -251,9 +267,11 @@
  	if (!core)
  		return;
  
@@ -348,7 +364,7 @@ Co-developed-by: wkai343
  
  	video_unregister_device(core->vdev_dec);
  	video_unregister_device(core->vdev_enc);
-@@ -274,6 +283,69 @@
+@@ -274,6 +292,69 @@
  	iris_core_init(core);
  }
  
@@ -418,17 +434,17 @@ Co-developed-by: wkai343
  static int iris_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -324,6 +396,9 @@
+@@ -324,6 +405,9 @@
  	if (ret)
  		return ret;
  
-+	if (core->iris_platform_data->isolated_arp)
++	if (core->iris_platform_data->isolated_arp && encoder)
 +		core->arp_dev = iris_arp_init(dev);
 +
  	ret = iris_reserve_iova_region(dev, &core->iova_state, IRIS_NP_RESERVE_IOVA_START,
  				       IRIS_NP_RESERVE_IOVA_SIZE);
  	if (ret)
-@@ -337,11 +412,9 @@
+@@ -337,11 +421,9 @@
  	if (ret)
  		goto err_v4l2_unreg;
  
@@ -443,7 +459,7 @@ Co-developed-by: wkai343
  
  	platform_set_drvdata(pdev, core);
  
-@@ -474,6 +547,21 @@
+@@ -474,6 +556,21 @@
  	},
  };
  
