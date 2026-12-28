@@ -1,0 +1,151 @@
+From 4544b9f618f8af63c71466eafb19a6a1301739d5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 22:18:53 +0300
+Subject: [PATCH] Steady videos with the wide camera, shorter exposures for
+ portraits (diting)
+
+A tenth of its image makes up for the movements measured by the gyroscope: this
+lens has no optical stabilisation. Portraits in the dark: 60 ms at most.
+---
+ src/camerasettings.kcfg            |  3 +++
+ src/contents/ui/SettingsDialog.qml |  7 +++++++
+ src/plasmacamera/worker.cpp        | 26 ++++++++++++++++++++------
+ src/plasmacamera/worker.h          |  3 +++
+ 4 files changed, 33 insertions(+), 6 deletions(-)
+
+diff --git a/src/camerasettings.kcfg b/src/camerasettings.kcfg
+index 4d95430..5996a37 100644
+--- a/src/camerasettings.kcfg
++++ b/src/camerasettings.kcfg
+@@ -40,6 +40,9 @@
+         <entry key="highResolution" type="bool">
+             <default>false</default> <!-- photos of the largest size of the sensor -->
+         </entry>
++        <entry key="steadyVideo" type="bool">
++            <default>true</default> <!-- videos: a tenth of the image makes up for the movements of the hand, without optical stabilisation -->
++        </entry>
+         <entry key="lampFrequency" type="int">
+             <default>50</default> <!-- mains, Hz: exposures without bands under the lamps; 0: any -->
+         </entry>
+diff --git a/src/contents/ui/SettingsDialog.qml b/src/contents/ui/SettingsDialog.qml
+index 851320c..7b022f6 100644
+--- a/src/contents/ui/SettingsDialog.qml
++++ b/src/contents/ui/SettingsDialog.qml
+@@ -29,6 +29,13 @@ Kirigami.MenuDialog {
+             }
+         },
+ 
++        Kirigami.Action {
++            text: CameraSettings.steadyVideo ? i18n("Steady videos of the wide camera: on") : i18n("Steady videos of the wide camera: off, whole image")
++            icon.name: "camera-video-symbolic"
++
++            onTriggered: CameraSettings.steadyVideo = !CameraSettings.steadyVideo
++        },
++
+         Kirigami.Action {
+             text: CameraSettings.lampFrequency > 0 ? i18n("Flicker of the lamps: %1 Hz", CameraSettings.lampFrequency) : i18n("Flicker of the lamps: ignored")
+             icon.name: "lighttable"
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 49fd329..1b2e850 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -161,6 +161,7 @@ static int availableMemoryMB()
+  */
+ static constexpr float kNightGain = 0.35f;
+ static constexpr float kNightLongest = 400;
++static constexpr float kNightPortrait = 60; // ms
+ static constexpr float kNightBlur = 2.5f;
+ static constexpr float kNightTotal = 3000;
+ static constexpr float kNightMean = 80;
+@@ -170,8 +171,10 @@ static constexpr int kNightWait = 14;
+ static constexpr struct {
+     const char *model;
+     float focal;
+-} kStabilized[] = {{"s5khp1", 0.73f}};
+-static constexpr int64_t kReadoutWide = 15000000, kReadout = 30000000, kReadoutZoom = 19500000;
++    bool optical;
++    int64_t wide, tall;
++} kStabilized[] = {{"s5khp1", 0.73f, true, 15000000, 30000000}, {"s5k4h7", 0.4825f, false, 24200000, 32250000}};
++static constexpr int64_t kReadoutZoom = 19500000; // the 2x mode of the first one
+ 
+ static int burstLength(float mean)
+ {
+@@ -614,6 +617,11 @@ void Worker::followZoom(int64_t time)
+     m_zoomTime = time;
+ }
+ 
++bool Worker::steadyVideo() const
++{
++    return m_focal > 0 && !m_opticalLens && !m_videoSize.isNull() && Stabilizer::wanted() && CameraSettings::self()->steadyVideo();
++}
++
+ QRect Worker::viewPart(float zoom) const
+ {
+     // 2x zoom of the sensor, 4:3: a 16:9 part for the videos. And the encoder
+@@ -622,7 +630,7 @@ QRect Worker::viewPart(float zoom) const
+     if (m_videoSize.isNull() || (!tall && m_size.width() % 128 == 0)) {
+         return zoomRect(m_size, zoom);
+     }
+-    const int width = m_size.width() / 128 * 128;
++    const int width = static_cast<int>(static_cast<float>(m_size.width()) * (steadyVideo() ? 0.905f : 1)) / 128 * 128;
+     const QSize video = tall ? QSize(3840, 2160) : QSize(width, width * 9 / 16 / 2 * 2);
+     return zoomRect(video, zoom).translated((m_size.width() - video.width()) / 4 * 2, (m_size.height() - video.height()) / 4 * 2);
+ }
+@@ -879,8 +887,10 @@ void Worker::planNight()
+     // Brighter, unless the user wants it darker
+     const bool darker = m_settings.isSetExposureValue() && m_settings.getExposureValue() < 0;
+     const float light = darker ? 1 : std::clamp(std::pow(kNightMean / std::max(m_viewMean, 1.0f), 2.2f), 1.0f, 4.0f);
++    // Nobody keeps as still as a room
++    const float longest = m_portrait ? kNightPortrait : kNightLongest;
+     // Not longer than the lowest gain needs
+-    const float time = std::min({kNightBlur / std::max(speed, 0.0001f), kNightLongest, m_viewExposure * m_viewGain * light});
++    const float time = std::min({kNightBlur / std::max(speed, 0.0001f), longest, m_viewExposure * m_viewGain * light});
+     if (time < 1.7f * m_viewExposure) {
+         qInfo() << "Night: the phone moves by" << speed * 1000 << "pixels a second, normal exposures";
+         return;
+@@ -1167,7 +1177,7 @@ Stabilizer::Shift Worker::stabilize(const QRect &part, const libcamera::Request
+     const int64_t exposure = request->metadata().get(libcamera::controls::ExposureTime).value_or(0) * 1000LL;
+     const int64_t time = request->metadata().get(libcamera::controls::SensorTimestamp).value_or(0) - exposure / 2;
+     const bool wide = m_size.width() * 3 > m_size.height() * 4;
+-    const int64_t readout = closer ? kReadoutZoom : wide ? kReadoutWide : kReadout;
++    const int64_t readout = closer ? kReadoutZoom : wide ? m_readoutWide : m_readoutTall;
+     const float focal = m_focal * static_cast<float>(m_size.width()) * (closer ? Settings::kSensorZoom : 1);
+     return m_stabilizer.follow(time, m_size, part, focal, m_rotation, readout);
+ }
+@@ -1441,14 +1451,18 @@ bool Worker::startViewFinder()
+ {
+     const std::string model(m_camera->properties().get(libcamera::properties::Model).value_or(""));
+     m_focal = 0;
++    m_opticalLens = false;
+     for (const auto &lens : kStabilized) {
+         if (model.find(lens.model) != std::string::npos) {
+             m_focal = lens.focal;
++            m_opticalLens = lens.optical;
++            m_readoutWide = lens.wide;
++            m_readoutTall = lens.tall;
+         }
+     }
+     m_rotation = (360 - m_camera->properties().get(libcamera::properties::Rotation).value_or(0)) % 360;
+     // It goes on while the configuration changes for a photo
+-    if (m_focal > 0) {
++    if (m_opticalLens) {
+         m_optical.start();
+     } else {
+         m_optical.stop();
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index 0ab68eb..954c039 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -180,6 +180,9 @@ private:
+     Stabilizer m_stabilizer;
+     OpticalStabilizer m_optical;
+     std::vector<uint8_t> m_shifted;
++    bool steadyVideo() const; // some margin around the videos for that
++    bool m_opticalLens = false; // its own stabilisation is enough
++    int64_t m_readoutWide = 0, m_readoutTall = 0; // ns, of the 16:9 and 4:3 images
+     float m_focal = 0; // of the lens, in widths of its whole image; 0: not known
+     int m_rotation = 0; // clockwise, of the display // from the NV12 of the hardware ISP
+     void recycleRequest(libcamera::Request *request);
+-- 
+2.43.0
+

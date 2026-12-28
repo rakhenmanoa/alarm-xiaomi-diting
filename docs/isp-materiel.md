@@ -1101,3 +1101,15 @@ libcamera 0049 (`AeFlickerMode`, `AeFlickerPeriod`), `plasma-camera-diting` 0033
   l'autre de 3,8 % à 15 ms, 1,5 % à 10 ms, 1,3 % à 20 ms ; en automatique, 2,2 % sans protection et 0,9 % avec.
 - Les vidéos de l'ISP matériel fixent maintenant la cadence du capteur (`FrameDurationLimits`) : à 30 i/s, la pose monte à
   30 ms dans le noir au lieu de 16,5 ; à 60 i/s, elle descend à 10 ms.
+
+## Vidéos stables à l'ultra grand-angle (28 déc. 2026)
+
+`plasma-camera-diting` 0034, réglage « Steady videos of the wide camera », actif par défaut. Cette caméra n'a pas de stabilisation
+optique : la vidéo prend 2944 × 1656 pixels des 3264 × 1836, et le reste suit le gyroscope (`stabilizer.cpp`).
+
+- **Focale** : 1575 pixels au centre (0,4825 de la largeur), mesurée sans bouger le téléphone, en comparant la même scène avec la
+  caméra principale (0,73) : 577 points concordants, échelle 1,053, rotation 0,26°. Les deux capteurs ont la même orientation.
+- **Lecture** : 13,2 µs par ligne, 24,2 ms en 16:9, 32,3 ms en 4:3 (corrige aussi la déformation des lignes).
+- Marge : 160 pixels de chaque côté, environ 6° au centre. La distorsion de l'objectif n'est pas prise en compte : les bords peuvent
+  onduler.
+- **Portraits** de nuit : poses limitées à 60 ms au lieu de 400.
