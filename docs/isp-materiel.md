@@ -1090,3 +1090,14 @@ conteneur et l'EXIF (`heifwriter.cpp`). Sur cinq photos prises en JPEG 100, à Q
   Portraits d'essai : 0,94 à 0,97 ; pièce sombre sans portrait : 0,03 à 0,56, une fois 0,82.
 - **Bords** : filtre guidé par la photo pleine taille, couleurs du sujet corrigées de celles du fond.
 - Le réseau est téléchargé par le PKGBUILD depuis la page de ses auteurs (code en GPL-3.0, licence des poids non précisée).
+
+## Anti-scintillement (28 déc. 2026)
+
+libcamera 0049 (`AeFlickerMode`, `AeFlickerPeriod`), `plasma-camera-diting` 0033, réglage 50 Hz par défaut.
+
+- La pose est un nombre entier de périodes de la lampe dès que la lumière en permet une ; en dessous, elle est laissée
+  telle quelle. Dans le noir, l'ISP matériel descend à deux périodes : 20 ms, 50 i/s dans l'aperçu au lieu de 16,5 ms à 60.
+- Essai avec la lampe du téléphone allumée et éteinte 100 fois par seconde (`white:flash`) : variation des lignes d'une image à
+  l'autre de 3,8 % à 15 ms, 1,5 % à 10 ms, 1,3 % à 20 ms ; en automatique, 2,2 % sans protection et 0,9 % avec.
+- Les vidéos de l'ISP matériel fixent maintenant la cadence du capteur (`FrameDurationLimits`) : à 30 i/s, la pose monte à
+  30 ms dans le noir au lieu de 16,5 ; à 60 i/s, elle descend à 10 ms.

@@ -1,0 +1,171 @@
+From 6466d9d0c20c2a96dd41f6a7d37a3809f6cd8d55 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 21:57:23 +0300
+Subject: [PATCH] pipeline, ipa: simple: Exposures without the flicker of the
+ lamps (diting)
+
+AeFlickerMode and AeFlickerPeriod: the exposure is a whole number of periods,
+as long as the light allows one. In the dark, the hardware ISP goes down to two
+periods, 50 images per second with 50 Hz lamps.
+---
+ src/ipa/simple/algorithms/agc.cpp        | 20 ++++++++++++++
+ src/ipa/simple/algorithms/agc.h          |  2 ++
+ src/libcamera/pipeline/simple/simple.cpp | 34 +++++++++++++++++++++---
+ 3 files changed, 53 insertions(+), 3 deletions(-)
+
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index 6723bec..55ffa99 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -84,6 +84,10 @@ int Agc::init(IPAContext &context, const YamlObject &tuningData)
+ {
+ 	context.ctrlMap[&controls::AeEnable] = ControlInfo(false, true, true);
+ 	context.ctrlMap[&controls::ExposureValue] = ControlInfo(-6.0f, 4.0f, 0.0f);
++	context.ctrlMap[&controls::AeFlickerMode] =
++		ControlInfo({ { ControlValue(controls::FlickerOff), ControlValue(controls::FlickerManual) } },
++			    ControlValue(controls::FlickerOff));
++	context.ctrlMap[&controls::AeFlickerPeriod] = ControlInfo(5000, 20000, 10000);
+ 	context.ctrlMap[&controls::ExposureTime] = ControlInfo(20, 200000, 10000);
+ 	context.ctrlMap[&controls::AnalogueGain] = ControlInfo(1.0f, 16.0f, 1.0f);
+ 	context.ctrlMap[&controls::FrameDurationLimits] =
+@@ -190,6 +194,16 @@ void Agc::splitExposure(IPAContext &context, double total,
+ 		gain = total / longMax;
+ 	}
+ 
++	/* Whole periods of the lamps: each line gets the same light */
++	if (!frozen_ && flicker_ > 0us && agc.lineDuration > 0us) {
++		const double period = flicker_ / agc.lineDuration;
++		const double periods = std::floor(exp / period + 0.01);
++		if (periods >= 1) {
++			exp = std::min(exp, periods * period);
++			gain = total / exp;
++		}
++	}
++
+ 	exposure = std::clamp<int32_t>(std::lround(exp), agc.exposureMin,
+ 				       exposureLongest(context));
+ 	gain = std::clamp(gain, gainMin, gainMax);
+@@ -210,6 +224,9 @@ void Agc::queueRequest([[maybe_unused]] IPAContext &context,
+ 		fixedGain_ = std::max(controls.get(controls::AnalogueGain).value_or(0.0f), 0.0f);
+ 	}
+ 
++	flicker_ = controls.get(controls::AeFlickerMode).value_or(controls::FlickerOff) == controls::FlickerManual ?
++		   std::max(controls.get(controls::AeFlickerPeriod).value_or(0), 0) * 1us : utils::Duration{ 0 };
++
+ 	const auto limits = controls.get(controls::FrameDurationLimits);
+ 	frameMin_ = limits ? (*limits)[0] * 1us : utils::Duration{ 0 };
+ 	frameMax_ = limits ? (*limits)[1] * 1us : utils::Duration{ 0 };
+@@ -232,6 +249,9 @@ void Agc::applyTotal(IPAContext &context)
+ 	splitExposure(context, total, agc.exposure, agc.again, agc.vblank);
+ 	const double sensor = exposureLongest(context) * limits.againMax;
+ 	agc.digital = std::clamp(total / sensor, 1.0, kDigitalMax);
++	/* What the periods of the lamps take away too */
++	if (!frozen_ && agc.again > 0.999 * limits.againMax)
++		agc.digital = std::clamp(total / (agc.exposure * agc.again), 1.0, kDigitalMax);
+ 	if (fixedTime_ > 0us && fixedGain_ > 0.0) {
+ 		agc.digital = 1.0;
+ 	} else if (fixedTime_ > 0us || fixedGain_ > 0.0) {
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 13a80ee..af173d9 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -56,6 +56,8 @@ private:
+ 	/* Chosen by the user, 0: left to the loop */
+ 	utils::Duration fixedTime_{ 0 };
+ 	double fixedGain_ = 0.0;
++	/* Light of the lamps, 0: not known */
++	utils::Duration flicker_{ 0 };
+ 	int32_t exposureLongest(const IPAContext &context) const;
+ 	int32_t vblankFor(const IPAContext &context, int32_t exposure) const;
+ 	/* Gain used before the frame is lengthened */
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index d36fd06..7e33697 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -321,6 +321,9 @@ public:
+ 	void bpsAeControls(const ControlList &controls);
+ 	void bpsAeSend(double total);
+ 	void bpsFrameLimits();
++	/* Period of the light of the lamps, in us, 0: not known; exposures without its bands */
++	int32_t bpsFlicker_ = 0;
++	int32_t bpsSteady(int32_t exposure) const;
+ 	/* Exposure (lines) and gain chosen by the user, 0: left to the loop */
+ 	std::pair<int32_t, int32_t> bpsFixed_ = { 0, 0 };
+ 	/* Same for the colour temperature, in K; -1: the gains stay as they are */
+@@ -947,6 +950,10 @@ int SimpleCameraData::init()
+ 					{ &controls::ExposureValue, ControlInfo(-6.0f, 4.0f, 0.0f) },
+ 					/* Both, with AeEnable off; cut to what the sensor can do */
+ 					{ &controls::ExposureTime, ControlInfo(20, 500000, 10000) },
++					{ &controls::AeFlickerMode, ControlInfo({ { ControlValue(controls::FlickerOff),
++										    ControlValue(controls::FlickerManual) } },
++										ControlValue(controls::FlickerOff)) },
++					{ &controls::AeFlickerPeriod, ControlInfo(5000, 20000, 10000) },
+ 					{ &controls::FrameDurationLimits, ControlInfo(INT64_C(33333), INT64_C(500000), INT64_C(33333)) },
+ 					{ &controls::AnalogueGain, ControlInfo(1.0f, 64.0f, 1.0f) },
+ 				};
+@@ -1460,6 +1467,9 @@ void SimpleCameraData::bpsFrameLimits()
+ 		const int fps = env ? std::atoi(env) : 60;
+ 		bpsVblankMin_ = bpsVblankDefault_;
+ 		dark = fps > 0 ? std::max(vblank(1.0 / fps), bpsVblankMin_) : bpsVblankMin_;
++		/* Two periods rather than one and what is lost: 50 fps for 50 Hz */
++		if (!env && bpsFlicker_)
++			dark = std::max(dark, vblank(2e-6 * bpsFlicker_ + (bpsExposureMargin_ + 2) * bpsLineTime_));
+ 		slow = std::max(vblank(1.0 / kBpsSlowFps), dark);
+ 	}
+ 	bpsExposureMax_ = height + dark - bpsExposureMargin_;
+@@ -2150,8 +2160,11 @@ void SimpleCameraData::bpsAeControls(const ControlList &controls)
+ 	const auto limits = controls.get(controls::FrameDurationLimits);
+ 	const std::array<int64_t, 2> asked = limits ? std::array<int64_t, 2>{ (*limits)[0], (*limits)[1] } :
+ 						      std::array<int64_t, 2>{ 0, 0 };
+-	if (asked != bpsLimits_) {
++	const int32_t flicker = controls.get(controls::AeFlickerMode).value_or(controls::FlickerOff) == controls::FlickerManual ?
++				std::clamp(controls.get(controls::AeFlickerPeriod).value_or(0), 0, 20000) : 0;
++	if (asked != bpsLimits_ || flicker != bpsFlicker_) {
+ 		bpsLimits_ = asked;
++		bpsFlicker_ = flicker;
+ 		bpsFrameLimits();
+ 		if (!frozen) {
+ 			std::tie(bpsExposure_, bpsGain_) = bpsAeSplit(bpsAeCorrected());
+@@ -2266,6 +2279,20 @@ std::pair<double, double> SimpleCameraData::bpsAeRange() const
+  * Exposure and gain for a product of the two: the longest exposure first,
+  * then the gain, then slower images if more light was asked for.
+  */
++/*
++ * Whole periods of the lamps: each line gets the same light. Shorter
++ * exposures, in a strong light, are left as they are.
++ */
++int32_t SimpleCameraData::bpsSteady(int32_t exposure) const
++{
++	if (!bpsFlicker_ || bpsLineTime_ <= 0)
++		return exposure;
++	const double period = bpsFlicker_ * 1e-6 / bpsLineTime_;
++	const double periods = std::floor(exposure / period + 0.01);
++	return periods < 1 ? exposure :
++			     std::min(exposure, static_cast<int32_t>(std::lround(periods * period)));
++}
++
+ std::pair<int32_t, int32_t> SimpleCameraData::bpsAeSplit(double total) const
+ {
+ 	if (bpsFixed_.first) {
+@@ -2276,8 +2303,8 @@ std::pair<int32_t, int32_t> SimpleCameraData::bpsAeSplit(double total) const
+ 				   static_cast<int32_t>(std::clamp<double>(total / exposure, bpsGainMin_, bpsGainMax_)) };
+ 	}
+ 	if (bpsFixed_.second)
+-		return { static_cast<int32_t>(std::clamp<double>(total / bpsFixed_.second,
+-								 bpsExposureMin_, bpsExposureLong_)),
++		return { bpsSteady(static_cast<int32_t>(std::clamp<double>(total / bpsFixed_.second,
++									   bpsExposureMin_, bpsExposureLong_))),
+ 			 bpsFixed_.second };
+ 
+ 	int32_t exposure = static_cast<int32_t>(std::clamp<double>(total / bpsGainMin_,
+@@ -2285,6 +2312,7 @@ std::pair<int32_t, int32_t> SimpleCameraData::bpsAeSplit(double total) const
+ 	if (bpsEvLoop_ > 0 && total > static_cast<double>(exposure) * bpsGainMax_)
+ 		exposure = static_cast<int32_t>(std::clamp<double>(total / bpsGainMax_,
+ 								   exposure, bpsExposureLong_));
++	exposure = bpsSteady(exposure);
+ 	const int32_t gain = static_cast<int32_t>(std::clamp<double>(total / exposure,
+ 								     bpsGainMin_, bpsGainMax_));
+ 	return { exposure, gain };
+-- 
+2.43.0
+

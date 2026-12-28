@@ -5,7 +5,7 @@
 pkgname=plasma-camera-diting
 _tag=v26.08.2
 pkgver=26.08.2
-pkgrel=50
+pkgrel=51
 pkgdesc="Appareil photo de Plasma Mobile, aperçu réduit et photos en pleine résolution (Xiaomi diting)"
 arch=(aarch64)
 url="https://invent.kde.org/plasma-mobile/plasma-camera"
@@ -48,10 +48,11 @@ source=("plasma-camera::git+https://github.com/KDE/plasma-camera.git#tag=${_tag}
         0030-Slow-motion-120-and-240-images-per-second-diting.patch
         0031-Manual-exposure-time-sensitivity-and-white-balance-r.patch
         0032-Portraits-with-a-blurred-background-diting.patch
+        0033-Lamps-without-bands-videos-at-the-rate-of-the-sensor.patch
         72-lampe-camera.rules
         # réseau du mode portrait, depuis la page de ses auteurs (code en GPL-3.0)
         "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp16.onnx")
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP'
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP'
             '6a0d5ce6cc17702613be548559879b4521ed424cfe14ddc48d1acaa44d616f64')
 
 prepare() {
@@ -97,6 +98,7 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0030-Slow-motion-120-and-240-images-per-second-diting.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0031-Manual-exposure-time-sensitivity-and-white-balance-r.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0032-Portraits-with-a-blurred-background-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0033-Lamps-without-bands-videos-at-the-rate-of-the-sensor.patch"
 }
 
 build() {

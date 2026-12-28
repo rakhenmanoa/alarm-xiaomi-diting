@@ -6,7 +6,7 @@ pkgname=libcamera-diting
 _tag=v0.7.0
 _ditingcommit=c68ff47db94792fb5fd608e98d1ae489c2e592b1
 pkgver=0.7.0
-pkgrel=61
+pkgrel=62
 pkgdesc="libcamera avec la prise en charge des caméras du Xiaomi diting"
 arch=(aarch64)
 url="https://libcamera.org"
@@ -63,8 +63,9 @@ source=("libcamera::git+https://github.com/libcamera-org/libcamera.git#tag=${_ta
         0045-libcamera-simple-Phase-detection-autofocus-in-the-8K.patch
         0046-ipa-simple-FrameDurationLimits-diting.patch
         0047-pipeline-simple-Fast-modes-of-the-sensor-frame-rate-.patch
-        0048-pipeline-ipa-simple-Exposure-gain-and-white-balance-.patch)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+        0048-pipeline-ipa-simple-Exposure-gain-and-white-balance-.patch
+        0049-pipeline-ipa-simple-Exposures-without-the-flicker-of.patch)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd libcamera
@@ -141,6 +142,7 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0046-ipa-simple-FrameDurationLimits-diting.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0047-pipeline-simple-Fast-modes-of-the-sensor-frame-rate-.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0048-pipeline-ipa-simple-Exposure-gain-and-white-balance-.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0049-pipeline-ipa-simple-Exposures-without-the-flicker-of.patch"
 }
 build() {
   arch-meson libcamera build \
