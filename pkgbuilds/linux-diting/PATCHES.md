@@ -52,3 +52,5 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0951** : deux canaux virtuels d'un capteur en même temps (image et pixels de phase du S5KHP1) : ce que deux nœuds vidéo partagent démarre avec le premier et s'arrête avec le dernier
 - **0952** : le BPS et l'IPE travaillent en même temps ; le pilote les faisait attendre l'un l'autre (44 i/s au lieu de 60 en 4096 × 2304 réduit en 1080p)
 - **0953** : encodeur vidéo matériel (H.264 et HEVC) : son tampon ARP va dans le contexte sécurisé « non-pixel » du SMMU, sans quoi le firmware se bloquait et le SoC redémarrait ; portage de [linux-perpetua PR 206](https://github.com/denialwm/linux-perpetua/pull/206) (Martin Farias). Essayé sur le diting : 1080p à 458 i/s en H.264 et 578 en HEVC, 4K à 132 et 163 ; 320 × 240 refusé dans certains réglages. L'encodeur n'apparaît qu'avec `modprobe qcom_iris encoder=1`
+- **0954** : mode 8K du HP1 (7680 × 4320, 30 i/s)
+- **0955** : BPS à 600 MHz, tension comprise, pour les images de plus de 30 Mpx (8K : 29 ms par image à 480 MHz sans charge, trop avec)

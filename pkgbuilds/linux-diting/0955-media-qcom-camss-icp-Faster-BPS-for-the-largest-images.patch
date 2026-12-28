@@ -1,0 +1,142 @@
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 17:05:00 +0300
+Subject: [PATCH] media: qcom: camss-icp: Faster BPS for the largest images
+
+At 480 MHz, the BPS needs 29 ms for a 7680x4320 image, and more than the 33 ms
+of 30 fps when the CPU and the video encoder use the memory: one image in six
+was lost. Above 30 Mpixel, raise the voltage to the nominal corner, then the
+clock to 600 MHz, until the end of the stream.
+---
+--- a/drivers/media/platform/qcom/camss/camss-bps.c
++++ b/drivers/media/platform/qcom/camss/camss-bps.c
+@@ -183,6 +183,7 @@
+ 	struct v4l2_pix_format cap;	/* CAPTURE queue: NV12 */
+ 	const struct bps_fmt *out_fmt;
+ 	u32 out_seq, cap_seq;
++	bool boosted;
+ 
+ 	struct work_struct work;
+ 
+@@ -759,10 +760,16 @@
+ {
+ 	struct bps_ctx *ctx = vb2_get_drv_priv(q);
+ 
+-	if (V4L2_TYPE_IS_OUTPUT(q->type))
+-		ctx->out_seq = 0;
+-	else
++	if (!V4L2_TYPE_IS_OUTPUT(q->type)) {
+ 		ctx->cap_seq = 0;
++		return 0;
++	}
++
++	ctx->out_seq = 0;
++	if (!ctx->boosted && ctx->out.width * ctx->out.height > 30000000) {
++		icp_boost(ctx->bps->hfi, true);
++		ctx->boosted = true;
++	}
+ 	return 0;
+ }
+ 
+@@ -783,6 +790,11 @@
+ 
+ 	/* a new format may follow: close the firmware session */
+ 	bps_fw_close(ctx);
++
++	if (V4L2_TYPE_IS_OUTPUT(q->type) && ctx->boosted) {
++		icp_boost(ctx->bps->hfi, false);
++		ctx->boosted = false;
++	}
+ }
+ 
+ static const struct vb2_ops bps_qops = {
+--- a/drivers/media/platform/qcom/camss/camss-icp.c
++++ b/drivers/media/platform/qcom/camss/camss-icp.c
+@@ -251,6 +251,9 @@
+ 	const struct camss_icp_resources *icp_res;
+ 
+ 	struct camss_bps *bps;
++
++	struct mutex boost_lock;
++	unsigned int boosts;
+ 	struct camss_ipe *ipe;
+ };
+ 
+@@ -516,6 +519,58 @@
+ module_param_cb(ipe_rate, &icp_rate_ops, &ipe_rate, 0644);
+ MODULE_PARM_DESC(ipe_rate, "Rate of the IPE, in Hz (0: from the device tree)");
+ 
++/*
++ * 33 Mpixel at 30 images per second: 29 ms per image at the 480 MHz of the
++ * device tree with an idle memory, more than 33 ms with a busy one. The
++ * voltage first: the corner required by the clock controller is low_svs.
++ */
++#define ICP_BOOST_LEVEL		256		/* RPMH_REGULATOR_LEVEL_NOM */
++
++static uint boost_bps_rate = 600000000;
++module_param(boost_bps_rate, uint, 0644);
++MODULE_PARM_DESC(boost_bps_rate, "Rate of the BPS for images above 30 Mpixel, in Hz (0: as the others)");
++
++static struct clk *icp_clk(struct camss_icp *icp, const char *name)
++{
++	int i;
++
++	for (i = 0; i < icp->icp_res->clk_num; i++)
++		if (!strcmp(icp->clks[i].id, name))
++			return icp->clks[i].clk;
++	return NULL;
++}
++
++void icp_boost(struct icp_hfi *phfi, bool on)
++{
++	struct camss_icp *icp = container_of(phfi, struct camss_icp, hfi);
++	struct clk *bps = icp_clk(icp, "bps");
++	static unsigned long usual;
++	struct device *pd;
++	int ret;
++
++	if (!icp->pd_list || !icp->pd_list->num_pds || !bps)
++		return;
++	pd = icp->pd_list->pd_devs[0];
++
++	guard(mutex)(&icp->boost_lock);
++	if (on) {
++		if (icp->boosts++ || !boost_bps_rate)
++			return;
++		ret = dev_pm_genpd_set_performance_state(pd, ICP_BOOST_LEVEL);
++		if (ret) {
++			dev_warn(icp->dev, "no higher voltage: %d\n", ret);
++			return;
++		}
++		usual = clk_get_rate(bps);
++		ret = clk_set_rate(bps, boost_bps_rate);
++		dev_dbg(icp->dev, "BPS at %lu Hz: %d\n", clk_get_rate(bps), ret);
++	} else if (icp->boosts && !--icp->boosts && usual) {
++		clk_set_rate(bps, usual);
++		dev_pm_genpd_set_performance_state(pd, 0);
++		usual = 0;
++	}
++}
++
+ static int icp_boot(struct camss_icp *icp)
+ {
+ 	const struct camss_icp_resources *icp_res = icp->icp_res;
+@@ -1508,6 +1563,7 @@
+ 		return ret;
+ 	}
+ 
++	mutex_init(&icp->boost_lock);
+ 	ret = dev_pm_domain_attach_list(&pdev->dev, &pd_data, &icp->pd_list);
+ 	if (ret < 0 && ret != -EEXIST) {
+ 		dev_err(&pdev->dev, "Failed to attach power domains: %d\n", ret);
+--- a/drivers/media/platform/qcom/camss/camss-icp.h
++++ b/drivers/media/platform/qcom/camss/camss-icp.h
+@@ -53,6 +53,9 @@
+ };
+ 
+ struct icp_hfi *icp_hfi_get(struct device *dev);
++
++/* Voltage, then clock of the BPS for the largest images; counted */
++void icp_boost(struct icp_hfi *phfi, bool on);
+ void icp_hfi_put(struct icp_hfi *hfi);
+ 
+ /* BPS V4L2 memory to memory device, on top of the HFI session API */
