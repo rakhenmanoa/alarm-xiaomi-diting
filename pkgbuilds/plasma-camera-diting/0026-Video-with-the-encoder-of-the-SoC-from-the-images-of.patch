@@ -1,4 +1,4 @@
-From 1ab23a89bbfee6a0bb6e955825ade39154fac722 Mon Sep 17 00:00:00 2001
+From 9c286991df6164778888915d66ce94d0bb9db27a Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 13:02:15 +0300
 Subject: [PATCH] Video with the encoder of the SoC, from the images of the ISP
@@ -10,25 +10,26 @@ the ISP instead, stabilised and with clean chroma, every image with the time of
 the sensor: H.264 or HEVC with the V4L2 encoder of the SoC (libx264 without it),
 AAC from the microphone, in an MP4 that stays readable after a crash.
 ---
- src/CMakeLists.txt                     |   9 +-
- src/contents/ui/camera/CameraPage.qml  |   1 -
- src/contents/ui/camera/PreviewArea.qml |   3 +-
- src/main.cpp                           |   1 +
- src/plasmacamera.cpp                   |   5 +
- src/plasmacamera.h                     |   2 +
- src/plasmacamera/converter.cpp         |  10 +-
- src/plasmacamera/converter.h           |   4 +-
- src/plasmacamera/moviewriter.cpp       | 680 +++++++++++++++++++++++++
- src/plasmacamera/moviewriter.h         | 103 ++++
- src/plasmacamera/v4l2encoder.cpp       | 326 ++++++++++++
- src/plasmacamera/v4l2encoder.h         |  57 +++
- src/plasmacamera/worker.cpp            |  66 ++-
- src/plasmacamera/worker.h              |  12 +-
- src/plasmacameramanager.cpp            | 212 ++------
- src/plasmacameramanager.h              |  23 +-
- src/videorecorder.cpp                  | 138 +++++
- src/videorecorder.h                    |  63 +++
- 18 files changed, 1514 insertions(+), 201 deletions(-)
+ src/CMakeLists.txt                            |   9 +-
+ .../ui/camera/CameraExtraControls.qml         |  23 +
+ src/contents/ui/camera/CameraPage.qml         |   5 +-
+ src/contents/ui/camera/PreviewArea.qml        |   3 +-
+ src/main.cpp                                  |   1 +
+ src/plasmacamera.cpp                          |  21 +
+ src/plasmacamera.h                            |   6 +
+ src/plasmacamera/converter.cpp                |  31 +-
+ src/plasmacamera/converter.h                  |   8 +-
+ src/plasmacamera/moviewriter.cpp              | 711 ++++++++++++++++++
+ src/plasmacamera/moviewriter.h                | 107 +++
+ src/plasmacamera/v4l2encoder.cpp              | 326 ++++++++
+ src/plasmacamera/v4l2encoder.h                |  57 ++
+ src/plasmacamera/worker.cpp                   | 127 +++-
+ src/plasmacamera/worker.h                     |  19 +-
+ src/plasmacameramanager.cpp                   | 236 ++----
+ src/plasmacameramanager.h                     |  29 +-
+ src/videorecorder.cpp                         | 144 ++++
+ src/videorecorder.h                           |  62 ++
+ 19 files changed, 1723 insertions(+), 202 deletions(-)
  create mode 100644 src/plasmacamera/moviewriter.cpp
  create mode 100644 src/plasmacamera/moviewriter.h
  create mode 100644 src/plasmacamera/v4l2encoder.cpp
@@ -77,18 +78,86 @@ index b39934f..3be9882 100644
  endif()
  
  target_include_directories(plasma-camera PRIVATE ${CMAKE_BINARY_DIR})
+diff --git a/src/contents/ui/camera/CameraExtraControls.qml b/src/contents/ui/camera/CameraExtraControls.qml
+index c378431..b4b59fa 100644
+--- a/src/contents/ui/camera/CameraExtraControls.qml
++++ b/src/contents/ui/camera/CameraExtraControls.qml
+@@ -24,6 +24,9 @@ Rectangle {
+     // Megapixels, 0 when there is only one size of photo
+     required property int highResolution
+     required property int normalResolution
++    // 4K or 1080p
++    required property bool videoSizeShown
++    required property bool videoLarge
+     required property bool manualFocusActive
+     required property real manualFocusInitialPosition
+ 
+@@ -32,6 +35,7 @@ Rectangle {
+     signal manualFocusPositionRequested(position: real)
+     signal manualFocusAutoRequested()
+     signal zoomRequested(zoom: real)
++    signal videoLargeRequested(large: bool)
+ 
+     // Large enough for a thumb
+     readonly property real buttonSize: Kirigami.Units.gridUnit * 3
+@@ -119,6 +123,25 @@ Rectangle {
+                 onClicked: CameraSettings.highResolution = !CameraSettings.highResolution
+             }
+ 
++            QQC2.ToolButton {
++                id: videoSizeButton
++                Layout.preferredWidth: root.buttonSize
++                Layout.preferredHeight: root.buttonSize
++                visible: root.videoSizeShown
++                text: root.videoLarge ? "4K" : "HD"
++                leftPadding: 0
++                rightPadding: 0
++                contentItem: QQC2.Label {
++                    text: videoSizeButton.text
++                    color: "white"
++                    font.weight: Font.Bold
++                    horizontalAlignment: Text.AlignHCenter
++                    verticalAlignment: Text.AlignVCenter
++                }
++                Accessible.name: i18n("Size of the videos")
++                onClicked: root.videoLargeRequested(!root.videoLarge)
++            }
++
+             QQC2.ToolButton {
+                 id: zoomButton
+                 Layout.preferredWidth: root.buttonSize
 diff --git a/src/contents/ui/camera/CameraPage.qml b/src/contents/ui/camera/CameraPage.qml
-index fc7c710..a63a195 100644
+index fc7c710..3cc8558 100644
 --- a/src/contents/ui/camera/CameraPage.qml
 +++ b/src/contents/ui/camera/CameraPage.qml
-@@ -39,7 +39,6 @@ Kirigami.Page {
+@@ -37,9 +37,9 @@ Kirigami.Page {
+     property PlasmaCameraManager captureSession: PlasmaCameraManager {
+         id: captureSession
          plasmaCamera: root.camera
++        videoMode: root.captureMode === CameraPage.CaptureMode.Video
          videoSink: viewfinder.videoSink
  
 -        recorder: MediaRecorder {}
          onErrorOccurred: {
              showPassiveNotification(i18n("An error occurred: \"%1\". Please consider restarting the application if it stopped working.", captureSession.errorString))
          }
+@@ -127,6 +127,8 @@ Kirigami.Page {
+             exposureValue: root.camera.exposureValue
+             highResolution: root.captureMode === CameraPage.CaptureMode.Photo ? root.camera.highResolution : 0
+             normalResolution: root.camera.normalResolution
++            videoSizeShown: root.captureMode === CameraPage.CaptureMode.Video && root.camera.largeVideo && !root.captureSession.isRecordingVideo && !root.captureSession.isSavingVideo
++            videoLarge: root.captureSession.videoResolution === PlasmaCameraManager.Resolution2160p
+             zoom: root.camera.zoom
+             maximumZoom: root.captureSession.isRecordingVideo ? 1 : root.camera.maximumZoom
+             flashEnabled: root.camera.flashAvailable && root.captureMode === CameraPage.CaptureMode.Photo
+@@ -138,6 +140,7 @@ Kirigami.Page {
+             onAudioEnabledChangeRequested: (enabled) => root.captureSession.audioRecordingEnabled = enabled;
+             onManualFocusPositionRequested: (position) => root.camera.manualFocus = position;
+             onManualFocusAutoRequested: root.camera.resetManualFocus();
++            onVideoLargeRequested: (large) => root.captureSession.videoResolution = large ? PlasmaCameraManager.Resolution2160p : PlasmaCameraManager.Resolution1080p;
+             onZoomRequested: (zoom) => root.camera.zoom = zoom;
+         }
+ 
 diff --git a/src/contents/ui/camera/PreviewArea.qml b/src/contents/ui/camera/PreviewArea.qml
 index 7929745..9140bde 100644
 --- a/src/contents/ui/camera/PreviewArea.qml
@@ -120,10 +189,22 @@ index b147eb7..a83750f 100644
          "PlasmaCameraManager");
  
 diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
-index a55919c..a630af3 100644
+index a55919c..9bffb42 100644
 --- a/src/plasmacamera.cpp
 +++ b/src/plasmacamera.cpp
-@@ -419,6 +419,11 @@ int PlasmaCamera::softwareRotationDegrees() const
+@@ -292,6 +292,11 @@ void PlasmaCamera::resetFocusPoint()
+     Q_EMIT focusPointChanged();
+ }
+ 
++bool PlasmaCamera::largeVideo() const
++{
++    return m_largeVideo;
++}
++
+ int PlasmaCamera::highResolution() const
+ {
+     const libcamera::Size size = m_settings.highResolution();
+@@ -419,6 +424,16 @@ int PlasmaCamera::softwareRotationDegrees() const
      return m_softwareRotationDegrees;
  }
  
@@ -132,24 +213,67 @@ index a55919c..a630af3 100644
 +    m_cameraWorker->setRecorder(recorder);
 +}
 +
++void PlasmaCamera::setVideoHeight(int height)
++{
++    m_cameraWorker->setVideoHeight(height);
++}
++
  bool PlasmaCamera::mirrorOutput() const
  {
      return m_mirrorOutput;
+@@ -805,6 +820,12 @@ bool PlasmaCamera::acquire()
+     // Load camera controls into settings
+     // m_camera->controls() is constant through the lifetime of m_camera, so we don't need to reload.
+     m_settings.load(m_camera->controls());
++    m_largeVideo = false;
++    if (const auto config = m_camera->generateConfiguration({libcamera::StreamRole::Viewfinder}); config && !config->empty()) {
++        for (const libcamera::Size &size : config->at(0).formats().sizes(libcamera::formats::NV12)) {
++            m_largeVideo |= size == libcamera::Size(3840, 2160);
++        }
++    }
+     // The largest size may be more than what is given for a photo by default
+     m_normalResolution = 0;
+     if (const auto config = m_camera->generateConfiguration({libcamera::StreamRole::StillCapture}); config && !config->empty()) {
 diff --git a/src/plasmacamera.h b/src/plasmacamera.h
-index c36b372..25f5b77 100644
+index c36b372..c44366c 100644
 --- a/src/plasmacamera.h
 +++ b/src/plasmacamera.h
-@@ -236,6 +236,8 @@ public:
+@@ -66,6 +66,7 @@ class PlasmaCamera : public QObject
+     Q_PROPERTY(bool focusPointAvailable READ focusPointAvailable NOTIFY settingsChanged)
+     Q_PROPERTY(bool focusPointSet READ focusPointSet NOTIFY focusPointChanged)
+     Q_PROPERTY(QPointF focusPoint READ focusPoint NOTIFY focusPointChanged)
++    Q_PROPERTY(bool largeVideo READ largeVideo NOTIFY settingsChanged) // 4K offered
+     Q_PROPERTY(int highResolution READ highResolution NOTIFY settingsChanged) // megapixels, 0 without
+     Q_PROPERTY(int normalResolution READ normalResolution NOTIFY settingsChanged)
+     Q_PROPERTY(float zoom READ zoom WRITE setZoom NOTIFY settingsChanged)
+@@ -175,6 +176,7 @@ public:
+      * Whether the camera can focus on a point chosen by the user.
+      */
+     bool focusPointAvailable() const;
++    bool largeVideo() const;
+     int highResolution() const;
+     int normalResolution() const;
+     float zoom() const;
+@@ -236,6 +238,9 @@ public:
      int softwareRotationDegrees() const;
      bool mirrorOutput() const;
  
 +    void setRecorder(VideoRecorder *recorder); // see Worker
++    void setVideoHeight(int height);
 +
  Q_SIGNALS:
      void errorChanged();
      void errorOccurred(const QString &errorString);
+@@ -360,6 +365,7 @@ private:
+     // Whether the camera output should be mirrored
+     bool m_mirrorOutput = false;
+ 
++    bool m_largeVideo = false;
+     int m_normalResolution = 0;
+     QElapsedTimer m_lateClock;
+     QTimer m_lateTimer;
 diff --git a/src/plasmacamera/converter.cpp b/src/plasmacamera/converter.cpp
-index 81a5202..8285a28 100644
+index 81a5202..f8fe430 100644
 --- a/src/plasmacamera/converter.cpp
 +++ b/src/plasmacamera/converter.cpp
 @@ -489,7 +489,7 @@ std::vector<uint8_t> aroundGlints(const uint8_t *y, size_t stride, const uint8_t
@@ -182,11 +306,44 @@ index 81a5202..8285a28 100644
          const uint8_t *__restrict l = y + j * stride;
          uint8_t *__restrict d = dst + j * dstStride;
          for (int i = 0; i < 2 * half; i++) {
+@@ -540,3 +546,24 @@ void fullRangeNV12ToBGRX(const uint8_t *y, const uint8_t *uv, size_t stride, int
+         }
+     }
+ }
++
++void halfNV12(const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, std::vector<uint8_t> &out)
++{
++    const int w = width / 2, h = height / 2;
++    out.resize(static_cast<size_t>(w) * h * 3 / 2);
++    for (int j = 0; j < h; j++) {
++        const uint8_t *__restrict a = y + 2 * j * stride, *__restrict b = a + stride;
++        uint8_t *__restrict d = &out[static_cast<size_t>(j) * w];
++        for (int i = 0; i < w; i++) {
++            d[i] = static_cast<uint8_t>((a[2 * i] + a[2 * i + 1] + b[2 * i] + b[2 * i + 1] + 2) >> 2);
++        }
++    }
++    for (int j = 0; j < h / 2; j++) {
++        const uint8_t *__restrict a = uv + 2 * j * stride, *__restrict b = a + stride;
++        uint8_t *__restrict d = &out[static_cast<size_t>(h + j) * w];
++        for (int i = 0; i < w / 2; i++) {
++            d[2 * i] = static_cast<uint8_t>((a[4 * i] + a[4 * i + 2] + b[4 * i] + b[4 * i + 2] + 2) >> 2);
++            d[2 * i + 1] = static_cast<uint8_t>((a[4 * i + 1] + a[4 * i + 3] + b[4 * i + 1] + b[4 * i + 3] + 2) >> 2);
++        }
++    }
++}
 diff --git a/src/plasmacamera/converter.h b/src/plasmacamera/converter.h
-index 0bb0ec9..0829faf 100644
+index 0bb0ec9..613f293 100644
 --- a/src/plasmacamera/converter.h
 +++ b/src/plasmacamera/converter.h
-@@ -18,8 +18,10 @@ class QImage;
+@@ -8,6 +8,7 @@
+ #pragma once
+ 
+ #include <QSize>
++#include <vector>
+ #include <libcamera/color_space.h>
+ #include <libcamera/pixel_format.h>
+ 
+@@ -18,8 +19,13 @@ class QImage;
  /*
   * NV12, 0-255, BT.601 to B G R X, in loops that the compiler vectorizes: about
   * ten times faster than Converter, for the viewfinder.
@@ -195,15 +352,18 @@ index 0bb0ec9..0829faf 100644
   */
 -void fullRangeNV12ToBGRX(const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, uint8_t *dst, size_t dstStride);
 +void fullRangeNV12ToBGRX(const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, uint8_t *dst, size_t dstStride, uint8_t *chroma = nullptr);
++
++/* An NV12 image of half the size: luma then chroma, without padding. Width and height: multiples of 4 */
++void halfNV12(const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, std::vector<uint8_t> &out);
  
  class Converter
  {
 diff --git a/src/plasmacamera/moviewriter.cpp b/src/plasmacamera/moviewriter.cpp
 new file mode 100644
-index 0000000..9a619ef
+index 0000000..63fefdd
 --- /dev/null
 +++ b/src/plasmacamera/moviewriter.cpp
-@@ -0,0 +1,680 @@
+@@ -0,0 +1,711 @@
 +// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -335,8 +495,21 @@ index 0000000..9a619ef
 +    return (m_last - m_first) / 1000000;
 +}
 +
-+bool MovieWriter::add(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time)
++bool MovieWriter::dueLocked(int64_t time) const
 +{
++    return !m_first || static_cast<double>(time - m_last) >= 0.75e9 / m_options.fps;
++}
++
++bool MovieWriter::due(int64_t time) const
++{
++    const std::lock_guard lock(m_mutex);
++    return dueLocked(time);
++}
++
++bool MovieWriter::add(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time, int camera)
++{
++    /* Upside down against the first camera: the player turns all the images the same way */
++    const bool turned = (camera - m_options.camera + 360) % 360 == 180;
 +    width &= ~1;
 +    height &= ~1;
 +    AVFrame *frame = nullptr;
@@ -345,7 +518,7 @@ index 0000000..9a619ef
 +        if (m_ending || m_broken || time <= m_last) {
 +            return true;
 +        }
-+        if (m_first && static_cast<double>(time - m_last) < 0.75e9 / m_options.fps) {
++        if (!dueLocked(time)) {
 +            return true; // the camera is faster
 +        }
 +        if (m_queue.size() >= kQueue) {
@@ -375,10 +548,19 @@ index 0000000..9a619ef
 +        }
 +    }
 +    for (int j = 0; j < height; j++) {
-+        narrowLuma(y + j * stride, frame->data[0] + j * frame->linesize[0], width);
++        uint8_t *line = frame->data[0] + (turned ? height - 1 - j : j) * frame->linesize[0];
++        narrowLuma(y + j * stride, line, width);
++        if (turned) {
++            std::reverse(line, line + width);
++        }
 +    }
 +    for (int j = 0; j < height / 2; j++) {
-+        narrowChroma(uv + j * uvStride, frame->data[1] + j * frame->linesize[1], width);
++        uint8_t *line = frame->data[1] + (turned ? height / 2 - 1 - j : j) * frame->linesize[1];
++        narrowChroma(uv + j * uvStride, line, width);
++        if (turned) {
++            auto *pairs = reinterpret_cast<uint16_t *>(line); // Cb and Cr stay in order
++            std::reverse(pairs, pairs + width / 2);
++        }
 +    }
 +    {
 +        const std::lock_guard lock(m_mutex);
@@ -690,8 +872,17 @@ index 0000000..9a619ef
 +        AVFrame *source = frame;
 +        if (frame->width != m_format->width || frame->height != m_format->height || (m_video && m_video->pix_fmt != frame->format)) {
 +            const AVPixelFormat format = m_video ? m_video->pix_fmt : AV_PIX_FMT_NV12;
-+            scaler = sws_getCachedContext(scaler, frame->width, frame->height, static_cast<AVPixelFormat>(frame->format), m_format->width, m_format->height,
-+                                          format, SWS_AREA, nullptr, nullptr, nullptr);
++            /* Another camera, of another shape: its middle, not stretched */
++            int width = frame->width, height = frame->height;
++            if (static_cast<int64_t>(width) * m_format->height > static_cast<int64_t>(height) * m_format->width) {
++                width = static_cast<int>(av_rescale(height, m_format->width, m_format->height)) & ~1;
++            } else {
++                height = static_cast<int>(av_rescale(width, m_format->height, m_format->width)) & ~1;
++            }
++            const int left = (frame->width - width) / 2 & ~1, top = (frame->height - height) / 2 & ~1;
++            const uint8_t *const planes[4] = {frame->data[0] + top * frame->linesize[0] + left, frame->data[1] + top / 2 * frame->linesize[1] + left, nullptr, nullptr};
++            scaler = sws_getCachedContext(scaler, width, height, static_cast<AVPixelFormat>(frame->format), m_format->width, m_format->height,
++                                          format, SWS_BILINEAR, nullptr, nullptr, nullptr);
 +            if (scaled && scaled->format != format) {
 +                av_frame_free(&scaled);
 +            }
@@ -703,7 +894,7 @@ index 0000000..9a619ef
 +                av_frame_get_buffer(scaled, 0);
 +            }
 +            av_frame_make_writable(scaled);
-+            sws_scale(scaler, frame->data, frame->linesize, 0, frame->height, scaled->data, scaled->linesize);
++            sws_scale(scaler, planes, frame->linesize, 0, height, scaled->data, scaled->linesize);
 +            scaled->pts = frame->pts;
 +            source = scaled;
 +        }
@@ -886,10 +1077,10 @@ index 0000000..9a619ef
 +}
 diff --git a/src/plasmacamera/moviewriter.h b/src/plasmacamera/moviewriter.h
 new file mode 100644
-index 0000000..e4cd0ec
+index 0000000..2b0b069
 --- /dev/null
 +++ b/src/plasmacamera/moviewriter.h
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,107 @@
 +// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -933,6 +1124,7 @@ index 0000000..e4cd0ec
 +        float fps = 30; // at most
 +        float bitsPerPixel = 0.15f; // H.264; less for HEVC
 +        int rotation = 0; // clockwise, for the player
++        int camera = 0; // of which by the camera of the first images
 +    };
 +
 +    /* failed: from any thread, once */
@@ -941,10 +1133,12 @@ index 0000000..e4cd0ec
 +
 +    /*
 +     * An image, NV12 0-255 BT.601, with the CLOCK_MONOTONIC time of its
-+     * exposure (ns). Copied. False when the encoder is late: image dropped.
++     * exposure (ns), and the rotation of its camera: another camera can follow.
++     * Copied. False when the encoder is late: image dropped.
 +     */
-+    bool add(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time);
++    bool add(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time, int camera);
 +
++    bool due(int64_t time) const; // whether an image of that time would be kept
 +    int64_t duration() const; // ms
 +    int dropped() const { return m_dropped; }
 +    const std::string &encoder() const { return m_encoder; } // after the end
@@ -953,6 +1147,7 @@ index 0000000..e4cd0ec
 +    void finish();
 +
 +private:
++    bool dueLocked(int64_t time) const;
 +    void encodeVideo();
 +    void recordAudio();
 +    bool openVideo(int width, int height);
@@ -1389,18 +1584,20 @@ index 0000000..0daaced
 +    std::string m_error;
 +};
 diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
-index fc5a37c..982717a 100644
+index fc5a37c..3b3d3b7 100644
 --- a/src/plasmacamera/worker.cpp
 +++ b/src/plasmacamera/worker.cpp
-@@ -2,6 +2,7 @@
+@@ -2,6 +2,9 @@
  // SPDX-License-Identifier: GPL-2.0-or-later
  
  #include "worker.h"
 +#include "../videorecorder.h"
++
++#include <future>
  #include "ipe.h"
  
  #include "camerasettings.h"
-@@ -538,6 +539,18 @@ void Worker::frameShown()
+@@ -538,6 +541,44 @@ void Worker::frameShown()
      m_framesInFlight--;
  }
  
@@ -1410,34 +1607,58 @@ index fc5a37c..982717a 100644
 +    m_recorder = recorder;
 +}
 +
-+bool Worker::recording()
++bool Worker::recording(const libcamera::Request *request)
 +{
 +    const QMutexLocker lock(&m_recorderMutex);
-+    return m_recorder && m_recorder->wantsImages();
++    return m_recorder && m_recorder->wantsImage(request->metadata().get(libcamera::controls::SensorTimestamp).value_or(0));
++}
++
++void Worker::setVideoHeight(int height)
++{
++    m_videoHeight = height;
++    QMetaObject::invokeMethod(this, [this]() {
++        if (m_mode == CaptureMode::ViewFinder && m_camera && videoSize() != m_videoSize) {
++            switchConfiguration(false);
++        }
++    }, Qt::QueuedConnection);
++}
++
++libcamera::Size Worker::videoSize() const
++{
++    if (m_videoHeight <= 1080 || m_stillConfig || m_settings.sensorZoom()) {
++        return {};
++    }
++    const std::unique_ptr<libcamera::CameraConfiguration> config = m_camera->generateConfiguration({libcamera::StreamRole::Viewfinder});
++    if (config && !config->empty()) {
++        for (const libcamera::Size &size : config->at(0).formats().sizes(libcamera::formats::NV12)) {
++            if (static_cast<int>(size.height) == m_videoHeight && size.width * 9 == size.height * 16) {
++                return size;
++            }
++        }
++    }
++    return {};
 +}
 +
  void Worker::showFrame(const QVideoFrame &frame)
  {
      m_framesInFlight++;
-@@ -753,7 +766,11 @@ void Worker::processRequestDataAndEmit()
-                 request = m_doneQueue.dequeue();
+@@ -754,6 +795,9 @@ void Worker::processRequestDataAndEmit()
              }
          }
-+        const bool recorded = recording();
          for (libcamera::Request *r : std::as_const(late)) {
-+            if (recorded && r->buffers().count(m_stream)) {
++            if (r->buffers().count(m_stream)) {
 +                nativeFrame(m_mappedBuffers[r->buffers().at(m_stream)].get(), r, false);
 +            }
              recycleRequest(r);
          }
          if (!request) {
-@@ -761,11 +778,12 @@ void Worker::processRequestDataAndEmit()
+@@ -761,11 +805,12 @@ void Worker::processRequestDataAndEmit()
          }
          m_focusing = searching(request);
          QVideoFrame frame;
 -        if (m_framesInFlight < kMaxFramesInFlight && request->buffers().count(m_stream)) {
 +        const bool shown = m_framesInFlight < kMaxFramesInFlight;
-+        if ((shown || recorded) && request->buffers().count(m_stream)) {
++        if ((shown || recording(request)) && request->buffers().count(m_stream)) {
              const Image *view = m_mappedBuffers[request->buffers().at(m_stream)].get();
              m_viewMean = Fusion::meanLuma(view->data(0).data(), m_converter.stride(), m_size.width(), m_size.height(), 32);
              followMovement(request, view);
@@ -1446,7 +1667,7 @@ index fc5a37c..982717a 100644
          }
          recycleRequest(request);
          if (frame.isValid()) {
-@@ -812,8 +830,19 @@ void Worker::processRequestDataAndEmit()
+@@ -812,8 +857,23 @@ void Worker::processRequestDataAndEmit()
          return;
      }
  
@@ -1455,7 +1676,11 @@ index fc5a37c..982717a 100644
 +    if (m_image.isNull()) {
 +        return;
 +    }
-+    const bool recorded = recording();
++    bool recorded;
++    {
++        const QMutexLocker lock(&m_recorderMutex);
++        recorded = m_recorder && m_recorder->wantsImage(m_imageTime);
++    }
 +    if (recorded || m_framesInFlight < kMaxFramesInFlight) {
 +        const QImage image = zoomed(m_image, m_settings.digitalZoom());
 +        if (m_framesInFlight < kMaxFramesInFlight) {
@@ -1463,12 +1688,12 @@ index fc5a37c..982717a 100644
 +        }
 +        const QMutexLocker lock(&m_recorderMutex);
 +        if (recorded && m_recorder) {
-+            m_recorder->addImage(image, m_imageTime);
++            m_recorder->addImage(image, m_imageTime, m_rotation);
 +        }
      }
  }
  
-@@ -845,14 +874,20 @@ Stabilizer::Shift Worker::stabilize(const QRect &part, const libcamera::Request
+@@ -845,14 +905,23 @@ Stabilizer::Shift Worker::stabilize(const QRect &part, const libcamera::Request
      return m_stabilizer.follow(time, m_size, part, focal, m_rotation, readout);
  }
  
@@ -1481,10 +1706,13 @@ index fc5a37c..982717a 100644
      const Stabilizer::Shift shift = stabilize(part, request);
 -    QVideoFrame frame(QVideoFrameFormat(part.size(), QVideoFrameFormat::Format_BGRX8888));
 -    if (!frame.map(QVideoFrame::WriteOnly)) {
-+    const bool recorded = recording();
++    const bool recorded = recording(request);
++    // The viewfinder does not need all of the images of a 4K video
++    const bool large = part.width() > static_cast<int>(kViewfinderMaxWidth) && m_videoSize.width;
++    const QSize view = large ? QSize(part.width() / 4 * 2, part.height() / 4 * 2) : part.size();
 +    QVideoFrame frame;
 +    if (shown) {
-+        frame = QVideoFrame(QVideoFrameFormat(part.size(), QVideoFrameFormat::Format_BGRX8888));
++        frame = QVideoFrame(QVideoFrameFormat(view, QVideoFrameFormat::Format_BGRX8888));
 +        if (!frame.map(QVideoFrame::WriteOnly)) {
 +            return {};
 +        }
@@ -1492,7 +1720,7 @@ index fc5a37c..982717a 100644
          return {};
      }
      size_t stride = m_converter.stride();
-@@ -866,8 +901,20 @@ QVideoFrame Worker::nativeFrame(const Image *image, const libcamera::Request *re
+@@ -866,8 +935,39 @@ QVideoFrame Worker::nativeFrame(const Image *image, const libcamera::Request *re
          y = m_shifted.data();
          uv = y + stride * part.height();
      }
@@ -1501,7 +1729,26 @@ index fc5a37c..982717a 100644
 +    if (recorded) {
 +        m_chroma.resize(static_cast<size_t>(part.width()) * part.height() / 2);
 +    }
-+    fullRangeNV12ToBGRX(y, uv, stride, part.width(), part.height(), shown ? frame.bits(0) : nullptr, shown ? frame.bytesPerLine(0) : 0, recorded ? m_chroma.data() : nullptr);
++    if (large) {
++        // Both at once: 30 images of 8 megapixels per second
++        std::future<void> clean;
++        if (recorded) {
++            clean = std::async(std::launch::async, [&]() {
++                fullRangeNV12ToBGRX(y, uv, stride, part.width(), part.height(), nullptr, 0, m_chroma.data());
++            });
++        }
++        if (shown) {
++            halfNV12(y, uv, stride, 2 * view.width(), 2 * view.height(), m_half);
++            fullRangeNV12ToBGRX(m_half.data(), m_half.data() + static_cast<size_t>(view.width()) * view.height(), view.width(), view.width(), view.height(),
++                                frame.bits(0), frame.bytesPerLine(0));
++        }
++        if (recorded) {
++            clean.get();
++        }
++    } else {
++        fullRangeNV12ToBGRX(y, uv, stride, part.width(), part.height(), shown ? frame.bits(0) : nullptr, shown ? frame.bytesPerLine(0) : 0,
++                            recorded ? m_chroma.data() : nullptr);
++    }
 +    if (shown) {
 +        frame.unmap();
 +    }
@@ -1509,13 +1756,13 @@ index fc5a37c..982717a 100644
 +        const QMutexLocker lock(&m_recorderMutex);
 +        if (m_recorder) {
 +            m_recorder->addImage(y, stride, m_chroma.data(), part.width(), part.width(), part.height(),
-+                                 request->metadata().get(libcamera::controls::SensorTimestamp).value_or(0));
++                                 request->metadata().get(libcamera::controls::SensorTimestamp).value_or(0), m_rotation);
 +        }
 +    }
      return frame;
  }
  
-@@ -1047,6 +1094,7 @@ bool Worker::processRequestData()
+@@ -1047,6 +1147,7 @@ bool Worker::processRequestData()
      Image *image = m_mappedBuffers[buffer].get();
  
      // Load frame into m_image
@@ -1523,8 +1770,30 @@ index fc5a37c..982717a 100644
      size_t size = buffer->metadata().planes()[0].bytesused;
      if (getNativeFormats().contains(m_format)) {
          m_image =
+@@ -1094,7 +1195,8 @@ bool Worker::startViewFinder()
+      * makes app more unstable (it could also be related to the demands of restarting the camera)
+      */
+     bool configured = false;
+-    if (!m_stillConfig) {
++    m_videoSize = videoSize();
++    if (!m_stillConfig && m_videoSize.isNull()) {
+         // The hardware ISP can give the photos next to the viewfinder
+         m_config = m_camera->generateConfiguration({libcamera::StreamRole::Viewfinder, libcamera::StreamRole::StillCapture});
+         // A sensor with a fast mode of its own for the viewfinder (another
+@@ -1363,6 +1465,11 @@ bool Worker::configure()
+         }
+     }
+ 
++    if (!m_videoSize.isNull() && !two) {
++        streamConfig.pixelFormat = libcamera::formats::NV12;
++        streamConfig.size = m_videoSize;
++    }
++
+     if (m_stillConfig && m_high) {
+         streamConfig.size = m_settings.highResolution();
+     }
 diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
-index a559bc7..f1dd77b 100644
+index a559bc7..a5cd549 100644
 --- a/src/plasmacamera/worker.h
 +++ b/src/plasmacamera/worker.h
 @@ -34,6 +34,8 @@
@@ -1536,23 +1805,30 @@ index a559bc7..f1dd77b 100644
  class Worker : public QObject
  {
  	Q_OBJECT
-@@ -69,6 +71,9 @@ public:
+@@ -69,6 +71,12 @@ public:
      // The receiver of viewFinderFrame is done with one (any thread)
      void frameShown();
  
 +    // Gets every image of the viewfinder while it records; nullptr: none (any thread)
 +    void setRecorder(VideoRecorder *recorder);
 +
++    // Lines of the images for the video, when more than the viewfinder needs; 0: not for a video (any thread)
++    void setVideoHeight(int height);
++
  public Q_SLOTS:
      // Camera
      void init(); // worker startup
-@@ -144,7 +149,12 @@ private:
+@@ -144,7 +152,16 @@ private:
      int createRequests();
  
      void requestComplete(libcamera::Request *request);
 -    QVideoFrame nativeFrame(const Image *image, const libcamera::Request *request);
 +    QVideoFrame nativeFrame(const Image *image, const libcamera::Request *request, bool shown = true); // recorded too
-+    bool recording();
++    bool recording(const libcamera::Request *request); // whether this image goes in the video
++    libcamera::Size videoSize() const; // of the images for the video, null: as the viewfinder
++    std::atomic<int> m_videoHeight = 0;
++    libcamera::Size m_videoSize; // as configured
++    std::vector<uint8_t> m_half; // viewfinder of the large images
 +    QMutex m_recorderMutex;
 +    VideoRecorder *m_recorder = nullptr;
 +    std::vector<uint8_t> m_chroma; // for the video
@@ -1561,7 +1837,7 @@ index a559bc7..f1dd77b 100644
  
      // Stabilisation of the zoomed viewfinder
 diff --git a/src/plasmacameramanager.cpp b/src/plasmacameramanager.cpp
-index a186d6c..6b85419 100644
+index a186d6c..7a38d8b 100644
 --- a/src/plasmacameramanager.cpp
 +++ b/src/plasmacameramanager.cpp
 @@ -13,6 +13,7 @@
@@ -1611,19 +1887,42 @@ index a186d6c..6b85419 100644
  {
      return m_recorder;
  }
-@@ -155,10 +166,7 @@ void PlasmaCameraManager::setAudioRecordingEnabledInternal(bool enabled)
+@@ -153,12 +164,30 @@ void PlasmaCameraManager::setAudioRecordingEnabledInternal(bool enabled)
+     Q_EMIT audioRecordingEnabledChanged();
+ }
  
- bool PlasmaCameraManager::isRecordingVideo() const
+-bool PlasmaCameraManager::isRecordingVideo() const
++bool PlasmaCameraManager::videoMode() const
  {
 -    if (!m_recorder) {
 -        return false;
--    }
++    return m_videoMode;
++}
++
++void PlasmaCameraManager::setVideoMode(bool enabled)
++{
++    if (m_videoMode != enabled) {
++        m_videoMode = enabled;
++        updateVideoHeight();
++        Q_EMIT videoModeChanged();
++    }
++}
++
++void PlasmaCameraManager::updateVideoHeight()
++{
++    if (m_plasmaCamera) {
++        m_plasmaCamera->setVideoHeight(!m_videoMode ? 0 : m_videoResolution == Resolution2160p ? 2160 : m_videoResolution == Resolution1440p ? 1440 : 0);
+     }
 -    return m_recorder->recorderState() == QMediaRecorder::RecordingState && !m_isSavingVideo;
++}
++
++bool PlasmaCameraManager::isRecordingVideo() const
++{
 +    return m_recorder->recording();
  }
  
  bool PlasmaCameraManager::isSavingVideo() const
-@@ -168,31 +176,45 @@ bool PlasmaCameraManager::isSavingVideo() const
+@@ -168,31 +197,46 @@ bool PlasmaCameraManager::isSavingVideo() const
  
  void PlasmaCameraManager::startRecordingVideo()
  {
@@ -1664,8 +1963,9 @@ index a186d6c..6b85419 100644
 +    options.fps = m_videoRecordingFps >= 60 ? 60 : 30; // the viewfinder of the hardware ISP has 60, the others less
 +    options.bitsPerPixel = quality[std::clamp<int>(m_quality, 0, 4)];
 +    options.rotation = qRound(outputOrientationDegrees()) % 360;
++    options.camera = m_plasmaCamera->softwareRotationDegrees();
 +    m_plasmaCamera->setRecorder(m_recorder);
-+    m_recorder->start(options, m_plasmaCamera->mirrorOutput());
++    m_recorder->start(options);
  }
  
  void PlasmaCameraManager::stopRecordingVideo()
@@ -1683,7 +1983,7 @@ index a186d6c..6b85419 100644
  }
  
  int PlasmaCameraManager::captureImage()
-@@ -267,7 +289,6 @@ void PlasmaCameraManager::setQuality(const Quality quality)
+@@ -267,7 +311,6 @@ void PlasmaCameraManager::setQuality(const Quality quality)
          Q_EMIT qualityChanged();
  
          CameraSettings::self()->setVideoRecordingQuality(static_cast<int>(quality));
@@ -1691,7 +1991,7 @@ index a186d6c..6b85419 100644
      }
  }
  
-@@ -275,6 +296,7 @@ void PlasmaCameraManager::setPlasmaCamera(PlasmaCamera *plasmaCamera)
+@@ -275,6 +318,7 @@ void PlasmaCameraManager::setPlasmaCamera(PlasmaCamera *plasmaCamera)
  {
      if (plasmaCamera != m_plasmaCamera) {
          if (m_plasmaCamera) {
@@ -1699,7 +1999,15 @@ index a186d6c..6b85419 100644
              disconnect(plasmaCamera, &PlasmaCamera::availableChanged, this, &PlasmaCameraManager::setReadyForCapture);
              disconnect(plasmaCamera, &PlasmaCamera::settingsChanged, this, &PlasmaCameraManager::setSettings);
              disconnect(plasmaCamera, &PlasmaCamera::viewFinderFrame, this, &PlasmaCameraManager::processViewfinderFrame);
-@@ -307,125 +329,12 @@ void PlasmaCameraManager::setVideoSink(QVideoSink *videoSink)
+@@ -295,6 +339,7 @@ void PlasmaCameraManager::setPlasmaCamera(PlasmaCamera *plasmaCamera)
+             });
+         }
+ 
++        updateVideoHeight();
+         Q_EMIT plasmaCameraChanged();
+     }
+ }
+@@ -307,125 +352,12 @@ void PlasmaCameraManager::setVideoSink(QVideoSink *videoSink)
      }
  }
  
@@ -1825,7 +2133,7 @@ index a186d6c..6b85419 100644
      }
  }
  
-@@ -455,8 +364,6 @@ void PlasmaCameraManager::setVideoRecordingFps(const float fps)
+@@ -455,8 +387,6 @@ void PlasmaCameraManager::setVideoRecordingFps(const float fps)
      m_videoRecordingFps = fps;
      CameraSettings::self()->setVideoRecordingFps(fps);
      Q_EMIT videoRecordingFpsChanged(fps);
@@ -1834,7 +2142,11 @@ index a186d6c..6b85419 100644
  }
  
  void PlasmaCameraManager::setVideoResolution(Resolution resolution)
-@@ -470,7 +377,6 @@ void PlasmaCameraManager::setVideoResolution(Resolution resolution)
+@@ -467,10 +397,10 @@ void PlasmaCameraManager::setVideoResolution(Resolution resolution)
+ 
+     m_videoResolution = resolution;
+     CameraSettings::self()->setVideoResolution(static_cast<int>(resolution));
++    updateVideoHeight();
      Q_EMIT videoResolutionChanged();
  
      // TODO: persist video resolution, but it needs to be per-camera
@@ -1842,7 +2154,7 @@ index a186d6c..6b85419 100644
  }
  
  void PlasmaCameraManager::setVideoCodec(VideoCodec codec)
-@@ -482,8 +388,6 @@ void PlasmaCameraManager::setVideoCodec(VideoCodec codec)
+@@ -482,8 +412,6 @@ void PlasmaCameraManager::setVideoCodec(VideoCodec codec)
      m_videoCodec = codec;
      CameraSettings::self()->setVideoCodec(static_cast<int>(codec));
      Q_EMIT videoCodecChanged();
@@ -1851,7 +2163,7 @@ index a186d6c..6b85419 100644
  }
  
  void PlasmaCameraManager::setError(const int id, const Error error, const QString& errorString)
-@@ -550,10 +454,6 @@ void PlasmaCameraManager::processViewfinderFrame(const QVideoFrame &image)
+@@ -550,10 +478,6 @@ void PlasmaCameraManager::processViewfinderFrame(const QVideoFrame &image)
  
      // Add to sink
      m_videoSink->setVideoFrame(frame);
@@ -1862,7 +2174,7 @@ index a186d6c..6b85419 100644
  }
  
  void PlasmaCameraManager::processCaptureImage(const QQueue<QImage> &frames)
-@@ -654,28 +554,6 @@ void PlasmaCameraManager::writeExifData(const QString &fileName, const QDateTime
+@@ -654,28 +578,6 @@ void PlasmaCameraManager::writeExifData(const QString &fileName, const QDateTime
      }
  }
  
@@ -1892,7 +2204,7 @@ index a186d6c..6b85419 100644
  {
      QOrientationReading *reading = m_orientationSensor.reading();
 diff --git a/src/plasmacameramanager.h b/src/plasmacameramanager.h
-index dc01206..1365fbd 100644
+index dc01206..48499b6 100644
 --- a/src/plasmacameramanager.h
 +++ b/src/plasmacameramanager.h
 @@ -6,6 +6,7 @@
@@ -1911,7 +2223,7 @@ index dc01206..1365fbd 100644
  
  /*!
   * \brief Manages the libcamera camera controller (similar to QMediaCaptureSession)
-@@ -41,7 +43,7 @@ class PlasmaCameraManager : public QObject
+@@ -41,13 +43,14 @@ class PlasmaCameraManager : public QObject
      // preview and video recording
      Q_PROPERTY(PlasmaCamera *plasmaCamera READ plasmaCamera WRITE setPlasmaCamera NOTIFY plasmaCameraChanged)
      Q_PROPERTY(QVideoSink *videoSink READ videoSink WRITE setVideoSink NOTIFY videoSinkChanged)
@@ -1920,7 +2232,14 @@ index dc01206..1365fbd 100644
      Q_PROPERTY(bool audioRecordingEnabled READ audioRecordingEnabled WRITE setAudioRecordingEnabled NOTIFY audioRecordingEnabledChanged)
      Q_PROPERTY(QAudioInput *audioInput READ audioInput WRITE setAudioInput NOTIFY audioInputChanged)
      Q_PROPERTY(float videoRecordingFps READ videoRecordingFps WRITE setVideoRecordingFps NOTIFY videoRecordingFpsChanged)
-@@ -134,7 +136,7 @@ public:
+     Q_PROPERTY(Resolution videoResolution READ videoResolution WRITE setVideoResolution NOTIFY videoResolutionChanged)
+     Q_PROPERTY(VideoCodec videoCodec READ videoCodec WRITE setVideoCodec NOTIFY videoCodecChanged)
+ 
++    Q_PROPERTY(bool videoMode READ videoMode WRITE setVideoMode NOTIFY videoModeChanged) // a video is about to be taken
+     Q_PROPERTY(bool isRecordingVideo READ isRecordingVideo NOTIFY isRecordingVideoChanged)
+     Q_PROPERTY(bool isSavingVideo READ isSavingVideo NOTIFY isSavingVideoChanged)
+ 
+@@ -134,7 +137,7 @@ public:
  
      PlasmaCamera *plasmaCamera() const;
      QVideoSink *videoSink() const;
@@ -1929,7 +2248,16 @@ index dc01206..1365fbd 100644
      QAudioInput *audioInput() const;
      float videoRecordingFps() const;
      Resolution videoResolution() const;
-@@ -171,7 +173,6 @@ Q_SIGNALS:
+@@ -143,6 +146,8 @@ public:
+     bool audioRecordingEnabled() const;
+     void setAudioRecordingEnabled(bool enabled);
+ 
++    bool videoMode() const;
++    void setVideoMode(bool enabled);
+     bool isRecordingVideo() const;
+     bool isSavingVideo() const;
+ 
+@@ -171,7 +176,6 @@ Q_SIGNALS:
  
      void plasmaCameraChanged();
      void videoSinkChanged();
@@ -1937,7 +2265,15 @@ index dc01206..1365fbd 100644
      void audioInputChanged();
      void videoRecordingFpsChanged(float fps);
      void videoResolutionChanged();
-@@ -203,7 +204,6 @@ public Q_SLOTS:
+@@ -179,6 +183,7 @@ Q_SIGNALS:
+     void imageSaved(int id, const QString &fileName);
+ 
+     void audioRecordingEnabledChanged();
++    void videoModeChanged();
+     void isRecordingVideoChanged();
+     void isSavingVideoChanged();
+ 
+@@ -203,7 +208,6 @@ public Q_SLOTS:
      void setQuality(Quality quality);
      void setPlasmaCamera(PlasmaCamera *plasmaCamera);
      void setVideoSink(QVideoSink *videoSink);
@@ -1945,7 +2281,7 @@ index dc01206..1365fbd 100644
      void setAudioInput(QAudioInput *audioInput);
      void setVideoRecordingFps(float fps);
      void setVideoResolution(Resolution resolution);
-@@ -215,13 +215,11 @@ private Q_SLOTS:
+@@ -215,13 +219,11 @@ private Q_SLOTS:
      void unsetError();
  
      // settings
@@ -1959,7 +2295,7 @@ index dc01206..1365fbd 100644
      void updateFromOrientationSensor();
  
      void setIsSavingVideo(bool isSavingVideo);
-@@ -265,18 +263,10 @@ private:
+@@ -265,18 +267,12 @@ private:
      QList<FileFormat> m_supportedFileFormats;
  
      // preview and video recording
@@ -1977,10 +2313,12 @@ index dc01206..1365fbd 100644
 -    QVideoFrameInput m_videoInput;
 -    QMediaRecorder *m_recorder = nullptr;
 +    VideoRecorder *m_recorder;
++    bool m_videoMode = false;
++    void updateVideoHeight(); // of the images of the camera
      QAudioInput *m_audioInput = nullptr;
      float m_videoRecordingFps = 24.0f;
      bool m_audioRecordingEnabled = true;
-@@ -306,5 +296,4 @@ private:
+@@ -306,5 +302,4 @@ private:
      QThreadPool m_savePool;
  
      bool m_isSavingVideo = false;
@@ -1988,10 +2326,10 @@ index dc01206..1365fbd 100644
  };
 diff --git a/src/videorecorder.cpp b/src/videorecorder.cpp
 new file mode 100644
-index 0000000..fa8fd0c
+index 0000000..d620e8f
 --- /dev/null
 +++ b/src/videorecorder.cpp
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,144 @@
 +// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2037,15 +2375,13 @@ index 0000000..fa8fd0c
 +    return m_recording;
 +}
 +
-+void VideoRecorder::start(const MovieWriter::Options &options, bool mirror)
++void VideoRecorder::start(const MovieWriter::Options &options)
 +{
 +    if (m_recording || m_finishing) {
 +        return;
 +    }
 +    m_location = QUrl::fromLocalFile(QString::fromStdString(options.path));
 +    m_duration = 0;
-+    m_mirror = mirror;
-+    m_rotation = options.rotation;
 +    m_late = false;
 +    {
 +        const std::lock_guard lock(m_mutex);
@@ -2089,18 +2425,26 @@ index 0000000..fa8fd0c
 +    });
 +}
 +
-+void VideoRecorder::addImage(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time)
++bool VideoRecorder::wantsImage(int64_t time)
++{
++    if (!m_wanted) {
++        return false;
++    }
++    const std::lock_guard lock(m_mutex);
++    return m_writer && m_writer->due(time);
++}
++
++void VideoRecorder::addImage(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time, int camera)
 +{
 +    const std::lock_guard lock(m_mutex);
-+    if (m_writer && !m_writer->add(y, stride, uv, uvStride, width, height, time) && !m_late.exchange(true)) {
++    if (m_writer && !m_writer->add(y, stride, uv, uvStride, width, height, time, camera) && !m_late.exchange(true)) {
 +        Q_EMIT framesDropped();
 +    }
 +}
 +
-+void VideoRecorder::addImage(const QImage &picture, int64_t time)
++void VideoRecorder::addImage(const QImage &image, int64_t time, int camera)
 +{
 +    // The cameras of the software ISP: RGB to the same NV12 as the others
-+    const QImage image = m_mirror ? picture.mirrored(m_rotation % 180 == 0, m_rotation % 180 != 0) : picture; // of the display, before its rotation
 +    const int width = image.width() & ~1, height = image.height() & ~1;
 +    if (image.depth() != 32 || width <= 0 || height <= 0) {
 +        return;
@@ -2128,14 +2472,14 @@ index 0000000..fa8fd0c
 +            uv[2 * i + 1] = static_cast<uint8_t>(std::min((128 * red - 107 * green - 21 * blue + 131584) >> 10, 255));
 +        }
 +    }
-+    addImage(nv12.data(), width, chroma, width, width, height, time);
++    addImage(nv12.data(), width, chroma, width, width, height, time, camera);
 +}
 diff --git a/src/videorecorder.h b/src/videorecorder.h
 new file mode 100644
-index 0000000..af19d32
+index 0000000..aa140f7
 --- /dev/null
 +++ b/src/videorecorder.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,62 @@
 +// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2174,13 +2518,13 @@ index 0000000..af19d32
 +    QUrl actualLocation() const;
 +    bool recording() const; // until stop()
 +
-+    void start(const MovieWriter::Options &options, bool mirror);
++    void start(const MovieWriter::Options &options);
 +    void stop(); // recorderStateChanged when the file is ready
 +
-+    // Any thread
-+    bool wantsImages() const { return m_wanted; }
-+    void addImage(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time);
-+    void addImage(const QImage &image, int64_t time);
++    // Any thread. camera: its rotation. Not mirrored, unlike the viewfinder of the front camera
++    bool wantsImage(int64_t time);
++    void addImage(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time, int camera);
++    void addImage(const QImage &image, int64_t time, int camera);
 +
 +Q_SIGNALS:
 +    void durationChanged();
@@ -2193,8 +2537,7 @@ index 0000000..af19d32
 +    QTimer m_clock;
 +    QUrl m_location;
 +    qint64 m_duration = 0;
-+    bool m_recording = false, m_finishing = false, m_mirror = false;
-+    int m_rotation = 0;
++    bool m_recording = false, m_finishing = false;
 +    std::atomic<bool> m_wanted = false, m_late = false;
 +    std::mutex m_mutex; // m_writer
 +    std::unique_ptr<MovieWriter> m_writer;

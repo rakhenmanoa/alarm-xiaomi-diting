@@ -103,7 +103,9 @@ oublier. Sources en bas de page.
 | Flash double LED bicolore | 🟡 | une seule voie pilotée (patch `0912`) ; la seconde teinte et le flash synchronisé à la prise de vue manquent |
 | Ultra grand-angle, mise au point fixe (infini) ; macro, mise au point fixe (~4 cm) | ✅ | rien à piloter |
 | Stabilisation électronique (EIS, gyroscope) | 🟡 | viseur zoomé de la caméra principale (`plasma-camera-diting` 0023) : gyroscope à 416 Hz, tremblement divisé par 4 à 6 sur un enregistrement en main rejoué ; rien à 1× ni à 2× exactement ; vidéo à faire |
-| Vidéo 8K 24 i/s, 4K 30/60 i/s, 1080p jusqu'à 240 i/s, HDR10+ | ⬜ | modes capteur ; encodeur matériel (pilote `qcom_iris` chargé, à essayer) ; débit mémoire/horloges du BPS-IPE |
+| Vidéo 1080p 30/60 i/s, 4K 30 i/s, son AAC | ✅ | `plasma-camera-diting` 0026, encodeur `qcom_iris` (noyau 0953, `encoder=1`) ; aucune image perdue ; caméra changeable en cours de vidéo ; 4K sur la principale seulement, sous 2× |
+| Vidéo 4K 60 i/s | 🟡 | l'ISP et l'encodeur suivent, l'application n'en garde que 54 par seconde |
+| Vidéo 8K 24 i/s, ralentis jusqu'à 240 i/s, HDR10+ | ⬜ | modes du capteur ; débit mémoire et horloges du BPS-IPE |
 | Ralenti jusqu'à 1920 i/s (résolution réduite) | ⬜ | sans doute interpolé ou mode capteur dédié, faible priorité |
 | Photo RAW (DNG), formats HEIF/JPEG | 🟡 | brut disponible (`cam` rôle raw) ; JPEG matériel non commencé |
 

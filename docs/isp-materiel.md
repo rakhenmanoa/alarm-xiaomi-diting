@@ -995,3 +995,12 @@ Patch `0023` de plasma-camera (`gyroscope.cpp`, `stabilizer.cpp`). `PLASMA_CAMER
   correction ; capteur déjà au maximum (pièce sombre), elle l'annulait. Elle garde maintenant l'exposition sans
   correction, l'ajoute ensuite, et donne en numérique (jusqu'à 4x) ce que le capteur ne peut plus.
 - **Interface** : la fusion passe derrière elle (nice 10) ; le journal signale « Interface: no answer for … ms ».
+
+## Vidéo 4K (28 déc. 2026)
+
+`ipe-striping.py libipebpsstriping.so 4096 2304 --sortie 3840x2160 --params DOSSIER`, puis copier
+`ipe-params-4096x2304-3840x2160.bin` dans `/lib/firmware` : la caméra principale propose le 3840 × 2160 à
+60 i/s (`cam`, 90 images), comme le 1920 × 1080. Même chose pour 2560 × 1440. Plasma Camera (0026)
+prend ce flux en mode vidéo, réduit de moitié pour l'aperçu, et donne le NV12 à l'encodeur du SoC
+sans passer par FFmpeg, dont l'enveloppe V4L2 échoue avec ce pilote. L'encodeur seul : 4K à 132 i/s
+en H.264 et 163 en HEVC.
