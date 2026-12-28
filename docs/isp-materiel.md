@@ -982,3 +982,16 @@ Patch `0023` de plasma-camera (`gyroscope.cpp`, `stabilizer.cpp`). `PLASMA_CAMER
 - `plasma-camera-diting` 0024 le démarre avec la caméra principale (aperçu et photos) et apprend le décalage
   quand le téléphone est posé. `PLASMA_CAMERA_OIS=0` le coupe ; le viseur zoomé est alors stabilisé par
   l'image (0023), les deux ne s'ajoutent pas.
+
+## Couleurs fausses des détails fins, exposition des autres caméras (28 décembre 2026)
+
+- **Rose, violet et bleu sur les feuilles, brindilles et petits cailloux** : ce n'est pas seulement le bord des
+  reflets blancs (0020, 0021). Quand un détail est aussi fin que la mosaïque du capteur, le dématriçage lui donne du
+  rouge et du bleu sans son vert, à tous les niveaux de lumière. `plasma-camera-diting` 0025 (`fringes.cpp`) :
+  ouverture morphologique du rose (min de Cb et Cr) et du bleu ; ce qui est plus étroit que 7 pixels de chroma
+  (9 en 50 Mpx, 5 dans l'aperçu) et à côté d'un contraste de luminance perd l'excès. Rien pour les
+  surfaces plus larges ou unies. Coût : 2,6 ms par image d'aperçu 1080p. Limite : un vrai petit point rose ou bleu pâlit.
+- **Réglette d'exposition, frontale et macro** (libcamera 0044) : la boucle cherchait l'exposition avec la
+  correction ; capteur déjà au maximum (pièce sombre), elle l'annulait. Elle garde maintenant l'exposition sans
+  correction, l'ajoute ensuite, et donne en numérique (jusqu'à 4x) ce que le capteur ne peut plus.
+- **Interface** : la fusion passe derrière elle (nice 10) ; le journal signale « Interface: no answer for … ms ».

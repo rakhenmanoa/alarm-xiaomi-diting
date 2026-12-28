@@ -20,6 +20,7 @@ reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
 | Courbe de tons et saturation | ✅ | sRGB, noir écrasé 2,5, contraste 0,25, saturation 1,2 (`bps-gamma.py`, `bps-bloc.py --gamma --saturation`) ; balance des blancs sur la courbe du bloc (patch libcamera 0023) |
 | Exposition et gain en cours de flux | ✅ | appliqués dans tous les modes essayés ; en 1920 × 1080 (mode 120 i/s, pose limitée à 8 ms), la boucle du BPS peut allonger la trame jusqu'à 60 i/s par défaut (`LIBCAMERA_QCOM_BPS_MIN_FPS`, patch libcamera 0021) |
 | Autofocus à détection de phase (PDAF) | ✅ | aperçu 1080p (mode 4096 × 2304 à 60 i/s), 12 Mpx et zoom 2× du capteur ; noyau 0951-0952, libcamera 0041 : 50 à 70 ms après une touche au lieu de 200 à 700, sans balayage ; en pièce sombre, la phase approche et le contraste finit (220 à 350 ms) |
+| Correction d'exposition (réglette) | ✅ | les quatre caméras, aperçu et photos, y compris dans le noir (libcamera 0042, 0044) |
 | Stabilisation optique (OIS) | ✅ | mouvement de l'image divisé par 4,5 en main (28 déc. 2026) ; dans plasma-camera seulement ; mode vidéo à choisir |
 | Moteur de mise au point (AK7375) | ✅ | `focus_absolute` 0-1023, plus haut = plus proche ; ≈ 150 pour une pièce, plus bas pour le lointain |
 | Ultra grand-angle (S5K4H7) | 🟡 | 3264 × 2448 et 3264 × 1836, GBRG ; BPS avec ses propres fichiers (ombrage, débruitage, matrices du fichier de réglage du S5K4H7, patch libcamera 0029) : à essayer sur le téléphone |
