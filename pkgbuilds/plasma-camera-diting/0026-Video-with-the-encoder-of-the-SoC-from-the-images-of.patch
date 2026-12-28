@@ -1,4 +1,4 @@
-From 9c286991df6164778888915d66ce94d0bb9db27a Mon Sep 17 00:00:00 2001
+From 1cd5a3533e528f2776e6e357f4c301aca79b150e Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 13:02:15 +0300
 Subject: [PATCH] Video with the encoder of the SoC, from the images of the ISP
@@ -15,21 +15,22 @@ AAC from the microphone, in an MP4 that stays readable after a crash.
  src/contents/ui/camera/CameraPage.qml         |   5 +-
  src/contents/ui/camera/PreviewArea.qml        |   3 +-
  src/main.cpp                                  |   1 +
- src/plasmacamera.cpp                          |  21 +
- src/plasmacamera.h                            |   6 +
- src/plasmacamera/converter.cpp                |  31 +-
- src/plasmacamera/converter.h                  |   8 +-
- src/plasmacamera/moviewriter.cpp              | 711 ++++++++++++++++++
- src/plasmacamera/moviewriter.h                | 107 +++
+ src/plasmacamera.cpp                          |  27 +-
+ src/plasmacamera.h                            |   7 +
+ src/plasmacamera/converter.cpp                |  67 +-
+ src/plasmacamera/converter.h                  |  14 +-
+ src/plasmacamera/fringes.cpp                  |   7 +-
+ src/plasmacamera/moviewriter.cpp              | 775 ++++++++++++++++++
+ src/plasmacamera/moviewriter.h                | 117 +++
  src/plasmacamera/v4l2encoder.cpp              | 326 ++++++++
  src/plasmacamera/v4l2encoder.h                |  57 ++
- src/plasmacamera/worker.cpp                   | 127 +++-
- src/plasmacamera/worker.h                     |  19 +-
- src/plasmacameramanager.cpp                   | 236 ++----
+ src/plasmacamera/worker.cpp                   | 140 +++-
+ src/plasmacamera/worker.h                     |  20 +-
+ src/plasmacameramanager.cpp                   | 239 ++----
  src/plasmacameramanager.h                     |  29 +-
  src/videorecorder.cpp                         | 144 ++++
  src/videorecorder.h                           |  62 ++
- 19 files changed, 1723 insertions(+), 202 deletions(-)
+ 20 files changed, 1849 insertions(+), 223 deletions(-)
  create mode 100644 src/plasmacamera/moviewriter.cpp
  create mode 100644 src/plasmacamera/moviewriter.h
  create mode 100644 src/plasmacamera/v4l2encoder.cpp
@@ -189,10 +190,22 @@ index b147eb7..a83750f 100644
          "PlasmaCameraManager");
  
 diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
-index a55919c..9bffb42 100644
+index a55919c..008b7ab 100644
 --- a/src/plasmacamera.cpp
 +++ b/src/plasmacamera.cpp
-@@ -292,6 +292,11 @@ void PlasmaCamera::resetFocusPoint()
+@@ -272,7 +272,10 @@ void PlasmaCamera::focusAt(const qreal x, const qreal y)
+ 
+     // The image is cropped around its centre by the zoom
+     const qreal zoom = m_settings.digitalZoom();
+-    point = QPointF(0.5 + (point.x() - 0.5) / zoom, 0.5 + (point.y() - 0.5) / zoom);
++    // and to 16:9 for the videos in the 4:3 mode of the zoom
++    const bool part = m_videoMode && m_settings.sensorZoom();
++    const qreal wide = part ? 3840.0 / 4096 : 1, high = part ? 2160.0 / 3072 : 1;
++    point = QPointF(0.5 + (point.x() - 0.5) / zoom * wide, 0.5 + (point.y() - 0.5) / zoom * high);
+ 
+     if (m_settings.trySetAfPoint(point)) {
+         m_focusPoint = QPointF(x, y);
+@@ -292,6 +295,11 @@ void PlasmaCamera::resetFocusPoint()
      Q_EMIT focusPointChanged();
  }
  
@@ -204,7 +217,7 @@ index a55919c..9bffb42 100644
  int PlasmaCamera::highResolution() const
  {
      const libcamera::Size size = m_settings.highResolution();
-@@ -419,6 +424,16 @@ int PlasmaCamera::softwareRotationDegrees() const
+@@ -419,6 +427,17 @@ int PlasmaCamera::softwareRotationDegrees() const
      return m_softwareRotationDegrees;
  }
  
@@ -215,13 +228,14 @@ index a55919c..9bffb42 100644
 +
 +void PlasmaCamera::setVideoHeight(int height)
 +{
++    m_videoMode = height > 0;
 +    m_cameraWorker->setVideoHeight(height);
 +}
 +
  bool PlasmaCamera::mirrorOutput() const
  {
      return m_mirrorOutput;
-@@ -805,6 +820,12 @@ bool PlasmaCamera::acquire()
+@@ -805,6 +824,12 @@ bool PlasmaCamera::acquire()
      // Load camera controls into settings
      // m_camera->controls() is constant through the lifetime of m_camera, so we don't need to reload.
      m_settings.load(m_camera->controls());
@@ -235,7 +249,7 @@ index a55919c..9bffb42 100644
      m_normalResolution = 0;
      if (const auto config = m_camera->generateConfiguration({libcamera::StreamRole::StillCapture}); config && !config->empty()) {
 diff --git a/src/plasmacamera.h b/src/plasmacamera.h
-index c36b372..c44366c 100644
+index c36b372..7618fa8 100644
 --- a/src/plasmacamera.h
 +++ b/src/plasmacamera.h
 @@ -66,6 +66,7 @@ class PlasmaCamera : public QObject
@@ -264,48 +278,86 @@ index c36b372..c44366c 100644
  Q_SIGNALS:
      void errorChanged();
      void errorOccurred(const QString &errorString);
-@@ -360,6 +365,7 @@ private:
+@@ -360,6 +365,8 @@ private:
      // Whether the camera output should be mirrored
      bool m_mirrorOutput = false;
  
 +    bool m_largeVideo = false;
++    bool m_videoMode = false;
      int m_normalResolution = 0;
      QElapsedTimer m_lateClock;
      QTimer m_lateTimer;
 diff --git a/src/plasmacamera/converter.cpp b/src/plasmacamera/converter.cpp
-index 81a5202..f8fe430 100644
+index 81a5202..77b20a0 100644
 --- a/src/plasmacamera/converter.cpp
 +++ b/src/plasmacamera/converter.cpp
-@@ -489,7 +489,7 @@ std::vector<uint8_t> aroundGlints(const uint8_t *y, size_t stride, const uint8_t
+@@ -489,40 +489,46 @@ std::vector<uint8_t> aroundGlints(const uint8_t *y, size_t stride, const uint8_t
  
  }
  
 -void fullRangeNV12ToBGRX(const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, uint8_t *dst, size_t dstStride)
-+void fullRangeNV12ToBGRX(const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, uint8_t *dst, size_t dstStride, uint8_t *chroma)
++void cleanChroma(const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, uint8_t *out)
  {
-     const int half = width / 2;
+-    const int half = width / 2;
++    const int half = width / 2, rows = height / 2;
      const size_t chromaStride = 2 * static_cast<size_t>(half);
-@@ -523,13 +523,19 @@ void fullRangeNV12ToBGRX(const uint8_t *y, const uint8_t *uv, size_t stride, int
-                 }
-                 c = plain.data();
-             }
--            for (int i = 0; i < half; i++) {
-+            if (chroma && j / 2 < height / 2) {
-+                std::memcpy(chroma + j / 2 * chromaStride, c, chromaStride);
-+            }
-+            for (int i = 0; dst && i < half; i++) {
+-    std::vector<uint8_t> calm(chromaStride * (height / 2));
+-    const auto levels = [&](int row, uint8_t *__restrict low, uint8_t *__restrict high) {
++    const LumaRow levels = [&](int row, uint8_t *__restrict low, uint8_t *__restrict high) {
+         const uint8_t *__restrict a = y + 2 * row * stride, *__restrict b = a + stride;
+         for (int i = 0; i < half; i++) {
+             low[i] = std::min(std::min(a[2 * i], a[2 * i + 1]), std::min(b[2 * i], b[2 * i + 1]));
+             high[i] = std::max(std::max(a[2 * i], a[2 * i + 1]), std::max(b[2 * i], b[2 * i + 1]));
+         }
+     };
+-    calmFringes(levels, uv, stride, calm.data(), chromaStride, half, height / 2, 0, height / 2, width > 6000 ? 4 : 2);
+-    const std::vector<uint8_t> near = aroundGlints(y, stride, calm.data(), chromaStride, half, height / 2);
++    calmFringes(levels, uv, stride, out, chromaStride, half, rows, 0, rows, width > 6000 ? 4 : 2);
++
++    /* No pink rim around the glints */
++    const std::vector<uint8_t> near = aroundGlints(y, stride, out, chromaStride, half, rows);
++    for (size_t i = 0; i < near.size(); i++) {
++        if (near[i] && out[2 * i] > 128 && out[2 * i + 1] > 128) {
++            out[2 * i] = static_cast<uint8_t>(128 + (out[2 * i] - 128) / 8);
++            out[2 * i + 1] = static_cast<uint8_t>(128 + (out[2 * i + 1] - 128) / 8);
++        }
++    }
++}
++
++void fullRangeNV12ToBGRX(const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, uint8_t *dst, size_t dstStride, uint8_t *chroma)
++{
++    const int half = width / 2;
++    const size_t chromaStride = 2 * static_cast<size_t>(half);
++    std::vector<uint8_t> own;
++    if (!chroma) {
++        own.resize(chromaStride * (height / 2));
++        chroma = own.data();
++    }
++    cleanChroma(y, uv, stride, width, height, chroma);
+     std::vector<int16_t> red(2 * half), green(2 * half), blue(2 * half);
+-    std::vector<uint8_t> plain;
+     int16_t *__restrict r = red.data(), *__restrict g = green.data(), *__restrict b = blue.data();
+ 
+     for (int j = 0; j < height; j++) {
+         if (j % 2 == 0) {
+             /* What the chroma adds to the luma, 1/128 */
+-            const uint8_t *__restrict c = &calm[std::min(j / 2, height / 2 - 1) * chromaStride];
+-            if (!near.empty() && j / 2 < height / 2) {
+-                /* No pink rim around the glints */
+-                const uint8_t *n = &near[static_cast<size_t>(j / 2) * half];
+-                plain.assign(c, c + 2 * half);
+-                for (int i = 0; i < half; i++) {
+-                    if (n[i] && plain[2 * i] > 128 && plain[2 * i + 1] > 128) {
+-                        plain[2 * i] = static_cast<uint8_t>(128 + (plain[2 * i] - 128) / 8);
+-                        plain[2 * i + 1] = static_cast<uint8_t>(128 + (plain[2 * i + 1] - 128) / 8);
+-                    }
+-                }
+-                c = plain.data();
+-            }
++            const uint8_t *__restrict c = &chroma[std::min(j / 2, height / 2 - 1) * chromaStride];
+             for (int i = 0; i < half; i++) {
                  const int16_t u = static_cast<int16_t>(c[2 * i] - 128), v = static_cast<int16_t>(c[2 * i + 1] - 128);
                  r[2 * i] = r[2 * i + 1] = static_cast<int16_t>((179 * v + 64) >> 7);
-                 g[2 * i] = g[2 * i + 1] = static_cast<int16_t>((-44 * u - 91 * v + 64) >> 7);
-                 b[2 * i] = b[2 * i + 1] = static_cast<int16_t>((227 * u + 64) >> 7);
-             }
-         }
-+        if (!dst) {
-+            continue;
-+        }
-         const uint8_t *__restrict l = y + j * stride;
-         uint8_t *__restrict d = dst + j * dstStride;
-         for (int i = 0; i < 2 * half; i++) {
 @@ -540,3 +546,24 @@ void fullRangeNV12ToBGRX(const uint8_t *y, const uint8_t *uv, size_t stride, int
          }
      }
@@ -332,7 +384,7 @@ index 81a5202..f8fe430 100644
 +    }
 +}
 diff --git a/src/plasmacamera/converter.h b/src/plasmacamera/converter.h
-index 0bb0ec9..613f293 100644
+index 0bb0ec9..e82dbd9 100644
 --- a/src/plasmacamera/converter.h
 +++ b/src/plasmacamera/converter.h
 @@ -8,6 +8,7 @@
@@ -343,27 +395,55 @@ index 0bb0ec9..613f293 100644
  #include <libcamera/color_space.h>
  #include <libcamera/pixel_format.h>
  
-@@ -18,8 +19,13 @@ class QImage;
+@@ -18,8 +19,19 @@ class QImage;
  /*
   * NV12, 0-255, BT.601 to B G R X, in loops that the compiler vectorizes: about
   * ten times faster than Converter, for the viewfinder.
 + * chroma: when not null, gets what was used for the chroma, width bytes per
-+ * line. dst may be null then.
++ * line.
   */
 -void fullRangeNV12ToBGRX(const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, uint8_t *dst, size_t dstStride);
 +void fullRangeNV12ToBGRX(const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, uint8_t *dst, size_t dstStride, uint8_t *chroma = nullptr);
++
++/*
++ * The chroma of a full range NV12 image without the false colours of the finest
++ * details, nor the pink rims of the glints. out: width bytes per line
++ */
++void cleanChroma(const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, uint8_t *out);
 +
 +/* An NV12 image of half the size: luma then chroma, without padding. Width and height: multiples of 4 */
 +void halfNV12(const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, std::vector<uint8_t> &out);
  
  class Converter
  {
+diff --git a/src/plasmacamera/fringes.cpp b/src/plasmacamera/fringes.cpp
+index ff77533..1081f1f 100644
+--- a/src/plasmacamera/fringes.cpp
++++ b/src/plasmacamera/fringes.cpp
+@@ -72,11 +72,16 @@ void spread(Band &band, Band &tmp)
+ void calmFringes(const LumaRow &luma, const uint8_t *in, size_t stride, uint8_t *out, size_t outStride, int cw, int ch, int from, int to, int reach)
+ {
+     constexpr int kRows = 48;
++    // Once: several threads that keep taking and giving back memory wait for each other
++    const int most = std::min(kRows + 4 * reach, ch);
++    Band low(cw, most, reach), high(cw, most, reach), pink(cw, most, reach), blue(cw, most, reach), tmp(cw, most, reach);
+     for (; from < to; from += kRows) {
+         const int end = std::min(from + kRows, to);
+         const int top = std::max(from - 2 * reach, 0), bottom = std::min(end + 2 * reach, ch);
+         const int rows = bottom - top;
+-        Band low(cw, rows, reach), high(cw, rows, reach), pink(cw, rows, reach), blue(cw, rows, reach), tmp(cw, rows, reach);
++        for (Band *band : {&low, &high, &pink, &blue, &tmp}) {
++            band->height = rows;
++        }
+         for (int y = 0; y < rows; y++) {
+             luma(top + y, low.row(y), high.row(y));
+             const uint8_t *__restrict c = in + static_cast<size_t>(top + y) * stride;
 diff --git a/src/plasmacamera/moviewriter.cpp b/src/plasmacamera/moviewriter.cpp
 new file mode 100644
-index 0000000..63fefdd
+index 0000000..c98c6a4
 --- /dev/null
 +++ b/src/plasmacamera/moviewriter.cpp
-@@ -0,0 +1,711 @@
+@@ -0,0 +1,775 @@
 +// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -401,6 +481,13 @@ index 0000000..63fefdd
 +}
 +
 +/* 0-255 to 16-235 and 16-240: not every player reads the full range */
++void narrowLuma(uint8_t *data, int count)
++{
++    for (int i = 0; i < count; i++) {
++        data[i] = static_cast<uint8_t>(static_cast<uint16_t>(data[i] * 220 + 4224) >> 8);
++    }
++}
++
 +void narrowLuma(const uint8_t *__restrict in, uint8_t *__restrict out, int count)
 +{
 +    for (int i = 0; i < count; i++) {
@@ -462,6 +549,11 @@ index 0000000..63fefdd
 +        }
 +    }
 +    m_videoThread = std::thread(&MovieWriter::encodeVideo, this);
++    if (m_options.clean) {
++        for (std::thread &thread : m_cleanThreads) {
++            thread = std::thread(&MovieWriter::cleanImages, this);
++        }
++    }
 +    if (m_audio) {
 +        m_audioThread = std::thread(&MovieWriter::recordAudio, this);
 +    }
@@ -506,8 +598,9 @@ index 0000000..63fefdd
 +    return dueLocked(time);
 +}
 +
-+bool MovieWriter::add(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time, int camera)
++bool MovieWriter::add(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time, int camera, bool raw)
 +{
++    raw = raw && m_options.clean;
 +    /* Upside down against the first camera: the player turns all the images the same way */
 +    const bool turned = (camera - m_options.camera + 360) % 360 == 180;
 +    width &= ~1;
@@ -549,14 +642,22 @@ index 0000000..63fefdd
 +    }
 +    for (int j = 0; j < height; j++) {
 +        uint8_t *line = frame->data[0] + (turned ? height - 1 - j : j) * frame->linesize[0];
-+        narrowLuma(y + j * stride, line, width);
++        if (raw) {
++            memcpy(line, y + j * stride, width);
++        } else {
++            narrowLuma(y + j * stride, line, width);
++        }
 +        if (turned) {
 +            std::reverse(line, line + width);
 +        }
 +    }
 +    for (int j = 0; j < height / 2; j++) {
 +        uint8_t *line = frame->data[1] + (turned ? height / 2 - 1 - j : j) * frame->linesize[1];
-+        narrowChroma(uv + j * uvStride, line, width);
++        if (raw) {
++            memcpy(line, uv + j * uvStride, width);
++        } else {
++            narrowChroma(uv + j * uvStride, line, width);
++        }
 +        if (turned) {
 +            auto *pairs = reinterpret_cast<uint16_t *>(line); // Cb and Cr stay in order
 +            std::reverse(pairs, pairs + width / 2);
@@ -565,7 +666,7 @@ index 0000000..63fefdd
 +    {
 +        const std::lock_guard lock(m_mutex);
 +        frame->pts = av_rescale(time - m_first, kVideoBase.den, 1000000000);
-+        m_queue.push_back(frame);
++        m_queue.push_back({frame, raw ? State::Raw : State::Ready});
 +    }
 +    m_changed.notify_all();
 +    return true;
@@ -844,6 +945,44 @@ index 0000000..63fefdd
 +    return good;
 +}
 +
++void MovieWriter::cleanImages()
++{
++    std::vector<uint8_t> chroma;
++    std::unique_lock lock(m_mutex);
++    while (!m_broken) {
++        const auto next = std::find_if(m_queue.begin(), m_queue.end(), [](const Image &image) {
++            return image.state == State::Raw;
++        });
++        if (next == m_queue.end()) {
++            if (m_ending) {
++                break;
++            }
++            m_changed.wait(lock);
++            continue;
++        }
++        next->state = State::Cleaning; // stays in the list until it is ready
++        AVFrame *frame = next->frame;
++        lock.unlock();
++        prepare(frame, chroma);
++        lock.lock();
++        next->state = State::Ready;
++        m_changed.notify_all();
++    }
++}
++
++void MovieWriter::prepare(AVFrame *frame, std::vector<uint8_t> &chroma) const
++{
++    const int width = frame->width, height = frame->height;
++    chroma.resize(static_cast<size_t>(width) * height / 2);
++    m_options.clean(frame->data[0], frame->data[1], frame->linesize[0], width, height, chroma.data());
++    for (int j = 0; j < height; j++) {
++        narrowLuma(frame->data[0] + j * frame->linesize[0], width);
++    }
++    for (int j = 0; j < height / 2; j++) {
++        narrowChroma(&chroma[static_cast<size_t>(j) * width], frame->data[1] + j * frame->linesize[1], width);
++    }
++}
++
 +void MovieWriter::encodeVideo()
 +{
 +    SwsContext *scaler = nullptr;
@@ -853,12 +992,12 @@ index 0000000..63fefdd
 +        {
 +            std::unique_lock lock(m_mutex);
 +            m_changed.wait(lock, [this]() {
-+                return !m_queue.empty() || m_ending || m_broken;
++                return m_queue.empty() ? m_ending || m_broken : m_queue.front().state == State::Ready || m_broken;
 +            });
 +            if (m_broken || m_queue.empty()) {
 +                break;
 +            }
-+            frame = m_queue.front();
++            frame = m_queue.front().frame;
 +            m_queue.pop_front();
 +        }
 +        if (!m_format) {
@@ -1046,6 +1185,11 @@ index 0000000..63fefdd
 +    if (m_videoThread.joinable()) {
 +        m_videoThread.join();
 +    }
++    for (std::thread &thread : m_cleanThreads) {
++        if (thread.joinable()) {
++            thread.join();
++        }
++    }
 +    if (m_file) {
 +        const int error = m_started ? av_write_trailer(m_file) : 0;
 +        if (error < 0) {
@@ -1070,17 +1214,17 @@ index 0000000..63fefdd
 +        av_frame_free(&frame);
 +    }
 +    m_spare.clear();
-+    for (AVFrame *frame : m_queue) {
-+        av_frame_free(&frame);
++    for (Image &image : m_queue) {
++        av_frame_free(&image.frame);
 +    }
 +    m_queue.clear();
 +}
 diff --git a/src/plasmacamera/moviewriter.h b/src/plasmacamera/moviewriter.h
 new file mode 100644
-index 0000000..2b0b069
+index 0000000..0be8ee4
 --- /dev/null
 +++ b/src/plasmacamera/moviewriter.h
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,117 @@
 +// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1095,8 +1239,8 @@ index 0000000..2b0b069
 +#include <condition_variable>
 +#include <cstddef>
 +#include <cstdint>
-+#include <deque>
 +#include <functional>
++#include <list>
 +#include <memory>
 +#include <mutex>
 +#include <string>
@@ -1124,6 +1268,8 @@ index 0000000..2b0b069
 +        float fps = 30; // at most
 +        float bitsPerPixel = 0.15f; // H.264; less for HEVC
 +        int rotation = 0; // clockwise, for the player
++        /* What is left to do to the chroma of an image added raw; w bytes per line of out */
++        std::function<void(const uint8_t *y, const uint8_t *uv, size_t stride, int w, int h, uint8_t *out)> clean;
 +        int camera = 0; // of which by the camera of the first images
 +    };
 +
@@ -1134,9 +1280,10 @@ index 0000000..2b0b069
 +    /*
 +     * An image, NV12 0-255 BT.601, with the CLOCK_MONOTONIC time of its
 +     * exposure (ns), and the rotation of its camera: another camera can follow.
++     * raw: options.clean comes first, later, in other threads.
 +     * Copied. False when the encoder is late: image dropped.
 +     */
-+    bool add(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time, int camera);
++    bool add(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time, int camera, bool raw = false);
 +
 +    bool due(int64_t time) const; // whether an image of that time would be kept
 +    int64_t duration() const; // ms
@@ -1147,6 +1294,13 @@ index 0000000..2b0b069
 +    void finish();
 +
 +private:
++    enum class State { Raw, Cleaning, Ready };
++    struct Image {
++        AVFrame *frame;
++        State state;
++    };
++    void cleanImages(); // two threads: one image each, 60 images of 4K per second are too many for one
++    void prepare(AVFrame *frame, std::vector<uint8_t> &chroma) const; // the rest of a raw image
 +    bool dueLocked(int64_t time) const;
 +    void encodeVideo();
 +    void recordAudio();
@@ -1165,7 +1319,7 @@ index 0000000..2b0b069
 +
 +    mutable std::mutex m_mutex; // the queue, the times
 +    std::condition_variable m_changed;
-+    std::deque<AVFrame *> m_queue;
++    std::list<Image> m_queue; // encoded in this order
 +    std::vector<AVFrame *> m_spare;
 +    int64_t m_first = 0, m_last = 0; // ns
 +    std::atomic<int> m_dropped = 0;
@@ -1186,7 +1340,7 @@ index 0000000..2b0b069
 +    std::vector<uint8_t> m_headers; // sent apart from the first image
 +    std::string m_encoder;
 +
-+    std::thread m_videoThread, m_audioThread;
++    std::thread m_videoThread, m_audioThread, m_cleanThreads[2];
 +};
 diff --git a/src/plasmacamera/v4l2encoder.cpp b/src/plasmacamera/v4l2encoder.cpp
 new file mode 100644
@@ -1584,20 +1738,19 @@ index 0000000..0daaced
 +    std::string m_error;
 +};
 diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
-index fc5a37c..3b3d3b7 100644
+index fc5a37c..8d4dd98 100644
 --- a/src/plasmacamera/worker.cpp
 +++ b/src/plasmacamera/worker.cpp
-@@ -2,6 +2,9 @@
+@@ -2,6 +2,8 @@
  // SPDX-License-Identifier: GPL-2.0-or-later
  
  #include "worker.h"
 +#include "../videorecorder.h"
 +
-+#include <future>
  #include "ipe.h"
  
  #include "camerasettings.h"
-@@ -538,6 +541,44 @@ void Worker::frameShown()
+@@ -538,6 +540,61 @@ void Worker::frameShown()
      m_framesInFlight--;
  }
  
@@ -1623,14 +1776,31 @@ index fc5a37c..3b3d3b7 100644
 +    }, Qt::QueuedConnection);
 +}
 +
++QRect Worker::viewPart() const
++{
++    const float zoom = m_settings.digitalZoom();
++    if (m_videoSize.isNull() || m_size.width() * 3 != m_size.height() * 4) {
++        return zoomRect(m_size, zoom);
++    }
++    // 2x zoom of the sensor, 4:3: a 16:9 part for the videos
++    const QSize video(3840, 2160);
++    return zoomRect(video, zoom).translated((m_size.width() - video.width()) / 4 * 2, (m_size.height() - video.height()) / 4 * 2);
++}
++
 +libcamera::Size Worker::videoSize() const
 +{
-+    if (m_videoHeight <= 1080 || m_stillConfig || m_settings.sensorZoom()) {
++    if (m_stillConfig || m_videoHeight <= (m_settings.sensorZoom() ? 0 : 1080)) {
 +        return {};
 +    }
 +    const std::unique_ptr<libcamera::CameraConfiguration> config = m_camera->generateConfiguration({libcamera::StreamRole::Viewfinder});
 +    if (config && !config->empty()) {
 +        for (const libcamera::Size &size : config->at(0).formats().sizes(libcamera::formats::NV12)) {
++            if (m_settings.sensorZoom()) {
++                if (size == libcamera::Size(4096, 3072)) {
++                    return size;
++                }
++                continue;
++            }
 +            if (static_cast<int>(size.height) == m_videoHeight && size.width * 9 == size.height * 16) {
 +                return size;
 +            }
@@ -1642,7 +1812,7 @@ index fc5a37c..3b3d3b7 100644
  void Worker::showFrame(const QVideoFrame &frame)
  {
      m_framesInFlight++;
-@@ -754,6 +795,9 @@ void Worker::processRequestDataAndEmit()
+@@ -754,6 +811,9 @@ void Worker::processRequestDataAndEmit()
              }
          }
          for (libcamera::Request *r : std::as_const(late)) {
@@ -1652,7 +1822,7 @@ index fc5a37c..3b3d3b7 100644
              recycleRequest(r);
          }
          if (!request) {
-@@ -761,11 +805,12 @@ void Worker::processRequestDataAndEmit()
+@@ -761,11 +821,12 @@ void Worker::processRequestDataAndEmit()
          }
          m_focusing = searching(request);
          QVideoFrame frame;
@@ -1667,7 +1837,7 @@ index fc5a37c..3b3d3b7 100644
          }
          recycleRequest(request);
          if (frame.isValid()) {
-@@ -812,8 +857,23 @@ void Worker::processRequestDataAndEmit()
+@@ -812,8 +873,23 @@ void Worker::processRequestDataAndEmit()
          return;
      }
  
@@ -1693,7 +1863,7 @@ index fc5a37c..3b3d3b7 100644
      }
  }
  
-@@ -845,14 +905,23 @@ Stabilizer::Shift Worker::stabilize(const QRect &part, const libcamera::Request
+@@ -845,14 +921,24 @@ Stabilizer::Shift Worker::stabilize(const QRect &part, const libcamera::Request
      return m_stabilizer.follow(time, m_size, part, focal, m_rotation, readout);
  }
  
@@ -1702,13 +1872,15 @@ index fc5a37c..3b3d3b7 100644
  {
      // Not NV12 for the GPU: the shader of Qt (6.12) swaps the red and blue
      // coefficients of BT.601 full range
-     const QRect part = zoomRect(m_size, m_settings.digitalZoom());
+-    const QRect part = zoomRect(m_size, m_settings.digitalZoom());
++    const QRect part = viewPart();
      const Stabilizer::Shift shift = stabilize(part, request);
 -    QVideoFrame frame(QVideoFrameFormat(part.size(), QVideoFrameFormat::Format_BGRX8888));
 -    if (!frame.map(QVideoFrame::WriteOnly)) {
 +    const bool recorded = recording(request);
 +    // The viewfinder does not need all of the images of a 4K video
 +    const bool large = part.width() > static_cast<int>(kViewfinderMaxWidth) && m_videoSize.width;
++    const bool halved = large && m_videoHeight <= 1080; // the video too
 +    const QSize view = large ? QSize(part.width() / 4 * 2, part.height() / 4 * 2) : part.size();
 +    QVideoFrame frame;
 +    if (shown) {
@@ -1720,49 +1892,40 @@ index fc5a37c..3b3d3b7 100644
          return {};
      }
      size_t stride = m_converter.stride();
-@@ -866,8 +935,39 @@ QVideoFrame Worker::nativeFrame(const Image *image, const libcamera::Request *re
+@@ -866,8 +952,30 @@ QVideoFrame Worker::nativeFrame(const Image *image, const libcamera::Request *re
          y = m_shifted.data();
          uv = y + stride * part.height();
      }
 -    fullRangeNV12ToBGRX(y, uv, stride, part.width(), part.height(), frame.bits(0), frame.bytesPerLine(0));
 -    frame.unmap();
-+    if (recorded) {
-+        m_chroma.resize(static_cast<size_t>(part.width()) * part.height() / 2);
++    if (large && (shown || halved)) {
++        halfNV12(y, uv, stride, 2 * view.width(), 2 * view.height(), m_half);
 +    }
-+    if (large) {
-+        // Both at once: 30 images of 8 megapixels per second
-+        std::future<void> clean;
-+        if (recorded) {
-+            clean = std::async(std::launch::async, [&]() {
-+                fullRangeNV12ToBGRX(y, uv, stride, part.width(), part.height(), nullptr, 0, m_chroma.data());
-+            });
-+        }
-+        if (shown) {
-+            halfNV12(y, uv, stride, 2 * view.width(), 2 * view.height(), m_half);
-+            fullRangeNV12ToBGRX(m_half.data(), m_half.data() + static_cast<size_t>(view.width()) * view.height(), view.width(), view.width(), view.height(),
-+                                frame.bits(0), frame.bytesPerLine(0));
-+        }
-+        if (recorded) {
-+            clean.get();
-+        }
-+    } else {
-+        fullRangeNV12ToBGRX(y, uv, stride, part.width(), part.height(), shown ? frame.bits(0) : nullptr, shown ? frame.bytesPerLine(0) : 0,
-+                            recorded ? m_chroma.data() : nullptr);
++    const uint8_t *const seen = large ? m_half.data() : y, *const seenUV = large ? seen + static_cast<size_t>(view.width()) * view.height() : uv;
++    const size_t seenStride = large ? view.width() : stride;
++    const bool raw = recorded && large && !halved; // cleaned in other threads, this one has no time left
++    if (recorded && !raw) {
++        m_chroma.resize(static_cast<size_t>(view.width()) * view.height() / 2);
 +    }
 +    if (shown) {
++        fullRangeNV12ToBGRX(seen, seenUV, seenStride, view.width(), view.height(), frame.bits(0), frame.bytesPerLine(0), recorded && !raw ? m_chroma.data() : nullptr);
 +        frame.unmap();
++    } else if (recorded && !raw) {
++        cleanChroma(seen, seenUV, seenStride, view.width(), view.height(), m_chroma.data());
 +    }
 +    if (recorded) {
++        const int64_t time = request->metadata().get(libcamera::controls::SensorTimestamp).value_or(0);
 +        const QMutexLocker lock(&m_recorderMutex);
-+        if (m_recorder) {
-+            m_recorder->addImage(y, stride, m_chroma.data(), part.width(), part.width(), part.height(),
-+                                 request->metadata().get(libcamera::controls::SensorTimestamp).value_or(0), m_rotation);
++        if (m_recorder && raw) {
++            m_recorder->addImage(y, stride, uv, stride, part.width(), part.height(), time, m_rotation, true);
++        } else if (m_recorder) {
++            m_recorder->addImage(seen, seenStride, m_chroma.data(), view.width(), view.width(), view.height(), time, m_rotation);
 +        }
 +    }
      return frame;
  }
  
-@@ -1047,6 +1147,7 @@ bool Worker::processRequestData()
+@@ -1047,6 +1155,7 @@ bool Worker::processRequestData()
      Image *image = m_mappedBuffers[buffer].get();
  
      // Load frame into m_image
@@ -1770,7 +1933,7 @@ index fc5a37c..3b3d3b7 100644
      size_t size = buffer->metadata().planes()[0].bytesused;
      if (getNativeFormats().contains(m_format)) {
          m_image =
-@@ -1094,7 +1195,8 @@ bool Worker::startViewFinder()
+@@ -1094,7 +1203,8 @@ bool Worker::startViewFinder()
       * makes app more unstable (it could also be related to the demands of restarting the camera)
       */
      bool configured = false;
@@ -1780,7 +1943,7 @@ index fc5a37c..3b3d3b7 100644
          // The hardware ISP can give the photos next to the viewfinder
          m_config = m_camera->generateConfiguration({libcamera::StreamRole::Viewfinder, libcamera::StreamRole::StillCapture});
          // A sensor with a fast mode of its own for the viewfinder (another
-@@ -1363,6 +1465,11 @@ bool Worker::configure()
+@@ -1363,6 +1473,11 @@ bool Worker::configure()
          }
      }
  
@@ -1792,8 +1955,18 @@ index fc5a37c..3b3d3b7 100644
      if (m_stillConfig && m_high) {
          streamConfig.size = m_settings.highResolution();
      }
+@@ -1385,6 +1500,9 @@ bool Worker::configure()
+                     best = size;
+                 }
+             }
++            if (!m_videoSize.isNull()) {
++                best = m_videoSize; // enough for 4K
++            }
+             if (!best.isNull()) {
+                 streamConfig.size = best;
+             }
 diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
-index a559bc7..a5cd549 100644
+index a559bc7..e9af4d1 100644
 --- a/src/plasmacamera/worker.h
 +++ b/src/plasmacamera/worker.h
 @@ -34,6 +34,8 @@
@@ -1812,19 +1985,20 @@ index a559bc7..a5cd549 100644
 +    // Gets every image of the viewfinder while it records; nullptr: none (any thread)
 +    void setRecorder(VideoRecorder *recorder);
 +
-+    // Lines of the images for the video, when more than the viewfinder needs; 0: not for a video (any thread)
++    // Lines of the video that may be taken; 0: photos (any thread)
 +    void setVideoHeight(int height);
 +
  public Q_SLOTS:
      // Camera
      void init(); // worker startup
-@@ -144,7 +152,16 @@ private:
+@@ -144,7 +152,17 @@ private:
      int createRequests();
  
      void requestComplete(libcamera::Request *request);
 -    QVideoFrame nativeFrame(const Image *image, const libcamera::Request *request);
 +    QVideoFrame nativeFrame(const Image *image, const libcamera::Request *request, bool shown = true); // recorded too
 +    bool recording(const libcamera::Request *request); // whether this image goes in the video
++    QRect viewPart() const; // of the images
 +    libcamera::Size videoSize() const; // of the images for the video, null: as the viewfinder
 +    std::atomic<int> m_videoHeight = 0;
 +    libcamera::Size m_videoSize; // as configured
@@ -1837,7 +2011,7 @@ index a559bc7..a5cd549 100644
  
      // Stabilisation of the zoomed viewfinder
 diff --git a/src/plasmacameramanager.cpp b/src/plasmacameramanager.cpp
-index a186d6c..7a38d8b 100644
+index a186d6c..b9b6389 100644
 --- a/src/plasmacameramanager.cpp
 +++ b/src/plasmacameramanager.cpp
 @@ -13,6 +13,7 @@
@@ -1911,7 +2085,7 @@ index a186d6c..7a38d8b 100644
 +void PlasmaCameraManager::updateVideoHeight()
 +{
 +    if (m_plasmaCamera) {
-+        m_plasmaCamera->setVideoHeight(!m_videoMode ? 0 : m_videoResolution == Resolution2160p ? 2160 : m_videoResolution == Resolution1440p ? 1440 : 0);
++        m_plasmaCamera->setVideoHeight(!m_videoMode ? 0 : m_videoResolution == Resolution2160p ? 2160 : m_videoResolution == Resolution1440p ? 1440 : 1080);
      }
 -    return m_recorder->recorderState() == QMediaRecorder::RecordingState && !m_isSavingVideo;
 +}
@@ -1922,7 +2096,7 @@ index a186d6c..7a38d8b 100644
  }
  
  bool PlasmaCameraManager::isSavingVideo() const
-@@ -168,31 +197,46 @@ bool PlasmaCameraManager::isSavingVideo() const
+@@ -168,31 +197,49 @@ bool PlasmaCameraManager::isSavingVideo() const
  
  void PlasmaCameraManager::startRecordingVideo()
  {
@@ -1963,6 +2137,9 @@ index a186d6c..7a38d8b 100644
 +    options.fps = m_videoRecordingFps >= 60 ? 60 : 30; // the viewfinder of the hardware ISP has 60, the others less
 +    options.bitsPerPixel = quality[std::clamp<int>(m_quality, 0, 4)];
 +    options.rotation = qRound(outputOrientationDegrees()) % 360;
++    options.clean = [](const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, uint8_t *out) {
++        cleanChroma(y, uv, stride, width, height, out);
++    };
 +    options.camera = m_plasmaCamera->softwareRotationDegrees();
 +    m_plasmaCamera->setRecorder(m_recorder);
 +    m_recorder->start(options);
@@ -1983,7 +2160,7 @@ index a186d6c..7a38d8b 100644
  }
  
  int PlasmaCameraManager::captureImage()
-@@ -267,7 +311,6 @@ void PlasmaCameraManager::setQuality(const Quality quality)
+@@ -267,7 +314,6 @@ void PlasmaCameraManager::setQuality(const Quality quality)
          Q_EMIT qualityChanged();
  
          CameraSettings::self()->setVideoRecordingQuality(static_cast<int>(quality));
@@ -1991,7 +2168,7 @@ index a186d6c..7a38d8b 100644
      }
  }
  
-@@ -275,6 +318,7 @@ void PlasmaCameraManager::setPlasmaCamera(PlasmaCamera *plasmaCamera)
+@@ -275,6 +321,7 @@ void PlasmaCameraManager::setPlasmaCamera(PlasmaCamera *plasmaCamera)
  {
      if (plasmaCamera != m_plasmaCamera) {
          if (m_plasmaCamera) {
@@ -1999,7 +2176,7 @@ index a186d6c..7a38d8b 100644
              disconnect(plasmaCamera, &PlasmaCamera::availableChanged, this, &PlasmaCameraManager::setReadyForCapture);
              disconnect(plasmaCamera, &PlasmaCamera::settingsChanged, this, &PlasmaCameraManager::setSettings);
              disconnect(plasmaCamera, &PlasmaCamera::viewFinderFrame, this, &PlasmaCameraManager::processViewfinderFrame);
-@@ -295,6 +339,7 @@ void PlasmaCameraManager::setPlasmaCamera(PlasmaCamera *plasmaCamera)
+@@ -295,6 +342,7 @@ void PlasmaCameraManager::setPlasmaCamera(PlasmaCamera *plasmaCamera)
              });
          }
  
@@ -2007,7 +2184,7 @@ index a186d6c..7a38d8b 100644
          Q_EMIT plasmaCameraChanged();
      }
  }
-@@ -307,125 +352,12 @@ void PlasmaCameraManager::setVideoSink(QVideoSink *videoSink)
+@@ -307,125 +355,12 @@ void PlasmaCameraManager::setVideoSink(QVideoSink *videoSink)
      }
  }
  
@@ -2133,7 +2310,7 @@ index a186d6c..7a38d8b 100644
      }
  }
  
-@@ -455,8 +387,6 @@ void PlasmaCameraManager::setVideoRecordingFps(const float fps)
+@@ -455,8 +390,6 @@ void PlasmaCameraManager::setVideoRecordingFps(const float fps)
      m_videoRecordingFps = fps;
      CameraSettings::self()->setVideoRecordingFps(fps);
      Q_EMIT videoRecordingFpsChanged(fps);
@@ -2142,7 +2319,7 @@ index a186d6c..7a38d8b 100644
  }
  
  void PlasmaCameraManager::setVideoResolution(Resolution resolution)
-@@ -467,10 +397,10 @@ void PlasmaCameraManager::setVideoResolution(Resolution resolution)
+@@ -467,10 +400,10 @@ void PlasmaCameraManager::setVideoResolution(Resolution resolution)
  
      m_videoResolution = resolution;
      CameraSettings::self()->setVideoResolution(static_cast<int>(resolution));
@@ -2154,7 +2331,7 @@ index a186d6c..7a38d8b 100644
  }
  
  void PlasmaCameraManager::setVideoCodec(VideoCodec codec)
-@@ -482,8 +412,6 @@ void PlasmaCameraManager::setVideoCodec(VideoCodec codec)
+@@ -482,8 +415,6 @@ void PlasmaCameraManager::setVideoCodec(VideoCodec codec)
      m_videoCodec = codec;
      CameraSettings::self()->setVideoCodec(static_cast<int>(codec));
      Q_EMIT videoCodecChanged();
@@ -2163,7 +2340,7 @@ index a186d6c..7a38d8b 100644
  }
  
  void PlasmaCameraManager::setError(const int id, const Error error, const QString& errorString)
-@@ -550,10 +478,6 @@ void PlasmaCameraManager::processViewfinderFrame(const QVideoFrame &image)
+@@ -550,10 +481,6 @@ void PlasmaCameraManager::processViewfinderFrame(const QVideoFrame &image)
  
      // Add to sink
      m_videoSink->setVideoFrame(frame);
@@ -2174,7 +2351,7 @@ index a186d6c..7a38d8b 100644
  }
  
  void PlasmaCameraManager::processCaptureImage(const QQueue<QImage> &frames)
-@@ -654,28 +578,6 @@ void PlasmaCameraManager::writeExifData(const QString &fileName, const QDateTime
+@@ -654,28 +581,6 @@ void PlasmaCameraManager::writeExifData(const QString &fileName, const QDateTime
      }
  }
  
@@ -2326,7 +2503,7 @@ index dc01206..48499b6 100644
  };
 diff --git a/src/videorecorder.cpp b/src/videorecorder.cpp
 new file mode 100644
-index 0000000..d620e8f
+index 0000000..92f3117
 --- /dev/null
 +++ b/src/videorecorder.cpp
 @@ -0,0 +1,144 @@
@@ -2434,10 +2611,10 @@ index 0000000..d620e8f
 +    return m_writer && m_writer->due(time);
 +}
 +
-+void VideoRecorder::addImage(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time, int camera)
++void VideoRecorder::addImage(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time, int camera, bool raw)
 +{
 +    const std::lock_guard lock(m_mutex);
-+    if (m_writer && !m_writer->add(y, stride, uv, uvStride, width, height, time, camera) && !m_late.exchange(true)) {
++    if (m_writer && !m_writer->add(y, stride, uv, uvStride, width, height, time, camera, raw) && !m_late.exchange(true)) {
 +        Q_EMIT framesDropped();
 +    }
 +}
@@ -2476,7 +2653,7 @@ index 0000000..d620e8f
 +}
 diff --git a/src/videorecorder.h b/src/videorecorder.h
 new file mode 100644
-index 0000000..aa140f7
+index 0000000..f902b6e
 --- /dev/null
 +++ b/src/videorecorder.h
 @@ -0,0 +1,62 @@
@@ -2523,7 +2700,7 @@ index 0000000..aa140f7
 +
 +    // Any thread. camera: its rotation. Not mirrored, unlike the viewfinder of the front camera
 +    bool wantsImage(int64_t time);
-+    void addImage(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time, int camera);
++    void addImage(const uint8_t *y, size_t stride, const uint8_t *uv, size_t uvStride, int width, int height, int64_t time, int camera, bool raw = false);
 +    void addImage(const QImage &image, int64_t time, int camera);
 +
 +Q_SIGNALS:
