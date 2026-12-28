@@ -5,7 +5,7 @@
 pkgname=plasma-camera-diting
 _tag=v26.08.2
 pkgver=26.08.2
-pkgrel=48
+pkgrel=49
 pkgdesc="Appareil photo de Plasma Mobile, aperçu réduit et photos en pleine résolution (Xiaomi diting)"
 arch=(aarch64)
 url="https://invent.kde.org/plasma-mobile/plasma-camera"
@@ -46,8 +46,9 @@ source=("plasma-camera::git+https://github.com/KDE/plasma-camera.git#tag=${_tag}
         0028-Videos-in-16-9-at-a-steady-rate-with-every-camera-di.patch
         0029-HEIF-photos-with-the-encoder-of-the-SoC-diting.patch
         0030-Slow-motion-120-and-240-images-per-second-diting.patch
+        0031-Manual-exposure-time-sensitivity-and-white-balance-r.patch
         72-lampe-camera.rules)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd plasma-camera
@@ -90,6 +91,7 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0028-Videos-in-16-9-at-a-steady-rate-with-every-camera-di.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0029-HEIF-photos-with-the-encoder-of-the-SoC-diting.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0030-Slow-motion-120-and-240-images-per-second-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0031-Manual-exposure-time-sensitivity-and-white-balance-r.patch"
 }
 
 build() {

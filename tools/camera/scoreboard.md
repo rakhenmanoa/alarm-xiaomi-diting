@@ -104,6 +104,8 @@ oublier. Sources en bas de page.
 | Ultra grand-angle, mise au point fixe (infini) ; macro, mise au point fixe (~4 cm) | ✅ | rien à piloter |
 | Stabilisation électronique (EIS, gyroscope) | 🟡 | viseur zoomé de la caméra principale (`plasma-camera-diting` 0023) : gyroscope à 416 Hz, tremblement divisé par 4 à 6 sur un enregistrement en main rejoué ; rien à 1× ni à 2× exactement ; vidéo à faire |
 | Vidéo 1080p et 4K, 30 et 60 i/s, son AAC | ✅ | `plasma-camera-diting` 0026, encodeur `qcom_iris` (noyau 0953, `encoder=1`) ; aucune image perdue ; caméra et zoom changeables en cours de vidéo (0027, taille fixe) ; zoom 2× du capteur en 4K à 30 i/s ; 4K sur la principale seulement |
+| Mode Pro : pose, sensibilité, balance des blancs, mise au point | ✅ | `plasma-camera-diting` 0031, libcamera 0048 (28 déc. 2026) ; chaque réglage seul, le reste automatique ; pose jusqu'à 0,4 s ; balance des blancs sur les deux caméras arrière à ISP matériel seulement ; sensibilité ISO approximative |
+| Photo brute (DNG) avec la photo | ✅ | même patch ; 10 bits, quatre caméras, 12 Mpx au plus ; balance et matrice de couleurs incluses, ombrage de l'objectif non corrigé |
 | Photos HEIF par l'encodeur du SoC | ✅ | `plasma-camera-diting` 0029 (28 déc. 2026), au choix dans les réglages, JPEG par défaut ; 12 Mpx : 2 Mo au lieu de 10, encodé en 0,1 s, ouvert en 0,45 s (JPEG 0,27 s) ; quatre caméras et 50 Mpx ; JPEG de secours sans encodeur |
 | Vidéo 16:9, frontale, macro et ultra grand-angle | ✅ | `plasma-camera-diting` 0028, libcamera 0046 (28 déc. 2026) ; frontale 1080p et 1440p à 30 i/s, 1080p à 60 ; macro 1536 × 864 à 30 ; ultra grand-angle 1080p et 3200 × 1800 à 30 ; cadence tenue dans le noir, aucune image perdue |
 | Vidéo 8K (7680 × 4320) à 30 i/s, HEVC | ✅ | 28 déc. 2026, mieux que les 24 i/s d'HyperOS ; noyau 0954 et 0955, `bps-params-7680x4320.bin` ; 1 384 images de suite sans perte ; mise au point par phase (libcamera 0045) |
@@ -111,7 +113,7 @@ oublier. Sources en bas de page.
 | Ralenti 720p à 480 i/s | ⬜ | `mode8` du HP1 |
 | HDR10+ | ⬜ | |
 | Ralenti jusqu'à 1920 i/s (résolution réduite) | ⬜ | sans doute interpolé ou mode capteur dédié, faible priorité |
-| Photo RAW (DNG), formats HEIF/JPEG | 🟡 | brut disponible (`cam` rôle raw) ; JPEG matériel non commencé |
+| Photo RAW (DNG), formats HEIF/JPEG | ✅ | voir mode Pro et HEIF ; JPEG matériel non commencé |
 
 Sources : [Xiaomi 12T Pro, fiche technique](https://www.mi.com/global/xiaomi-12t-pro/specs/),
 [GSMArena, test du 12T Pro](https://m.gsmarena.com/xiaomi_12t_pro-review-2484.php),

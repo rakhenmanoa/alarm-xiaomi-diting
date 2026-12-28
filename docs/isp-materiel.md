@@ -1052,3 +1052,19 @@ conteneur et l'EXIF (`heifwriter.cpp`). Sur cinq photos prises en JPEG 100, à Q
   lampe sur secteur peut y papilloter.
 - **Fichier** : images étirées à 30 i/s, 1,5 fois le débit d'une vidéo HD. L'encodeur compte son débit d'après les
   dates des images, pas d'après la cadence annoncée. `mode8` (720p, 480 i/s) reste à essayer.
+
+## Mode Pro et fichiers bruts (28 déc. 2026)
+
+`plasma-camera-diting` 0031, libcamera 0048.
+
+- **Pose et gain** : `ExposureTime` ou `AnalogueGain` sans couper `AeEnable` ; la boucle cherche celui qui manque, et
+  s'arrête si les deux sont donnés (la mise au point continue). Même chose dans l'ISP logiciel. En vidéo, la pose est
+  limitée à la durée d'une image.
+- **Balance des blancs** : `AwbEnable` à faux et `ColourTemperature`. Les gains viennent de la ligne des illuminants de
+  `bps-ccm`, la matrice de couleurs suit. Sans ce fichier (frontale, macro), le réglage n'est pas proposé.
+- **ISO** : 50 × gain du capteur, estimation ; aucun capteur n'est étalonné.
+- **Photo** avec une pose ou un gain choisi : ni poses longues de nuit, ni HDR, ni ombres relevées ; la rafale est limitée à
+  1,2 s en tout.
+- **DNG** : après la rafale, une configuration brute seule (`StreamRole::Raw`), 4e image gardée, exposition reprise par
+  libcamera. Écrit par `dngwriter.cpp`, 10 bits non compressés, noir 64. Vérifié avec LibRaw sur un fichier synthétique, et
+  sur des photos : les trois couleurs s'équilibrent à 6 % près avec la balance enregistrée (HP1).
