@@ -1144,3 +1144,27 @@ n'est pas une personne (`PortraitView`, `MultiEffect`).
 - `MultiEffect` ne regarde qu'une fois si son masque a une texture : `layer.enabled` doit être vrai dès le départ.
 - Essayé sur un portrait du domaine public, dans une seule position du téléphone (couché) ; pas encore droit, ni avec la frontale, ni
   sur une vraie personne.
+
+## Zoom 4× du capteur : étude (29 déc. 2026)
+
+Sans nouveau module : pendant un flux 4096 × 3072, la table du `mode0` (pleine résolution, un pixel sur un) est écrite dans le
+capteur depuis l'espace utilisateur, puis la fenêtre par les registres standard (0x0344 à 0x0352), trame de 3500 lignes.
+
+- **La fenêtre marche** : 4096 × 3072 pixels du centre à 24 images/s, au lieu de 6,5 pour l'image entière.
+- **Les couleurs sortent par blocs de 4 × 4 pixels identiques**, pas en Bayer : moyennes par position de période 8. Le BPS ne sait
+  pas lire ce motif, il faudrait le convertir avant.
+- **Détail réel** : spectre croisé de deux moyennes de 16 images (le bruit s'annule), moins celui d'une image floue (bruit fixe).
+  Dans une pièce peu éclairée, le signal tombe d'un facteur 4 par bande et rejoint le bruit fixe vers 0,25 cycle par pixel de
+  0,64 µm, la limite du mode 2×. Le 4× n'y apporterait presque rien. À refaire sur un texte imprimé en plein jour.
+
+## Flash (29 déc. 2026)
+
+`plasma-camera-diting` 0037 ; règle udev élargie à `flash_brightness`, `flash_timeout` et `flash_strobe`.
+
+- Lumière mesurée (pose fixe) : lampe 2,5, éclair à 0,5 A 5, à 1 A 9 puis 7 après 0,3 s, à 1,5 A 12 puis 7 en 0,2 s. Retenu : 1 A.
+- La lampe s'allume une fois la caméra prête, l'exposition se règle, puis l'éclair la remplace. Pose et gain sont divisés par ce
+  qu'il ajoute, moitié sur chacun : 17 ms au gain 16 au lieu de 30 ms au gain 26, avec le même bruit. Lumière allumée environ 0,9 s
+  au lieu de 1,2 à 1,5.
+- Éclair lancé par-dessus la lampe : écrire 0 puis 1 dans `flash_strobe`. Sans le 0, rien ne s'allume ; et éteindre la lampe par
+  `brightness` juste avant éteint aussi l'éclair, un peu plus tard.
+- 50 Mpx : la sensibilité du mode diffère de celle du viseur, l'ajout de la lampe n'est pas mesuré ; la lampe reste seule.

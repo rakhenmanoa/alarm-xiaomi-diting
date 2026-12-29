@@ -92,7 +92,7 @@ oublier. Sources en bas de page.
 | Fonction | État | Ce qu'il faudrait sous Linux |
 |---|:---:|---|
 | Regroupement de pixels HP1 (ChameleonCell : 16 en 1 → 12,5 Mpx, 4 en 1 → 50 Mpx, plein 200 Mpx) | 🟡 | modes 12,5 et 50 Mpx exposés par le pilote ; 200 Mpx (16384 × 12288) : patch `0908` côté CSI, à vérifier (remosaïquage dans le capteur ?) |
-| Zoom dans le capteur (recadrage 2×/4× sans perte, « in-sensor zoom ») | 🟡 | 2× ✅ sur la principale : `mode10`, patch noyau 0944, libcamera 0035, bouton 1× / 2× de `plasma-camera-diting` -11 ; 4× (200 Mpx) à faire |
+| Zoom dans le capteur (recadrage 2×/4× sans perte, « in-sensor zoom ») | 🟡 | 2× ✅ sur la principale : `mode10`, patch noyau 0944, libcamera 0035, bouton 1× / 2× de `plasma-camera-diting` -11 ; 4× : fenêtre 4096 × 3072 du `mode0` essayée, couleurs par blocs de 4 × 4 à remettre en Bayer ; intérêt à confirmer en plein jour |
 | HDR décalé (Staggered HDR, 3 expositions, 100 dB) | ⬜ | trames multiples par canaux virtuels CSI, fusion (BPS/IFE HDR ou logiciel) |
 | Smart-ISO / Smart-ISO Pro (double gain de conversion) | ⬜ | registres du capteur ; Smart-ISO Pro = HDR vidéo par fusion des deux gains |
 | Multi-échantillonnage (lectures multiples moyennées) | ⬜ | registres du capteur, basse lumière |
@@ -100,7 +100,7 @@ oublier. Sources en bas de page.
 | Calibration du module (EEPROM P24C128F 16 Ko, `3-0051`, pilote `at24` déjà actif) | 🟡 | lue et décodée par `hp1-eeprom.py` (sommes de contrôle bonnes) : ombrage LSC 17 × 13 × 4 canaux, balance des blancs d'usine (module et référence), cartes de gain PDAF gauche/droite 17 × 13, blocs PDAF « PD01 » et « PDXT » ; LSC appliqué par le BPS ; reste à identifier les blocs 01, 02, 05, 06 |
 | Composant inconnu à 0x59 sur le bus du HP1 (répond, sans pilote) | ⬜ | peut-être le contrôleur de l'OIS ; à identifier |
 | Capteur de spectre de couleur / anti-scintillement | ⬜ | capteur d'ambiance annoncé (« colour spectrum sensor ») : aide pour la balance des blancs et le scintillement des éclairages ; à identifier |
-| Flash double LED bicolore | 🟡 | une seule voie pilotée (patch `0912`) ; la seconde teinte et le flash synchronisé à la prise de vue manquent |
+| Flash double LED bicolore | 🟡 | une seule voie pilotée (patch `0912`) ; la seconde teinte manque |
 | Ultra grand-angle, mise au point fixe (infini) ; macro, mise au point fixe (~4 cm) | ✅ | rien à piloter |
 | Stabilisation électronique (EIS, gyroscope) | 🟡 | vidéos de l'ultra grand-angle (0034, 28 déc. 2026 : 10 % de recadrage, à juger en marchant) et viseur zoomé de la caméra principale (`plasma-camera-diting` 0023) : gyroscope à 416 Hz, tremblement divisé par 4 à 6 sur un enregistrement en main rejoué ; principale : stabilisation optique, l'électronique seulement au zoom ; frontale à faire |
 | Vidéo 1080p et 4K, 30 et 60 i/s, son AAC | ✅ | `plasma-camera-diting` 0026, encodeur `qcom_iris` (noyau 0953, `encoder=1`) ; aucune image perdue ; caméra et zoom changeables en cours de vidéo (0027, taille fixe) ; zoom 2× du capteur en 4K à 30 i/s ; 4K sur la principale seulement |
@@ -149,7 +149,7 @@ Fichiers propriétaires, jamais dans le dépôt (sauvegarde HyperOS) : `libipebp
 |---|:---:|---|
 | Photo sans arrêter l'aperçu | ✅ | second flux 12 Mpx du BPS à côté de l'aperçu réduit par l'IPE (patch libcamera 0038) ; rafale de 4 à 8 images et HDR en 0,45 à 0,65 s (≈ 1,4 s avant) ; aperçu du HP1 en 4:3 à 30 i/s, même cadrage que la photo |
 | Photos à la suite | ✅ | déclencheur libre dès la fin de la rafale, 3 photos en calcul au plus |
-| Flash | ✅ | éteint, auto, allumé ; lampe continue pendant la rafale, après stabilisation de l'exposition ; pas l'éclair bref à pleine puissance (`flash_strobe`) |
+| Flash | ✅ | éteint, auto, allumé ; lampe pour régler l'exposition, puis éclair à 1 A pendant la rafale (`flash_strobe`, 0037, 29 déc. 2026) ; lampe seule en 50 Mpx |
 | HDR | ✅ | quatre caméras ; `AeEnable` et `ExposureValue` ajoutés à l'ISP logiciel (patch libcamera 0039) ; vérifié sur la macro et les deux arrière, pas encore déclenché sur la frontale |
 | Zoom 2×, mise au point tactile et manuelle | ✅ | |
 | Netteté de l'IPE, 50 Mpx, zoom continu jusqu'à 10× | ✅ | 27 déc. 2026 |

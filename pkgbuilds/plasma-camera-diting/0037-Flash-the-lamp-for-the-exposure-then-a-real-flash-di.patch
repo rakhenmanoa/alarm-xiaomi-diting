@@ -1,0 +1,261 @@
+From fc48ea8222607160cef11040f656a020627674b6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 07:01:06 +0300
+Subject: [PATCH] Flash: the lamp for the exposure, then a real flash (diting)
+
+Three times the light of the lamp for the images of the photo: shorter
+exposures and a lower gain. The lamp is only lit once the camera is ready.
+---
+ src/plasmacamera/settings.h |   1 +
+ src/plasmacamera/worker.cpp | 119 ++++++++++++++++++++++++++++++++----
+ src/plasmacamera/worker.h   |   8 ++-
+ 3 files changed, 115 insertions(+), 13 deletions(-)
+
+diff --git a/src/plasmacamera/settings.h b/src/plasmacamera/settings.h
+index 0519f8b..74166fd 100644
+--- a/src/plasmacamera/settings.h
++++ b/src/plasmacamera/settings.h
+@@ -83,6 +83,7 @@ public:
+ 
+     // Lamp of the phone, for the rear cameras
+     static QString lampFile() { return QStringLiteral("/sys/class/leds/white:flash/brightness"); }
++    static QString flashFile(const char *name) { return QStringLiteral("/sys/class/leds/white:flash/flash_") + QLatin1String(name); }
+     bool flashAvailable() const { return m_flashAvailable; }
+     void setFlashAvailable(bool available) { m_flashAvailable = available; }
+ 
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 1b2e850..1b446a1 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -59,7 +59,14 @@ static constexpr int kFocusWaitMs = 1500;
+  * Flash: images for the exposure and the white balance to follow the lamp, at
+  * the latest after kLampWaitMs. In automatic mode, under this mean level.
+  */
+-static constexpr int kLampFrames = 12;
++static constexpr int kLampFrames = 9;
++/*
++ * Then the flash: three times the light of the lamp or a little more, steady enough for the time of
++ * the photo (with 1.5 A instead of 1, the LED gets warm and loses a third of it
++ * in 0.2 s). It goes out by itself after kStrobeUs at the latest.
++ */
++static constexpr float kStrobeLight = 3.0f;
++static constexpr int kStrobeUa = 1000000, kStrobeUs = 1100000, kStrobeWait = 9;
+ static constexpr int kLampWaitMs = 2500;
+ static constexpr float kFlashMean = 45;
+ 
+@@ -186,7 +193,7 @@ Worker::Worker() = default;
+ Worker::~Worker()
+ {
+     m_fusionPool.waitForDone();
+-    setLamp(false);
++    lampOff();
+ }
+ 
+ void Worker::init()
+@@ -295,7 +302,11 @@ void Worker::capture()
+     // In the dark, the exposure loop cannot reach its target (100)
+     const int flash = CameraSettings::self()->flashMode();
+     if (m_settings.flashAvailable() && (flash == 2 || (flash == 1 && m_viewMean < kFlashMean))) {
+-        setLamp(true);
++        // About the light on the sensor, to know what the lamp adds
++        m_beforeLamp = m_viewExposure > 0 ? std::pow(std::max(m_viewMean, 0.5f), 2.2f) / (m_viewExposure * m_viewGain) : 0;
++        m_lamp = true; // lit once the camera is ready
++        m_lampFrames = 0;
++        m_lampStable = 0;
+     }
+     planNight();
+ 
+@@ -308,6 +319,7 @@ void Worker::capture()
+         m_stillQueued = 0;
+         setMode(CaptureMode::StillImage);
+         m_captureWatch->start();
++        lightLamp();
+         if (!m_focusing && !m_lamp) {
+             askStillImages();
+         }
+@@ -336,6 +348,7 @@ void Worker::capture()
+ 
+     setMode(CaptureMode::StillImage);
+     m_captureWatch->start();
++    lightLamp();
+ }
+ 
+ bool Worker::wantsHighResolution() const
+@@ -370,7 +383,7 @@ bool Worker::switchConfiguration(bool still)
+ void Worker::endCapture()
+ {
+     m_captureWatch->stop();
+-    setLamp(false);
++    lampOff();
+     m_stillConfig = false;
+     m_high = false;
+     m_direct = false;
+@@ -496,6 +509,17 @@ void Worker::setControls(libcamera::Request *request)
+     // wait for before the images of the photo
+     const bool hold = m_hold && m_stillConfig && !getNativeFormats().contains(m_format)
+         && m_camera->controls().count(&libcamera::controls::AeEnable);
++    if (m_strobeTime) {
++        request->controls().set(libcamera::controls::AeEnable, false);
++        request->controls().set(libcamera::controls::ExposureValue, 0.0f);
++        // The dark images of the HDR as well: relative to these
++        const float total = static_cast<float>(m_strobeTime) * m_strobeGain * (m_dark ? std::pow(2.0f, -kDarkStops) : 1);
++        const float gain = std::max(total / static_cast<float>(m_strobeTime), 1.0f);
++        request->controls().set(libcamera::controls::AnalogueGain, gain);
++        request->controls().set(libcamera::controls::ExposureTime, static_cast<int32_t>(std::lround(total / gain)));
++        return;
++    }
++
+     const bool night = m_nightTime && m_mode == CaptureMode::StillImage;
+     if (m_dark || hold || night) {
+         request->controls().set(libcamera::controls::AeEnable, false);
+@@ -915,19 +939,71 @@ void Worker::askStillImages()
+     }
+ }
+ 
+-void Worker::setLamp(bool on)
++void Worker::lightLamp()
+ {
+-    if (m_lamp == on) {
++    if (!m_lamp) {
+         return;
+     }
+     QFile file(Settings::lampFile());
+-    if (!file.open(QIODevice::WriteOnly) || file.write(on ? "255" : "0") < 0) {
++    if (!file.open(QIODevice::WriteOnly) || file.write("255") < 0) {
+         qWarning() << "Cannot switch the lamp:" << file.errorString();
++        m_lamp = false;
++    }
++}
++
++void Worker::lampOff()
++{
++    if (!m_lamp) {
+         return;
+     }
+-    m_lamp = on;
+-    m_lampFrames = 0;
+-    m_lampStable = 0;
++    m_lamp = false;
++    if (m_strobeTime) {
++        m_strobeTime = 0;
++        QFile flash(Settings::flashFile("strobe"));
++        if (flash.open(QIODevice::WriteOnly)) {
++            flash.write("0");
++        }
++    }
++    QFile file(Settings::lampFile());
++    if (!file.open(QIODevice::WriteOnly) || file.write("0") < 0) {
++        qWarning() << "Cannot switch the lamp off:" << file.errorString();
++    }
++}
++
++/*
++ * The exposure loop has settled with the lamp: the flash replaces it, and the
++ * exposure is divided by what it adds, half on the time and half on the gain.
++ */
++bool Worker::strobe()
++{
++    if (m_strobeTime || !m_lamp || m_settings.manualExposure() || m_beforeLamp <= 0 || m_viewExposure <= 0 || !m_camera->controls().count(&libcamera::controls::ExposureTime)) {
++        return false;
++    }
++    const float light = std::pow(std::max(m_viewMean, 0.5f), 2.2f) / (m_viewExposure * m_viewGain);
++    const float ratio = 1 + (kStrobeLight - 1) * std::clamp(1 - m_beforeLamp / light, 0.0f, 1.0f);
++    if (ratio < 1.5f) {
++        return false; // too far away for it
++    }
++    const auto write = [](const QString &name, const QByteArray &value) {
++        QFile file(name);
++        return file.open(QIODevice::WriteOnly) && file.write(value) == value.size();
++    };
++    if (!write(Settings::flashFile("brightness"), QByteArray::number(kStrobeUa)) || !write(Settings::flashFile("timeout"), QByteArray::number(kStrobeUs))) {
++        return false; // not allowed: the lamp stays
++    }
++    // Not through the brightness: the kernel would switch the lamp off a little
++    // later, and the flash with it
++    if (!write(Settings::flashFile("strobe"), "0") || !write(Settings::flashFile("strobe"), "1")) {
++        return false;
++    }
++    const float total = m_viewExposure * m_viewGain / ratio;
++    const float time = std::min(m_viewExposure / std::sqrt(ratio), total);
++    m_strobeGain = total / time;
++    m_strobeTime = static_cast<int>(time * 1000);
++    m_strobeWait = 0;
++    m_strobeSeen = 0;
++    qInfo() << "Flash:" << ratio << "times the light of the lamp," << time << "ms at gain" << m_strobeGain << "instead of" << m_viewExposure << "ms at gain" << m_viewGain;
++    return true;
+ }
+ 
+ bool Worker::settled(float mean)
+@@ -936,6 +1012,25 @@ bool Worker::settled(float mean)
+     return ++m_lampFrames >= kLampFrames && m_lampStable >= 4;
+ }
+ 
++/* The lamp, then the flash: the images can be taken */
++bool Worker::lampReady(const libcamera::Request *request, float mean)
++{
++    const int time = request->metadata().get(libcamera::controls::ExposureTime).value_or(0);
++    if (m_strobeTime) {
++        // Until the sensor has the exposure of the flash; the gain comes an
++        // image after the time
++        m_strobeSeen += std::abs(time - m_strobeTime) <= m_strobeTime / 20 + 50;
++        return m_strobeSeen >= 2 || ++m_strobeWait >= kStrobeWait;
++    }
++    if (!settled(mean) && m_captureTime.elapsed() < kLampWaitMs) {
++        return false;
++    }
++    m_viewMean = mean;
++    m_viewExposure = static_cast<float>(time) / 1000;
++    m_viewGain = request->metadata().get(libcamera::controls::AnalogueGain).value_or(1.0f);
++    return m_focusing || !strobe();
++}
++
+ void Worker::endDirect()
+ {
+     Q_EMIT imagesTaken();
+@@ -967,7 +1062,7 @@ void Worker::collectDirect()
+         m_focusing = searching(request);
+         const Image *view = m_mappedBuffers[request->buffers().at(m_stream)].get();
+         const float mean = Fusion::meanLuma(view->data(0).data(), m_converter.stride(), m_size.width(), m_size.height(), 32);
+-        const bool light = !m_lamp || settled(mean) || m_captureTime.elapsed() >= kLampWaitMs;
++        const bool light = m_stillAsked || !m_lamp || lampReady(request, mean);
+         m_viewMean = mean;
+         if (m_framesInFlight < kMaxFramesInFlight) {
+             const QVideoFrame frame = nativeFrame(view, request);
+@@ -1298,7 +1393,7 @@ bool Worker::collectBurst()
+         } else if (!m_burstLength) {
+             const bool stable = m_burstMean >= 0 && std::abs(mean - m_burstMean) <= 0.5f + 0.02f * mean;
+             // The second stream has the settled exposure of the viewfinder
+-            const bool ready = m_lamp ? settled(mean) || m_captureTime.elapsed() >= kLampWaitMs
++            const bool ready = m_lamp ? lampReady(request, mean)
+                                       : ((m_stillFrame > (m_hold ? 1 : kStillFrames + 1) && stable) || m_stillFrame >= kSettleFrames)
+                     && (!m_focusing || m_captureTime.elapsed() >= kFocusWaitMs);
+             m_viewMean = mean;
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index 954c039..a35733d 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -263,7 +263,8 @@ private:
+     QQueue<libcamera::Request *> m_stillFree;
+     // Flash: the lamp is on during the whole photo, once the exposure and the
+     // white balance have settled on its light
+-    void setLamp(bool on);
++    void lightLamp();
++    void lampOff();
+     bool settled(float mean);
+     bool m_lamp = false;
+     float m_viewMean = 100; // of the last viewfinder image
+@@ -288,6 +289,11 @@ private:
+     int m_nightSeen = 0;
+     qint64 m_nightStamp = 0;
+     int m_lampFrames = 0;
++    bool lampReady(const libcamera::Request *request, float mean);
++    bool strobe(); // from the lamp to the flash, brighter for a moment
++    float m_beforeLamp = 0; // light of the scene, 0: unknown
++    int m_strobeTime = 0, m_strobeWait = 0, m_strobeSeen = 0; // us, of the images under the flash; 0: no flash
++    float m_strobeGain = 1;
+     int m_lampStable = 0;
+ 
+     bool m_direct = false; // photo in progress on that stream
+-- 
+2.43.0
+
