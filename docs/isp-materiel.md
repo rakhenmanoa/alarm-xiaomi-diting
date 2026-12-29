@@ -1051,7 +1051,7 @@ conteneur et l'EXIF (`heifwriter.cpp`). Sur cinq photos prises en JPEG 100, à Q
 - **Lumière** : la pose ne dépasse pas 8,3 ms à 120 i/s et 4,2 ms à 240, les vidéos sont donc sombres en intérieur, et une
   lampe sur secteur peut y papilloter.
 - **Fichier** : images étirées à 30 i/s, 1,5 fois le débit d'une vidéo HD. L'encodeur compte son débit d'après les
-  dates des images, pas d'après la cadence annoncée. `mode8` (720p, 480 i/s) reste à essayer.
+  dates des images, pas d'après la cadence annoncée. `mode8` (720p, 480 i/s) : voir plus bas.
 
 ## Mode Pro et fichiers bruts (28 déc. 2026)
 
@@ -1168,3 +1168,29 @@ capteur depuis l'espace utilisateur, puis la fenêtre par les registres standard
 - Éclair lancé par-dessus la lampe : écrire 0 puis 1 dans `flash_strobe`. Sans le 0, rien ne s'allume ; et éteindre la lampe par
   `brightness` juste avant éteint aussi l'éclair, un peu plus tard.
 - 50 Mpx : la sensibilité du mode diffère de celle du viseur, l'ajout de la lampe n'est pas mesuré ; la lampe reste seule.
+
+## Ralenti à 480 images/s, ISP plus rapide (29 déc. 2026)
+
+- **Capteur** : `mode8`, 1280 × 720, 10240 × 5760 pixels du centre (champ réduit de 1,6). libcamera ne le prend que sur demande
+  (`sensorConfig`, sortie 1280 × 720), et n'annonce 2 083 µs que si `bps-params-1280x720.bin` existe.
+- **BPS** : 320 images/s seulement en 720p, presque sans effet de l'horloge. Il attendait le processeur entre deux images
+  (interruption, deux réveils, réglages recopiés). Patch noyau 0958 : deux images dans la file du micrologiciel, chacune avec son
+  tampon de commandes, et réglages recopiés seulement quand ils changent. Sortie identique au bit près à l'ancien pilote.
+
+| Taille | avant, 480 MHz | avant, 600 MHz | 0958, 480 MHz | 0958, 600 MHz |
+|---|---|---|---|---|
+| 1280 × 720 | 315 | 323 (jusqu'à 507, processeur éveillé) | 634 | 848 |
+| 1920 × 1080 | 264 | 295 | 375 | 441 |
+
+- **Résultat** : 5 281 et 5 295 images en 11 s, aucune perdue par l'appli ; il manque parfois une image isolée. Lecture à 30 i/s :
+  16 fois plus lent. La pose ne dépasse pas 2 ms : plein soleil nécessaire.
+- Fichiers de l'ISP, dans `tools/camera` (mêmes `D` et `F` que pour le 50 Mpx), avec `C="1280x720 --champ 3072,3296,10240,5760"` :
+
+```sh
+L=$(./bps-lsc.py hp1-eeprom.bin $C --iq); R=$(./bps-lsc.py hp1-eeprom.bin $C --table lsc7.bin)
+IQ=$(./bps-bloc.py $F | sed -n 's/.*BpsIQSettings : //p')
+./bps-striping.py $D/libipebpsstriping.so 1280 720 --iq $IQ,$L --in-format 2 --bayer 3 -o sl7.bin
+./bps-bloc.py $F bps-params-1280x720.bin --taille 1280x720 --sl sl7.bin --lsc lsc7.bin --iq $L --regs $R
+./camx-abf.py $D/camera.qcom.so $D/com.qti.tuned.diting_semco_s5khp1_wide.bin --taille 1280x720 --gains bps-abf-1280x720.bin
+sudo cp bps-params-1280x720.bin bps-abf-1280x720.bin /lib/firmware/
+```

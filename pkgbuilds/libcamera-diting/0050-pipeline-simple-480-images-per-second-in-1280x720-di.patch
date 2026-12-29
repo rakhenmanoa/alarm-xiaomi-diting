@@ -1,0 +1,64 @@
+From c1fc907259a759eb2119cea0813d6216796ed8e4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 07:31:21 +0300
+Subject: [PATCH] pipeline: simple: 480 images per second in 1280x720 (diting)
+
+The mode of the S5KHP1 made for it, only with CameraConfiguration::sensorConfig:
+it has the middle of the image. More images in advance.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 7e33697..488d062 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -24,6 +24,7 @@
+ #include <set>
+ #include <stdint.h>
+ #include <string.h>
++#include <unistd.h>
+ #include <cctype>
+ #include <string>
+ #include <tuple>
+@@ -728,10 +729,10 @@ protected:
+ 	int queueRequestDevice(Camera *camera, Request *request) override;
+ 
+ private:
+-	static constexpr unsigned int kMaxQueuedRequestsDevice = 12;
++	static constexpr unsigned int kMaxQueuedRequestsDevice = 24;
+ 	static constexpr unsigned int kNumInternalBuffers = 4;
+-	/* Fast modes: 4 images are only 17 ms at 240 images per second */
+-	static constexpr unsigned int kNumInternalBuffersFast = 12;
++	/* Fast modes: 4 images are only 8 ms at 480 images per second */
++	static constexpr unsigned int kNumInternalBuffersFast = 24;
+ 
+ 	struct EntityData {
+ 		std::unique_ptr<V4L2VideoDevice> video;
+@@ -986,8 +987,11 @@ int SimpleCameraData::init()
+ 
+ 				/* Its 1920x1080 mode, with CameraConfiguration::sensorConfig */
+ 				if (sensor_->model() == "s5khp1")
++					/* and the 1280x720 one, twice as fast, with its parameters */
+ 					map[&controls::FrameDurationLimits] =
+-						ControlInfo(INT64_C(4166), INT64_C(500000), INT64_C(16667));
++						ControlInfo(access("/lib/firmware/bps-params-1280x720.bin", R_OK) == 0 ?
++							    INT64_C(2083) : INT64_C(4166),
++							    INT64_C(500000), INT64_C(16667));
+ 
+ 				/* Known by its parameter block, for the centre half of the array */
+ 				sensorZoom_ = true;
+@@ -3889,6 +3893,10 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 		/* A mode of the sensor by its size: the fast ones */
+ 		if (sensorConfig && captureSize != sensorConfig->outputSize)
+ 			continue;
++		/* It only has the middle of the image: not without being asked for */
++		if (!sensorConfig && captureSize == Size(1280, 720) &&
++		    sensor->model() == "s5khp1")
++			continue;
+ 
+ 		if (maxOutputSize.width >= maxProcessedStreamSize.width &&
+ 		    maxOutputSize.height >= maxProcessedStreamSize.height &&
+-- 
+2.43.0
+

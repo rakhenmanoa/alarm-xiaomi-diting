@@ -56,3 +56,5 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0955** : BPS à 600 MHz, tension comprise, pour les images de plus de 30 Mpx (8K : 29 ms par image à 480 MHz sans charge, trop avec)
 - **0956** : mode 1080p du HP1 jusqu'à 240 i/s (VBLANK plus court)
 - **0957** : BPS à 600 MHz aussi au-delà de 450 Mpx/s, cadence annoncée par `VIDIOC_S_PARM` (1080p à 240 i/s)
+- **0958** : deux images dans la file du BPS, réglages recopiés seulement s'ils changent : 848 i/s en 720p au lieu de 320
+- **0959** : mode 1280 × 720 du HP1 à 480 i/s (centre de l'image)

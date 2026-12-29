@@ -112,7 +112,7 @@ oublier. Sources en bas de page.
 | Vidéo 16:9, frontale, macro et ultra grand-angle | ✅ | `plasma-camera-diting` 0028, libcamera 0046 (28 déc. 2026) ; frontale 1080p et 1440p à 30 i/s, 1080p à 60 ; macro 1536 × 864 à 30 ; ultra grand-angle 1080p et 3200 × 1800 à 30 ; cadence tenue dans le noir, aucune image perdue |
 | Vidéo 8K (7680 × 4320) à 30 i/s, HEVC | ✅ | 28 déc. 2026, mieux que les 24 i/s d'HyperOS ; noyau 0954 et 0955, `bps-params-7680x4320.bin` ; 1 384 images de suite sans perte ; mise au point par phase (libcamera 0045) |
 | Ralentis 1080p à 120 et 240 i/s | ✅ | 28 déc. 2026 ; caméra principale, lus 4 et 8 fois plus lentement, sans son ; `plasma-camera-diting` 0030, libcamera 0047, noyau 0956 et 0957 ; 5 052 images en 21 s à 240 i/s, aucune perdue |
-| Ralenti 720p à 480 i/s | ⬜ | `mode8` du HP1 |
+| Ralenti 720p à 480 i/s | ✅ | `mode8` du HP1 (centre de l'image) ; noyau 0958 et 0959, libcamera 0050, `plasma-camera-diting` 0038 (29 déc. 2026) |
 | HDR10+ | ⬜ | |
 | Ralenti jusqu'à 1920 i/s (résolution réduite) | ⬜ | sans doute interpolé ou mode capteur dédié, faible priorité |
 | Photo RAW (DNG), formats HEIF/JPEG | ✅ | voir mode Pro et HEIF ; JPEG matériel non commencé |
