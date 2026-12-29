@@ -1197,7 +1197,7 @@ sudo cp bps-params-1280x720.bin bps-abf-1280x720.bin /lib/firmware/
 
 ## Vidéo HDR : ISP et encodeur en 10 bits (29 déc. 2026)
 
-Les deux blocs matériels savent le faire ; l'appli ne s'en sert pas encore.
+Les deux blocs matériels savent le faire ; l'appli s'en sert depuis `plasma-camera-diting` 0039, voir plus bas.
 
 - **BPS** (noyau 0961) : sortie P010 (format 19 du micrologiciel). Les bornes de sortie du bloc de réglages (octets 780 et 788 de
   `BpsIQSettings`) sont à 255 : sans les passer à 1023, tout ce qui dépasse 255 sur 1023 est coupé. Rampe de test : 625 niveaux
@@ -1207,5 +1207,20 @@ Les deux blocs matériels savent le faire ; l'appli ne s'en sert pas encore.
   `/lib/firmware` ; le vider ensuite.
 - **8K** : le premier enregistrement après le chargement des pilotes perd 2 à 4 images d'un coup, pas les suivants. Cause non
   cherchée.
-- Reste à faire pour une vidéo HLG : bloc de réglages (courbe HLG, couleurs BT.2020, bornes à 1023), second flux P010 dans
-  libcamera à côté de l'aperçu, pose réduite pour garder les hautes lumières, étiquettes HLG dans le fichier.
+
+## Vidéo HDR (HLG) dans l'appli (29 déc. 2026)
+
+`plasma-camera-diting` 0039, libcamera 0051, noyau 0960 et 0961. Réglage « HDR videos in 4K, 30 FPS », coupé par défaut ; caméra
+principale, 4K à 30 images/s, sans le zoom 2× du capteur (zoom numérique seulement).
+
+- **Second flux P010** 4096 × 2304 à côté d'un viseur NV12 1920 × 1080 : mise au point, exposition et balance des blancs restent
+  mesurées sur le viseur. Le P010 n'est demandé que pendant l'enregistrement. L'appli garde 3840 × 2160 du centre.
+- **Réglages** faits par libcamera à partir de ceux du moment : bornes à 1023, courbe HLG, conversion BT.2020 en plage limitée,
+  matrice de couleurs prolongée vers les primaires BT.2020.
+- **Pose** 3,8 fois plus courte (1,9 diaphragme) : le blanc du viseur tombe à 75 % du signal, comme le demande BT.2408. La courbe du
+  viseur compense, il garde sa clarté habituelle.
+- **Fichier** : HEVC Main 10, `bt2020nc/bt2020/arib-std-b67`, relu par FFmpeg.
+- **Mesures**, même scène filmée en HDR puis en ordinaire : pixels au maximum 5,2 à 5,7 % contre 7,6 à 8,3 % ; teintes proches (R/G
+  0,88 à 0,89 contre 0,82 à 0,85), saturation un peu plus faible. 60 s sans image perdue.
+- **Limites** : une seule pose par image, donc plus de bruit dans les ombres (non mesuré) ; pas de nettoyage du bruit de couleur
+  comme en vidéo ordinaire ; pas encore vu sur un écran HDR.

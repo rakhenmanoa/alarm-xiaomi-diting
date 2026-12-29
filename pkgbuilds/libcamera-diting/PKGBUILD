@@ -6,7 +6,7 @@ pkgname=libcamera-diting
 _tag=v0.7.0
 _ditingcommit=c68ff47db94792fb5fd608e98d1ae489c2e592b1
 pkgver=0.7.0
-pkgrel=63
+pkgrel=64
 pkgdesc="libcamera avec la prise en charge des caméras du Xiaomi diting"
 arch=(aarch64)
 url="https://libcamera.org"
@@ -65,8 +65,9 @@ source=("libcamera::git+https://github.com/libcamera-org/libcamera.git#tag=${_ta
         0047-pipeline-simple-Fast-modes-of-the-sensor-frame-rate-.patch
         0048-pipeline-ipa-simple-Exposure-gain-and-white-balance-.patch
         0049-pipeline-ipa-simple-Exposures-without-the-flicker-of.patch
-        0050-pipeline-simple-480-images-per-second-in-1280x720-di.patch)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+        0050-pipeline-simple-480-images-per-second-in-1280x720-di.patch
+        0051-pipeline-simple-A-second-stream-in-10-bits-for-HDR-v.patch)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd libcamera
@@ -145,6 +146,7 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0048-pipeline-ipa-simple-Exposure-gain-and-white-balance-.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0049-pipeline-ipa-simple-Exposures-without-the-flicker-of.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0050-pipeline-simple-480-images-per-second-in-1280x720-di.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0051-pipeline-simple-A-second-stream-in-10-bits-for-HDR-v.patch"
 }
 build() {
   arch-meson libcamera build \

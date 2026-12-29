@@ -1,0 +1,280 @@
+From e38ad7425394b055bbb1d9ff215a477d5739c750 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 16:42:39 +0300
+Subject: [PATCH] pipeline: simple: A second stream in 10 bits for HDR videos
+ (diting)
+
+P010 with the HLG curve and the BT.2020 colours, from the parameters of the
+moment. The exposure leaves 1.9 stops above the white of the viewfinder, which
+is at 75 % of the signal.
+---
+ src/libcamera/formats.cpp                |  12 ++
+ src/libcamera/formats.yaml               |   2 +
+ src/libcamera/pipeline/simple/simple.cpp | 149 ++++++++++++++++++++++-
+ src/libcamera/v4l2_pixelformat.cpp       |   2 +
+ 4 files changed, 162 insertions(+), 3 deletions(-)
+
+diff --git a/src/libcamera/formats.cpp b/src/libcamera/formats.cpp
+index bfcdfc0..c9aad37 100644
+--- a/src/libcamera/formats.cpp
++++ b/src/libcamera/formats.cpp
+@@ -366,6 +366,18 @@ const std::map<PixelFormat, PixelFormatInfo> pixelFormatInfo{
+ 		.pixelsPerGroup = 2,
+ 		.planes = {{ { 2, 1 }, { 2, 2 }, { 0, 0 } }},
+ 	} },
++	{ formats::P010, {
++		.name = "P010",
++		.format = formats::P010,
++		.v4l2Formats = {
++			V4L2PixelFormat(V4L2_PIX_FMT_P010),
++		},
++		.bitsPerPixel = 24,
++		.colourEncoding = PixelFormatInfo::ColourEncodingYUV,
++		.packed = false,
++		.pixelsPerGroup = 2,
++		.planes = {{ { 4, 1 }, { 4, 2 }, { 0, 0 } }},
++	} },
+ 	{ formats::NV21, {
+ 		.name = "NV21",
+ 		.format = formats::NV21,
+diff --git a/src/libcamera/formats.yaml b/src/libcamera/formats.yaml
+index 2d54d39..c9ce9c8 100644
+--- a/src/libcamera/formats.yaml
++++ b/src/libcamera/formats.yaml
+@@ -61,6 +61,8 @@ formats:
+   - XVUY8888:
+       fourcc: DRM_FORMAT_XVUY8888
+ 
++  - P010:
++      fourcc: DRM_FORMAT_P010
+   - NV12:
+       fourcc: DRM_FORMAT_NV12
+   - NV21:
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 488d062..eb8ed5b 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -554,6 +554,15 @@ public:
+ 	std::array<size_t, 10> bpsCcmOffsets_ = {};
+ 	int bpsCcmQ_ = 2;
+ 	std::array<double, 9> bpsCcmCurrent_ = {};
++	/*
++	 * HDR video: a second stream in P010, with the HLG curve and the
++	 * BT.2020 colours. Room is left above the white of the first one: it
++	 * is exposed kBpsHdrRoom times less, and its own curve makes up for it.
++	 */
++	static constexpr double kBpsHdrRoom = 3.8; /* white at 75 %, BT.2408 */
++	std::vector<uint8_t> bpsHdrParams() const;
++	bool bpsP010_ = false;		/* the BPS can */
++	const Stream *bpsHdrStream_ = nullptr;
+ 	double bpsCct_ = 0.0;
+ 	std::vector<BpsAbfEntry> bpsAbfEntries_;
+ 	std::array<size_t, 23> bpsAbfRegOffsets_ = {};
+@@ -1157,6 +1166,13 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
+ 
+ 		if (converter_) {
+ 			config.outputFormats = converter_->formats(pixelFormat);
++			/* 10 bits: only for a second stream that asks for it */
++			if (bps_) {
++				auto &all = config.outputFormats;
++				auto end = std::remove(all.begin(), all.end(), formats::P010);
++				bpsP010_ = bpsP010_ || end != all.end();
++				all.erase(end, all.end());
++			}
+ 			config.outputSizes = converter_->sizes(format.size);
+ 		} else if (swIsp_) {
+ 			config.outputFormats = swIsp_->formats(pixelFormat);
+@@ -1690,6 +1706,107 @@ std::vector<Size> SimpleCameraData::ipeSizes(const Size &input) const
+ 	return sizes;
+ }
+ 
++namespace {
++
++/* The three gamma tables: value in bits 0-11, difference with the next one above */
++template<typename Curve>
++void bpsGlutWrite(uint8_t *out, Curve curve)
++{
++	std::array<int, 257> v;
++	for (unsigned int i = 0; i < 257; i++)
++		v[i] = std::clamp<int>(std::lround(curve(std::min(i, 255u) / 255.0)), 0, 4095);
++	for (unsigned int i = 0; i < 256; i++) {
++		const int next = i < 255 ? v[i + 1] : v[255] == 4095 ? 4096 : v[255];
++		const uint32_t word = (static_cast<uint32_t>(std::clamp(next - v[i], -2048, 2047)) & 0xfff) << 12 | v[i];
++		for (unsigned int k = 0; k < 3; k++)
++			memcpy(out + 1024 * k + 4 * i, &word, sizeof(word));
++	}
++}
++
++} /* namespace */
++
++/* The parameters of the moment for the P010 stream; empty: not with this block */
++std::vector<uint8_t> SimpleCameraData::bpsHdrParams() const
++{
++	std::vector<uint8_t> p = bpsParams_;
++	auto u32 = [&p](size_t off) {
++		uint32_t v;
++		memcpy(&v, p.data() + off, sizeof(v));
++		return v;
++	};
++	auto set = [&p](size_t off, uint32_t v) { memcpy(p.data() + off, &v, sizeof(v)); };
++
++	if (p.size() < 48)
++		return {};
++	const uint32_t iqOff = u32(16), iqLen = u32(20), regsOff = u32(24), regsLen = u32(28),
++		       glutOff = u32(32), glutLen = u32(36);
++	if (iqLen < 792 || iqOff + iqLen > p.size() || regsOff + regsLen > p.size() ||
++	    glutLen < 3072 || glutOff + glutLen > p.size() || u32(iqOff + 780) != 255 ||
++	    u32(iqOff + 788) != 255)
++		return {};
++
++	/* Limits of the output, luma and chroma: 10 bits */
++	set(iqOff + 780, 1023);
++	set(iqOff + 788, 1023);
++
++	/* BT.2100 HLG, the largest value of the sensor at the top */
++	bpsGlutWrite(p.data() + glutOff, [](double e) {
++		constexpr double a = 0.17883277, b = 0.28466892, c = 0.55991073;
++		return 4095 * (e <= 1.0 / 12 ? std::sqrt(3 * e) : a * std::log(12 * e - b) + c);
++	});
++
++	/*
++	 * R'G'B' to Y'CbCr, BT.2020, limited range: 13 bits signed, 1024 for 1,
++	 * in the order G, B, R; offsets on 12 bits
++	 */
++	constexpr double kr = 0.2627, kb = 0.0593, kg = 1 - kr - kb;
++	constexpr double sy = 876.0 / 1023, sb = 896.0 / 1023 / (2 * (1 - kb)), sr = 896.0 / 1023 / (2 * (1 - kr));
++	const std::array<std::array<double, 4>, 3> rows = {{
++		{ kg * sy, kb * sy, kr * sy, 256 },
++		{ -kg * sb, (1 - kb) * sb, -kr * sb, 2048 },
++		{ -kg * sr, -kb * sr, (1 - kr) * sr, 2048 },
++	}};
++	std::map<uint32_t, uint32_t> values;
++	auto s13 = [](double v) { return static_cast<uint32_t>(std::lround(v * 1024)) & 0x1fff; };
++	for (unsigned int i = 0; i < 3; i++) {
++		const uint32_t base = 0x5468 + 24 * i;
++		values[base] = s13(rows[i][0]) | s13(rows[i][1]) << 16;
++		values[base + 4] = s13(rows[i][2]);
++		values[base + 8] = static_cast<uint32_t>(rows[i][3]) << 19;
++	}
++	for (size_t off = regsOff; off + 8 <= regsOff + regsLen; off += 8) {
++		auto it = values.find(u32(off));
++		if (it == values.end())
++			continue;
++		set(off + 4, it->second);
++		values.erase(it);
++	}
++	if (!values.empty())
++		return {};
++
++	/* The colour matrix goes on to the primaries of BT.2020 */
++	if (bpsCcm_ && bpsCcmCurrent_[0] != 0) {
++		constexpr double t[9] = { 0.6274, 0.3293, 0.0433, 0.0691, 0.9195, 0.0114, 0.0164, 0.0880, 0.8956 };
++		const double scale = 1 << (7 + bpsCcmQ_);
++		std::array<uint32_t, 9> f;
++		for (unsigned int i = 0; i < 3; i++) {
++			for (unsigned int j = 0; j < 3; j++) {
++				double v = 0;
++				for (unsigned int k = 0; k < 3; k++)
++					v += t[3 * i + k] * bpsCcmCurrent_[3 * k + j];
++				f[3 * i + j] = static_cast<uint32_t>(std::clamp<long>(std::lround(v * scale), -2048, 2047)) & 0xfff;
++			}
++		}
++		const std::array<uint32_t, 6> regs = {
++			f[4] | f[7] << 16, f[1], f[5] | f[8] << 16, f[2], f[3] | f[6] << 16, f[0],
++		};
++		for (unsigned int i = 0; i < regs.size(); i++)
++			set(bpsCcmOffsets_[i], regs[i]);
++	}
++
++	return p;
++}
++
+ void SimpleCameraData::bpsAwbLoad()
+ {
+ 	bpsAwb_ = false;
+@@ -1731,6 +1848,17 @@ void SimpleCameraData::bpsAwbLoad()
+ 
+ 	/* Gamma table (3 x 256 words, value in bits 0-11): invert the first one */
+ 	const uint32_t glutOff = u32(32), glutLen = u32(36);
++	if (bpsHdrStream_ && glutLen >= 3072 && glutOff + glutLen <= bpsParams_.size()) {
++		/* The same image from an exposure kBpsHdrRoom times shorter */
++		std::array<double, 256> in;
++		for (unsigned int i = 0; i < 256; i++)
++			in[i] = u32(glutOff + 4 * i) & 0xfff;
++		bpsGlutWrite(bpsParams_.data() + glutOff, [&](double x) {
++			const double p = std::min(255.0 * x * kBpsHdrRoom, 255.0);
++			const unsigned int i = std::min(static_cast<unsigned int>(p), 254u);
++			return in[i] + (p - i) * (in[i + 1] - in[i]);
++		});
++	}
+ 	if (glutLen >= 1024 && glutOff + glutLen <= bpsParams_.size()) {
+ 		std::array<double, 256> out;
+ 		for (unsigned int i = 0; i < 256; i++)
+@@ -1815,7 +1943,17 @@ void SimpleCameraData::bpsParamsSend()
+ 	for (const Stream &stream : streams_) {
+ 		if (!m2m->isConfigured(&stream))
+ 			continue;
+-		int r = m2m->applyControls(&stream, ctrls);
++		int r;
++		if (&stream == bpsHdrStream_) {
++			const std::vector<uint8_t> hdr = bpsHdrParams();
++			if (hdr.empty())
++				LOG(SimplePipeline, Warning) << "BPS: no HDR with these parameters";
++			ControlList own;
++			own.set(kBpsParamsCid, ControlValue(Span<const uint8_t>(hdr.empty() ? bpsParams_ : hdr)));
++			r = m2m->applyControls(&stream, own);
++		} else {
++			r = m2m->applyControls(&stream, ctrls);
++		}
+ 		ret = ret ? ret : r;
+ 	}
+ 	if (ret) {
+@@ -3984,10 +4122,12 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 			auto it = std::find(pipeConfig_->outputFormats.begin(),
+ 					    pipeConfig_->outputFormats.end(),
+ 					    cfg.pixelFormat);
++			const bool hdr = i > 0 && data_->bpsP010_ &&
++					 cfg.pixelFormat == formats::P010;
+ 			if (it == pipeConfig_->outputFormats.end())
+ 				it = pipeConfig_->outputFormats.begin();
+ 
+-			PixelFormat pixelFormat = *it;
++			PixelFormat pixelFormat = hdr ? formats::P010 : *it;
+ 			if (cfg.pixelFormat != pixelFormat) {
+ 				LOG(SimplePipeline, Debug)
+ 					<< "Adjusting processed pixel format from "
+@@ -4037,7 +4177,8 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 
+ 		/* Next to a full size stream, the IPE reduces for the other one */
+ 		bool reduced = false;
+-		if (!raw && config_.size() > 1 && data_->ipe_) {
++		if (!raw && config_.size() > 1 && data_->ipe_ &&
++		    cfg.pixelFormat != formats::P010) {
+ 			const std::vector<Size> sizes = data_->ipeSizes(pipeConfig_->captureSize);
+ 			reduced = std::find(sizes.begin(), sizes.end(), cfg.size) != sizes.end();
+ 		}
+@@ -4278,6 +4419,8 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	data->resetVblank();
+ 
+ 	const SimpleCameraData::Configuration *pipeConfig = config->pipeConfig();
++	data->bpsHdrStream_ = data->bps_ && config->size() > 1 &&
++			      config->at(1).pixelFormat == formats::P010 ? &data->streams_[1] : nullptr;
+ 	V4L2SubdeviceFormat format{};
+ 	format.code = pipeConfig->code;
+ 	format.size = pipeConfig->sensorSize;
+diff --git a/src/libcamera/v4l2_pixelformat.cpp b/src/libcamera/v4l2_pixelformat.cpp
+index e8b3eb9..533715f 100644
+--- a/src/libcamera/v4l2_pixelformat.cpp
++++ b/src/libcamera/v4l2_pixelformat.cpp
+@@ -101,6 +101,8 @@ const std::map<V4L2PixelFormat, V4L2PixelFormat::Info> vpf2pf{
+ 		{ formats::NV61, "Y/CrCb 4:2:2 (N-C)" } },
+ 	{ V4L2PixelFormat(V4L2_PIX_FMT_NV12),
+ 		{ formats::NV12, "Y/CbCr 4:2:0" } },
++	{ V4L2PixelFormat(V4L2_PIX_FMT_P010),
++		{ formats::P010, "Y/CbCr 4:2:0" } },
+ 	{ V4L2PixelFormat(V4L2_PIX_FMT_NV12M),
+ 		{ formats::NV12, "Y/CbCr 4:2:0 (N-C)" } },
+ 	{ V4L2PixelFormat(V4L2_PIX_FMT_NV21),
+-- 
+2.43.0
+

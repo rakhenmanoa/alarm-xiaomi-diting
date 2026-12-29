@@ -113,7 +113,7 @@ oublier. Sources en bas de page.
 | Vidéo 8K (7680 × 4320) à 30 i/s, HEVC | ✅ | 28 déc. 2026, mieux que les 24 i/s d'HyperOS ; noyau 0954 et 0955, `bps-params-7680x4320.bin` ; 1 384 images de suite sans perte ; mise au point par phase (libcamera 0045) |
 | Ralentis 1080p à 120 et 240 i/s | ✅ | 28 déc. 2026 ; caméra principale, lus 4 et 8 fois plus lentement, sans son ; `plasma-camera-diting` 0030, libcamera 0047, noyau 0956 et 0957 ; 5 052 images en 21 s à 240 i/s, aucune perdue |
 | Ralenti 720p à 480 i/s | ✅ | `mode8` du HP1 (centre de l'image) ; noyau 0958 et 0959, libcamera 0050, `plasma-camera-diting` 0038 (29 déc. 2026) |
-| HDR10+ | 🟡 | HLG prévu à la place ; ISP et encodeur en 10 bits essayés (noyau 0960 et 0961, 29 déc. 2026), reste libcamera et l'appli |
+| HDR10+ | 🟡 | HLG à la place : 4K à 30 i/s en HEVC 10 bits, caméra principale (`plasma-camera-diting` 0039, libcamera 0051, noyau 0960 et 0961, 29 déc. 2026) ; pas les métadonnées par image du HDR10+ |
 | Ralenti jusqu'à 1920 i/s (résolution réduite) | ⬜ | sans doute interpolé ou mode capteur dédié, faible priorité |
 | Photo RAW (DNG), formats HEIF/JPEG | ✅ | voir mode Pro et HEIF ; JPEG matériel non commencé |
 
