@@ -1125,3 +1125,21 @@ optique : la vidéo prend 2944 × 1656 pixels des 3264 × 1836, et le reste suit
   qu'au premier portrait, depuis `/usr/lib/plasma-camera/plasma-camera-portrait.so`. Du lancement à la première image : environ
   1,3 s au lieu de 1,75 (essai dans un KWin caché, fichiers déjà en mémoire).
 - Reste : environ 0,25 s de construction de l'interface, avant que la fenêtre s'affiche.
+
+## Aperçu du flou en mode Portrait (29 déc. 2026)
+
+`plasma-camera-diting` 0036. Le réseau des portraits regarde une image de 256 × 192 dans un fil à part, et le GPU floute ce qui
+n'est pas une personne (`PortraitView`, `MultiEffect`).
+
+| Processeurs | 192 × 144 | 256 × 192 | 384 × 288 |
+|---|---|---|---|
+| 1 | 102 ms | 180 ms | 394 ms |
+| 2 | 65 ms | 114 ms | 251 ms |
+| 4 | 40 ms | 70 ms | 152 ms |
+
+- Retenu : 256 × 192 sur 2 processeurs, 5 images par seconde avec quelqu'un, 2,5 sans.
+- Le viseur garde sa cadence (caméra principale : 50 images/s avec ou sans). Processeur : 100 % d'un cœur en photo, 166 % en
+  portrait sans personne ; environ 125 % de plus avec quelqu'un (mesuré sans caméra). Mémoire : une centaine de Mo de plus.
+- Le contour a environ 0,2 s de retard sur les mouvements ; flou un peu différent de la photo, qui a son propre calcul.
+- `MultiEffect` ne regarde qu'une fois si son masque a une texture : `layer.enabled` doit être vrai dès le départ.
+- Essayé sur un portrait du domaine public, téléphone droit et couché ; pas encore sur une vraie personne.

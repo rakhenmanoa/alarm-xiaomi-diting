@@ -1,0 +1,561 @@
+From 7229d7374826eeb423ad44cccf9de889ff557910 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 06:03:04 +0300
+Subject: [PATCH] Portraits: blurred background in the viewfinder (diting)
+
+The network looks at an image of 256x192, 5 times per second at most; the GPU
+blurs what is not a person.
+---
+ src/CMakeLists.txt                    |   1 +
+ src/contents/ui/camera/CameraPage.qml |   2 +
+ src/contents/ui/camera/Viewfinder.qml |  57 +++++++++
+ src/main.cpp                          |   3 +
+ src/plasmacamera/portrait.cpp         |  67 +++++++++++
+ src/plasmacamera/portrait.h           |  11 ++
+ src/plasmacamera/portraitview.cpp     | 161 ++++++++++++++++++++++++++
+ src/plasmacamera/portraitview.h       |  52 +++++++++
+ src/plasmacameramanager.cpp           |   8 ++
+ src/plasmacameramanager.h             |   4 +
+ 10 files changed, 366 insertions(+)
+ create mode 100644 src/plasmacamera/portraitview.cpp
+ create mode 100644 src/plasmacamera/portraitview.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 589a8a2..a619ba8 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -21,6 +21,7 @@ set(plasma-camera_SRCS
+     plasmacamera/image.cpp
+     plasmacamera/opticalstabilizer.cpp
+     plasmacamera/path.cpp
++    plasmacamera/portraitview.cpp
+     plasmacamera/sensorhub.cpp
+     plasmacamera/settings.cpp
+     plasmacamera/stabilizer.cpp
+diff --git a/src/contents/ui/camera/CameraPage.qml b/src/contents/ui/camera/CameraPage.qml
+index 15ec14e..b5030fd 100644
+--- a/src/contents/ui/camera/CameraPage.qml
++++ b/src/contents/ui/camera/CameraPage.qml
+@@ -44,6 +44,7 @@ Kirigami.Page {
+         portrait: root.captureMode === CameraPage.CaptureMode.Portrait
+         onNobodyFound: showPassiveNotification(i18n("Nobody was found: ordinary photo"))
+         videoSink: viewfinder.videoSink
++        portraitView: viewfinder.portraitView
+ 
+         onErrorOccurred: {
+             showPassiveNotification(i18n("An error occurred: \"%1\". Please consider restarting the application if it stopped working.", captureSession.errorString))
+@@ -116,6 +117,7 @@ Kirigami.Page {
+ 
+         camera: root.camera
+         bottomMargin: controlContainer.height
++        portrait: captureSession.portrait
+ 
+         // Header controls
+         CameraExtraControls {
+diff --git a/src/contents/ui/camera/Viewfinder.qml b/src/contents/ui/camera/Viewfinder.qml
+index f797e66..b4c3019 100644
+--- a/src/contents/ui/camera/Viewfinder.qml
++++ b/src/contents/ui/camera/Viewfinder.qml
+@@ -5,6 +5,7 @@
+ // SPDX-License-Identifier: BSD-3-Clause
+ 
+ import QtQuick
++import QtQuick.Effects
+ import QtQuick.Controls as QQC2
+ import QtQuick.Layouts
+ import QtMultimedia
+@@ -20,6 +21,8 @@ Rectangle {
+     property bool zoomEnabled: true
+ 
+     property alias videoSink: viewfinder.videoSink
++    property alias portraitView: portraitView
++    property bool portrait: false
+ 
+     color: "black"
+ 
+@@ -35,6 +38,60 @@ Rectangle {
+         visible: root.camera.available || root.camera.waiting // the last image meanwhile
+         width: parent.width
+         height: parent.height
++    }
++
++    // Portraits: about what the photo will be, the same blur everywhere
++    // Behind the image: hidden, it would not be drawn for the effect either
++    PortraitView {
++        id: portraitView
++
++        x: background.x
++        y: background.y
++        z: -1
++        width: background.width
++        height: background.height
++        visible: background.visible
++        layer.enabled: true // from the beginning: the effect only looks once
++    }
++    ShaderEffectSource {
++        id: whole
++
++        width: background.width
++        height: background.height
++        visible: false
++        sourceItem: root.portrait ? viewfinder : null
++        sourceRect: viewfinder.contentRect
++    }
++    MultiEffect {
++        id: background
++
++        // The photo has the disc of a lens: a softer edge has to be larger
++        readonly property real radius: 2.2 * 0.045 * CameraSettings.portraitBlur / 100 * Math.max(width, height)
++
++        x: viewfinder.contentRect.x
++        y: viewfinder.contentRect.y
++        width: viewfinder.contentRect.width
++        height: viewfinder.contentRect.height
++        visible: root.portrait && viewfinder.visible && opacity > 0
++        opacity: portraitView.found ? 1 : 0
++        Behavior on opacity {
++            NumberAnimation { duration: Kirigami.Units.longDuration }
++        }
++
++        source: whole
++        autoPaddingEnabled: false
++        blurEnabled: true
++        blurMax: 64
++        blur: Math.min(1, radius / blurMax)
++        maskEnabled: true
++        maskSource: portraitView
++        maskThresholdMin: 0.5
++        maskSpreadAtMin: 1
++    }
++
++    Item {
++        anchors.fill: viewfinder
++        visible: viewfinder.visible
+ 
+         // Tap to focus on a subject, press and hold to go back to the
+         // automatic choice (centre of the image)
+diff --git a/src/main.cpp b/src/main.cpp
+index a83750f..dd4128c 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "plasmacamera.h"
+ #include "plasmacameramanager.h"
++#include "plasmacamera/portraitview.h"
+ #include "camerasettings.h"
+ 
+ 
+@@ -117,6 +118,8 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
+     qmlRegisterType<PlasmaCameraManager>(URI, 1, 0,
+         "PlasmaCameraManager");
+ 
++    qmlRegisterType<PortraitView>(URI, 1, 0, "PortraitView");
++
+     // load the application from a qml file
+     QQmlApplicationEngine engine;
+ 
+diff --git a/src/plasmacamera/portrait.cpp b/src/plasmacamera/portrait.cpp
+index 42335cb..12e9d58 100644
+--- a/src/plasmacamera/portrait.cpp
++++ b/src/plasmacamera/portrait.cpp
+@@ -7,6 +7,7 @@
+ #include <array>
+ #include <chrono>
+ #include <cmath>
++#include <memory>
+ #include <vector>
+ 
+ #include <opencv2/dnn.hpp>
+@@ -206,6 +207,7 @@ bool Portrait::blur(uint8_t *pixels, size_t stride, int width, int height, float
+     stats = {};
+     try {
+         const auto start = std::chrono::steady_clock::now();
++        cv::setNumThreads(cv::getNumberOfCPUs());
+         cv::Mat image(height, width, CV_8UC4, pixels, stride);
+ 
+         // Multiples of 32 for the network
+@@ -275,3 +277,68 @@ bool plasmaCameraPortrait(uint8_t *pixels, size_t stride, int width, int height,
+ {
+     return Portrait::blur(pixels, stride, width, height, strength, model, stats, error);
+ }
++
++bool plasmaCameraPortraitMask(const uint8_t *pixels, size_t stride, int width, int height, bool redFirst, int rotation, bool restart, const std::string &model, uint8_t *mask, size_t maskStride, int maskWidth, int maskHeight, Portrait::Stats &stats, std::string &error)
++{
++    static std::unique_ptr<cv::dnn::Net> net;
++    static std::array<cv::Mat, 4> seen;
++    stats = {};
++    if (!pixels) {
++        net.reset();
++        seen = {};
++        return false;
++    }
++    try {
++        const auto start = std::chrono::steady_clock::now();
++        // With four, 70 ms instead of 110 but a quarter more work
++        cv::setNumThreads(2);
++        if (!net) {
++            net = std::make_unique<cv::dnn::Net>(cv::dnn::readNetFromONNX(model));
++            restart = true;
++        }
++        if (restart) {
++            const std::array<int, 4> one{1, 1, 1, 1};
++            for (cv::Mat &memory : seen) {
++                memory = cv::Mat::zeros(4, one.data(), CV_32F);
++            }
++        }
++        const cv::Mat image(height, width, CV_8UC4, const_cast<uint8_t *>(pixels), stride);
++        const cv::Size size(maskWidth, maskHeight);
++        cv::Mat reduced;
++        cv::resize(image, reduced, rotation % 180 ? cv::Size(maskHeight, maskWidth) : size, 0, 0, cv::INTER_AREA);
++        if (rotation) {
++            cv::rotate(reduced, reduced, rotation == 90 ? cv::ROTATE_90_CLOCKWISE : rotation == 180 ? cv::ROTATE_180 : cv::ROTATE_90_COUNTERCLOCKWISE);
++        }
++        cv::cvtColor(reduced, reduced, cv::COLOR_BGRA2BGR);
++        net->setInput(cv::dnn::blobFromImage(reduced, 1.0 / 255, cv::Size(), cv::Scalar(), !redFirst, false), "src");
++        const cv::Mat ratio = cv::Mat(1, 1, CV_32F, cv::Scalar(1)).reshape(1, std::vector<int>{1});
++        net->setInput(ratio, "downsample_ratio");
++        for (size_t i = 0; i < seen.size(); i++) {
++            net->setInput(seen[i], "r" + std::to_string(i + 1) + "i");
++        }
++        std::vector<cv::Mat> out;
++        net->forward(out, std::vector<cv::String>{"pha", "r1o", "r2o", "r3o", "r4o"});
++        if (out.size() != 5 || out[0].total() != static_cast<size_t>(size.area())) {
++            error = "unexpected answer of the network";
++            return false;
++        }
++        for (size_t i = 0; i < seen.size(); i++) {
++            cv::Mat floats; // not the buffers of the network, it uses them again
++            out[i + 1].convertTo(floats, CV_32F);
++            seen[i] = floats;
++        }
++        cv::Mat alpha;
++        out[0].convertTo(alpha, CV_32F);
++        alpha = cv::Mat(size, CV_32F, alpha.ptr<float>()).clone();
++        stats.share = static_cast<float>(cv::countNonZero(alpha > 0.5)) / static_cast<float>(size.area());
++        stats.sure = static_cast<float>(cv::countNonZero(alpha > 0.9)) / static_cast<float>(std::max(cv::countNonZero(alpha > 0.1), 1));
++        cv::Mat result(size, CV_8U, mask, maskStride);
++        alpha.convertTo(result, CV_8U, 255);
++        stats.msModel = elapsed(start);
++        return true;
++    } catch (const std::exception &e) {
++        error = e.what();
++        net.reset();
++        return false;
++    }
++}
+diff --git a/src/plasmacamera/portrait.h b/src/plasmacamera/portrait.h
+index 3e44a8d..51f1228 100644
+--- a/src/plasmacamera/portrait.h
++++ b/src/plasmacamera/portrait.h
+@@ -27,9 +27,20 @@ struct Stats {
+  */
+ bool blur(uint8_t *pixels, size_t stride, int width, int height, float strength, const std::string &model, Stats &stats, std::string &error);
+ 
++/*
++ * For the viewfinder: 0 to 255, where the people are, in an image of
++ * maskWidth x maskHeight (multiples of 32) turned clockwise by rotation. 32 bits
++ * per pixel, B G R x or R G B x. restart: not the following image of the same
++ * scene. Without pixels: frees the network. Always from the same thread.
++ */
++constexpr int kMaskLong = 256, kMaskShort = 192;
++
++using Mask = bool (*)(const uint8_t *pixels, size_t stride, int width, int height, bool redFirst, int rotation, bool restart, const std::string &model, uint8_t *mask, size_t maskStride, int maskWidth, int maskHeight, Stats &stats, std::string &error);
++
+ using Blur = bool (*)(uint8_t *, size_t, int, int, float, const std::string &, Stats &, std::string &);
+ 
+ }
+ 
+ /* In a module of its own, see CMakeLists.txt: loaded with the first portrait */
++extern "C" __attribute__((visibility("default"))) bool plasmaCameraPortraitMask(const uint8_t *pixels, size_t stride, int width, int height, bool redFirst, int rotation, bool restart, const std::string &model, uint8_t *mask, size_t maskStride, int maskWidth, int maskHeight, Portrait::Stats &stats, std::string &error);
+ extern "C" __attribute__((visibility("default"))) bool plasmaCameraPortrait(uint8_t *pixels, size_t stride, int width, int height, float strength, const std::string &model, Portrait::Stats &stats, std::string &error);
+diff --git a/src/plasmacamera/portraitview.cpp b/src/plasmacamera/portraitview.cpp
+new file mode 100644
+index 0000000..2b5ad58
+--- /dev/null
++++ b/src/plasmacamera/portraitview.cpp
+@@ -0,0 +1,161 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "portraitview.h"
++
++#include <QDebug>
++#include <QLibrary>
++#include <QQuickWindow>
++#include <QSGSimpleTextureNode>
++
++#include "portrait.h"
++
++// Between two images for the network, in ms: each keeps two cores busy for 110 ms.
++// Less often as long as there is nobody: the phone would get warm for nothing
++static constexpr int kInterval = 180, kIntervalAlone = 400;
++// Somebody appears, or is not there any more: not at the same limit
++static constexpr float kShareFound = 0.03f, kShareLost = 0.015f, kSureFound = 0.55f, kSureLost = 0.4f;
++
++static Portrait::Mask maskFunction()
++{
++    static const auto function = reinterpret_cast<Portrait::Mask>(QLibrary::resolve(QStringLiteral(PORTRAIT_MODULE), "plasmaCameraPortraitMask"));
++    return function;
++}
++
++PortraitView::PortraitView(QQuickItem *parent)
++    : QQuickItem(parent)
++{
++    setFlag(ItemHasContents);
++    m_pool.setMaxThreadCount(1);
++}
++
++PortraitView::~PortraitView()
++{
++    m_pool.waitForDone();
++}
++
++void PortraitView::offer(const QVideoFrame &frame, int device, const QString &model)
++{
++    if (m_working || (m_last.isValid() && m_last.elapsed() < (m_found ? kInterval : kIntervalAlone))) {
++        return;
++    }
++    const int rotation = static_cast<int>(frame.rotation());
++    // Another camera, or a pause: what it saw before is of no use
++    const bool restart = !m_last.isValid() || m_last.elapsed() > 1000 || rotation != m_rotation || frame.size() != m_size;
++    m_last.start();
++    m_rotation = rotation;
++    m_size = frame.size();
++    m_working = m_running = true;
++    m_pool.start([this, frame = QVideoFrame(frame), device, model, rotation, restart, generation = m_generation]() mutable {
++        QElapsedTimer clock;
++        clock.start();
++        QImage mask;
++        Portrait::Stats stats;
++        std::string error;
++        const QVideoFrameFormat::PixelFormat format = frame.pixelFormat();
++        const bool blueFirst = format == QVideoFrameFormat::Format_BGRX8888 || format == QVideoFrameFormat::Format_BGRA8888 || format == QVideoFrameFormat::Format_BGRA8888_Premultiplied;
++        const bool redFirst = format == QVideoFrameFormat::Format_RGBX8888 || format == QVideoFrameFormat::Format_RGBA8888;
++        const Portrait::Mask function = maskFunction();
++        if (function && (blueFirst || redFirst) && frame.map(QVideoFrame::ReadOnly)) {
++            // The people upright for the network; mirrored, the image turns the other way
++            const int upright = ((rotation + (frame.mirrored() ? -device : device)) % 360 + 360) % 360;
++            const bool lying = upright % 180 != 0;
++            const QSize size = (frame.width() > frame.height()) != lying ? QSize(Portrait::kMaskLong, Portrait::kMaskShort) : QSize(Portrait::kMaskShort, Portrait::kMaskLong);
++            QImage people(size, QImage::Format_Alpha8);
++            if (function(frame.bits(0), static_cast<size_t>(frame.bytesPerLine(0)), frame.width(), frame.height(), redFirst, upright, restart, model.toStdString(), people.bits(), static_cast<size_t>(people.bytesPerLine()), size.width(), size.height(), stats, error)) {
++                // Then as on the screen
++                people = people.transformed(QTransform().rotate(rotation - upright));
++                if (frame.mirrored()) {
++                    people = people.mirrored(true, false);
++                }
++                mask = QImage(people.size(), QImage::Format_ARGB32_Premultiplied);
++                for (int j = 0; j < mask.height(); j++) {
++                    const uchar *in = people.constScanLine(j);
++                    auto *out = reinterpret_cast<QRgb *>(mask.scanLine(j));
++                    for (int i = 0; i < mask.width(); i++) {
++                        out[i] = (255U - in[i]) * 0x01010101U;
++                    }
++                }
++            }
++            frame.unmap();
++        } else if (function) {
++            error = "format of the images";
++        } else {
++            error = "no module";
++        }
++        QMetaObject::invokeMethod(this, [this, mask, stats, error, generation, ms = clock.elapsed()]() {
++            m_working = false;
++            if (generation != m_generation) {
++                return;
++            }
++            if (mask.isNull()) {
++                qWarning() << "Portrait: no preview:" << error.c_str();
++                setFound(false);
++                return;
++            }
++            m_time += ms;
++            if (++m_images % 50 == 0) {
++                qInfo() << "Portrait preview:" << m_time / 50 << "ms per image, people" << 100 * stats.share << "%, sure" << stats.sure;
++                m_time = 0;
++            }
++            show(mask, stats.share, stats.sure);
++        }, Qt::QueuedConnection);
++    });
++}
++
++void PortraitView::stop()
++{
++    if (!m_running) {
++        return;
++    }
++    m_running = false;
++    m_generation++;
++    m_last.invalidate();
++    setFound(false);
++    m_pool.start([]() {
++        Portrait::Stats stats;
++        std::string error;
++        if (const Portrait::Mask function = maskFunction()) {
++            function(nullptr, 0, 0, 0, false, 0, true, {}, nullptr, 0, 0, 0, stats, error);
++        }
++    });
++}
++
++void PortraitView::show(const QImage &mask, float share, float sure)
++{
++    m_mask = mask;
++    m_new = true;
++    setFound(share > (m_found ? kShareLost : kShareFound) && sure > (m_found ? kSureLost : kSureFound));
++    update();
++}
++
++void PortraitView::setFound(bool found)
++{
++    if (m_found != found) {
++        m_found = found;
++        Q_EMIT foundChanged();
++    }
++}
++
++QSGNode *PortraitView::updatePaintNode(QSGNode *node, UpdatePaintNodeData *)
++{
++    auto *image = static_cast<QSGSimpleTextureNode *>(node);
++    if (m_mask.isNull()) {
++        delete image;
++        return nullptr;
++    }
++    if (!image) {
++        image = new QSGSimpleTextureNode;
++        image->setOwnsTexture(true);
++        image->setFiltering(QSGTexture::Linear);
++        m_new = true;
++    }
++    if (m_new) {
++        image->setTexture(window()->createTextureFromImage(m_mask, QQuickWindow::TextureHasAlphaChannel));
++        m_new = false;
++    }
++    image->setRect(boundingRect());
++    return image;
++}
++
++#include "moc_portraitview.cpp"
+diff --git a/src/plasmacamera/portraitview.h b/src/plasmacamera/portraitview.h
+new file mode 100644
+index 0000000..524bb5f
+--- /dev/null
++++ b/src/plasmacamera/portraitview.h
+@@ -0,0 +1,52 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <QElapsedTimer>
++#include <QImage>
++#include <QQuickItem>
++#include <QThreadPool>
++#include <QVideoFrame>
++
++/*
++ * What is not a person in the viewfinder: opaque there, transparent on the
++ * people. For the blur of the portrait mode, which the GPU does. The network
++ * looks at a small image, a few times per second, in a thread of its own.
++ */
++class PortraitView : public QQuickItem
++{
++    Q_OBJECT
++    Q_PROPERTY(bool found READ found NOTIFY foundChanged) // somebody
++
++public:
++    explicit PortraitView(QQuickItem *parent = nullptr);
++    ~PortraitView() override;
++
++    /*
++     * An image of the viewfinder, with its rotation and mirroring; device:
++     * how the phone is held, in degrees. Ignored when the one before is not done.
++     */
++    void offer(const QVideoFrame &frame, int device, const QString &model);
++    void stop(); // the network leaves the memory
++
++    bool found() const { return m_found; }
++
++Q_SIGNALS:
++    void foundChanged();
++
++protected:
++    QSGNode *updatePaintNode(QSGNode *node, UpdatePaintNodeData *data) override;
++
++private:
++    void show(const QImage &mask, float share, float sure);
++    void setFound(bool found);
++
++    QThreadPool m_pool;
++    QElapsedTimer m_last;
++    QImage m_mask;
++    QSize m_size;
++    int m_rotation = -1, m_generation = 0, m_images = 0;
++    qint64 m_time = 0; // ms, of the last ones
++    bool m_working = false, m_found = false, m_new = false, m_running = false;
++};
+diff --git a/src/plasmacameramanager.cpp b/src/plasmacameramanager.cpp
+index 6be4731..9aac16b 100644
+--- a/src/plasmacameramanager.cpp
++++ b/src/plasmacameramanager.cpp
+@@ -194,6 +194,9 @@ void PlasmaCameraManager::setPortrait(bool portrait)
+         if (m_plasmaCamera) {
+             m_plasmaCamera->setPortrait(portrait);
+         }
++        if (!portrait && m_portraitView) {
++            m_portraitView->stop();
++        }
+         Q_EMIT portraitChanged();
+     }
+ }
+@@ -539,6 +542,11 @@ void PlasmaCameraManager::processViewfinderFrame(const QVideoFrame &image)
+ 
+     // Add to sink
+     m_videoSink->setVideoFrame(frame);
++
++    // The photos need the processor more
++    if (m_portrait && m_portraitView && m_plasmaCamera->photosInProgress() == 0) {
++        m_portraitView->offer(frame, qRound(m_orientationSensorDegrees), portraitModel());
++    }
+ }
+ 
+ void PlasmaCameraManager::processCaptureImage(const QQueue<QImage> &frames)
+diff --git a/src/plasmacameramanager.h b/src/plasmacameramanager.h
+index f891383..d205ed8 100644
+--- a/src/plasmacameramanager.h
++++ b/src/plasmacameramanager.h
+@@ -11,6 +11,7 @@
+ #include <QQueue>
+ #include <QThreadPool>
+ #include <QOrientationSensor>
++#include "plasmacamera/portraitview.h"
+ #include <QQmlEngine>
+ #include <QtMultimedia>
+ 
+@@ -57,6 +58,7 @@ class PlasmaCameraManager : public QObject
+     Q_PROPERTY(VideoCodec videoCodec READ videoCodec WRITE setVideoCodec NOTIFY videoCodecChanged)
+ 
+     Q_PROPERTY(bool portraitAvailable READ portraitAvailable CONSTANT) // the network is there
++    Q_PROPERTY(PortraitView *portraitView MEMBER m_portraitView NOTIFY portraitViewChanged) // gets the images of the viewfinder
+     Q_PROPERTY(bool portrait READ portrait WRITE setPortrait NOTIFY portraitChanged) // the next photos: people sharp, the rest blurred
+     Q_PROPERTY(bool videoMode READ videoMode WRITE setVideoMode NOTIFY videoModeChanged) // a video is about to be taken
+     Q_PROPERTY(bool isRecordingVideo READ isRecordingVideo NOTIFY isRecordingVideoChanged)
+@@ -198,6 +200,7 @@ Q_SIGNALS:
+     void audioRecordingEnabledChanged();
+     void videoModeChanged();
+     void portraitChanged();
++    void portraitViewChanged();
+     void nobodyFound(); // an ordinary photo instead of the portrait
+     void isRecordingVideoChanged();
+     void isSavingVideoChanged();
+@@ -289,6 +292,7 @@ private:
+     VideoRecorder *m_recorder;
+     bool m_videoMode = false;
+     bool m_portrait = false;
++    PortraitView *m_portraitView = nullptr;
+     static QString portraitModel(); // file of the network
+     int slowMotion() const; // images per second: 120, 240, or 0
+     void updateVideoHeight(); // of the images of the camera
+-- 
+2.43.0
+
