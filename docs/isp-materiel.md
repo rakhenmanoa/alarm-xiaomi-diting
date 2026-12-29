@@ -1142,4 +1142,5 @@ n'est pas une personne (`PortraitView`, `MultiEffect`).
   portrait sans personne ; environ 125 % de plus avec quelqu'un (mesuré sans caméra). Mémoire : une centaine de Mo de plus.
 - Le contour a environ 0,2 s de retard sur les mouvements ; flou un peu différent de la photo, qui a son propre calcul.
 - `MultiEffect` ne regarde qu'une fois si son masque a une texture : `layer.enabled` doit être vrai dès le départ.
-- Essayé sur un portrait du domaine public, téléphone droit et couché ; pas encore sur une vraie personne.
+- Essayé sur un portrait du domaine public, dans une seule position du téléphone (couché) ; pas encore droit, ni avec la frontale, ni
+  sur une vraie personne.
