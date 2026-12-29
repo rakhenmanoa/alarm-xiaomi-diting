@@ -58,3 +58,5 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0957** : BPS à 600 MHz aussi au-delà de 450 Mpx/s, cadence annoncée par `VIDIOC_S_PARM` (1080p à 240 i/s)
 - **0958** : deux images dans la file du BPS, réglages recopiés seulement s'ils changent : 848 i/s en 720p au lieu de 320
 - **0959** : mode 1280 × 720 du HP1 à 480 i/s (centre de l'image)
+- **0960** : encodeur HEVC 10 bits, images P010 en entrée
+- **0961** : sortie 10 bits (P010) du BPS

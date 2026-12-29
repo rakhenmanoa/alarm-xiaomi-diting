@@ -1194,3 +1194,18 @@ IQ=$(./bps-bloc.py $F | sed -n 's/.*BpsIQSettings : //p')
 ./camx-abf.py $D/camera.qcom.so $D/com.qti.tuned.diting_semco_s5khp1_wide.bin --taille 1280x720 --gains bps-abf-1280x720.bin
 sudo cp bps-params-1280x720.bin bps-abf-1280x720.bin /lib/firmware/
 ```
+
+## Vidéo HDR : ISP et encodeur en 10 bits (29 déc. 2026)
+
+Les deux blocs matériels savent le faire ; l'appli ne s'en sert pas encore.
+
+- **BPS** (noyau 0961) : sortie P010 (format 19 du micrologiciel). Les bornes de sortie du bloc de réglages (octets 780 et 788 de
+  `BpsIQSettings`) sont à 255 : sans les passer à 1023, tout ce qui dépasse 255 sur 1023 est coupé. Rampe de test : 625 niveaux
+  en 10 bits, 223 en 8 bits. 91 images/s en 4096 × 2304. Un bloc à 1023 ne convient plus à la sortie NV12 (les blancs débordent).
+- **Encodeur** (noyau 0960) : entrée P010, HEVC Main 10. Rampe de 877 niveaux : 64 dB, 879 niveaux relus.
+- Pour essayer un bloc sans toucher à l'original : `/sys/module/firmware_class/parameters/path` désigne un dossier lu avant
+  `/lib/firmware` ; le vider ensuite.
+- **8K** : le premier enregistrement après le chargement des pilotes perd 2 à 4 images d'un coup, pas les suivants. Cause non
+  cherchée.
+- Reste à faire pour une vidéo HLG : bloc de réglages (courbe HLG, couleurs BT.2020, bornes à 1023), second flux P010 dans
+  libcamera à côté de l'aperçu, pose réduite pour garder les hautes lumières, étiquettes HLG dans le fichier.

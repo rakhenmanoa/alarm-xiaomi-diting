@@ -1,0 +1,85 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 16:40:00 +0300
+Subject: [PATCH] media: qcom: camss-icp: 10 bit output of the BPS
+
+P010 on the capture queue. The parameters must have 1023 rather than 255 as the
+limits of the output (bytes 780 and 788 of BpsIQSettings).
+---
+--- a/drivers/media/platform/qcom/camss/camss-bps.c
++++ b/drivers/media/platform/qcom/camss/camss-bps.c
+@@ -396,7 +396,8 @@
+ 	img->info.bayer_order = bayer_order;
+ 	img->buf_layout[0].stride = stride;
+ 	img->buf_layout[0].height = height;
+-	if (format == HFI_IMAGE_FORMAT_LINEAR_NV12) {
++	if (format == HFI_IMAGE_FORMAT_LINEAR_NV12 ||
++	    format == HFI_IMAGE_FORMAT_LINEAR_P010) {
+ 		img->buf_layout[1].stride = stride;
+ 		img->buf_layout[1].height = height / 2;
+ 	}
+@@ -417,7 +418,8 @@
+ 		  ctx->out_fmt->bayer_order, ctx->out.width, ctx->out.height,
+ 		  ctx->out.bytesperline);
+ 	bps_image(&cfg->images[HFI_BPS_OUTPUT_IMAGE_FULL],
+-		  HFI_IMAGE_FORMAT_LINEAR_NV12, 0, ctx->cap.width,
++		  ctx->cap.pixelformat == V4L2_PIX_FMT_P010 ?
++		  HFI_IMAGE_FORMAT_LINEAR_P010 : HFI_IMAGE_FORMAT_LINEAR_NV12, 0, ctx->cap.width,
+ 		  ctx->cap.height, ctx->cap.bytesperline);
+ 
+ 	ret = icp_hfi_create_handle(bps->hfi, HFI_DEV_TYPE_BPS, bps_hfi_ctx(ctx),
+@@ -999,7 +1001,9 @@
+ 	out->bytesperline = ALIGN(out->bytesperline, 16);
+ 	out->sizeimage = out->bytesperline * (out->height + BPS_PAD_LINES);
+ 
+-	cap->pixelformat = V4L2_PIX_FMT_NV12;
++	/* P010: 10 bits in the high bits of 16 */
++	if (cap->pixelformat != V4L2_PIX_FMT_P010)
++		cap->pixelformat = V4L2_PIX_FMT_NV12;
+ 	cap->width = out->width;
+ 	cap->height = out->height;
+ 	cap->field = V4L2_FIELD_NONE;
+@@ -1007,7 +1011,7 @@
+ 	cap->ycbcr_enc = V4L2_YCBCR_ENC_601;
+ 	cap->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+ 	cap->xfer_func = V4L2_XFER_FUNC_SRGB;
+-	cap->bytesperline = cap->width;
++	cap->bytesperline = cap->width * (cap->pixelformat == V4L2_PIX_FMT_P010 ? 2 : 1);
+ 	cap->sizeimage = cap->bytesperline * (cap->height * 3 / 2 + BPS_PAD_LINES);
+ }
+ 
+@@ -1028,9 +1032,9 @@
+ 
+ static int bps_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc *f)
+ {
+-	if (f->index)
++	if (f->index > 1)
+ 		return -EINVAL;
+-	f->pixelformat = V4L2_PIX_FMT_NV12;
++	f->pixelformat = f->index ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
+ 	return 0;
+ }
+ 
+@@ -1038,6 +1042,7 @@
+ 			       struct v4l2_frmsizeenum *fs)
+ {
+ 	if (fs->index || (fs->pixel_format != V4L2_PIX_FMT_NV12 &&
++			  fs->pixel_format != V4L2_PIX_FMT_P010 &&
+ 			  !bps_find_fmt(fs->pixel_format)))
+ 		return -EINVAL;
+ 
+@@ -1089,7 +1094,15 @@
+ static int bps_s_fmt_cap_get(struct file *file, void *priv, struct v4l2_format *f)
+ {
+ 	struct bps_ctx *ctx = file_to_ctx(file);
++	u32 fourcc = f->fmt.pix.pixelformat == V4L2_PIX_FMT_P010 ?
++		V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
+ 
++	if (fourcc != ctx->cap.pixelformat) {
++		if (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type)))
++			return -EBUSY;
++		ctx->cap.pixelformat = fourcc;
++		bps_set_sizes(&ctx->out, &ctx->cap);
++	}
+ 	f->fmt.pix = ctx->cap;
+ 	return 0;
+ }

@@ -1,0 +1,57 @@
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 16:40:00 +0300
+Subject: [PATCH] media: qcom: iris: Encode 10 bit images (P010)
+
+The buffers were already the right ones for 10 bits; the images were refused.
+Checked on SM8475: HEVC Main 10, 64 dB on a ramp of 877 levels.
+---
+--- a/drivers/media/platform/qcom/iris/iris_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_buffer.c
+@@ -475,6 +475,8 @@
+ 		case BUF_INPUT:
+ 			if (inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC08C)
+ 				return iris_yuv_buffer_size_qc08c(inst);
++			else if (inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010)
++				return iris_yuv_buffer_size_p010(inst);
+ 			else
+ 				return iris_yuv_buffer_size_nv12(inst);
+ 		case BUF_OUTPUT:
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+@@ -508,8 +508,9 @@
+ 		}
+ 	} else {
+ 		pixelformat = inst->fmt_src->fmt.pix_mp.pixelformat;
+-		hfi_colorformat = pixelformat == V4L2_PIX_FMT_NV12 ?
+-			HFI_COLOR_FMT_NV12 : HFI_COLOR_FMT_NV12_UBWC;
++		hfi_colorformat = pixelformat == V4L2_PIX_FMT_NV12 ? HFI_COLOR_FMT_NV12 :
++			pixelformat == V4L2_PIX_FMT_P010 ? HFI_COLOR_FMT_P010 :
++			HFI_COLOR_FMT_NV12_UBWC;
+ 	}
+ 
+ 	return iris_hfi_gen2_session_set_property(inst,
+--- a/drivers/media/platform/qcom/iris/iris_venc.c
++++ b/drivers/media/platform/qcom/iris/iris_venc.c
+@@ -88,10 +88,12 @@
+ static const u32 iris_venc_formats_out[] = {
+ 	V4L2_PIX_FMT_NV12,
+ 	V4L2_PIX_FMT_QC08C,
++	V4L2_PIX_FMT_P010,
+ };
+ 
+ static const u32 iris_venc_formats_noubwc_out[] = {
+ 	V4L2_PIX_FMT_NV12,
++	V4L2_PIX_FMT_P010,
+ };
+ 
+ static bool check_format(struct iris_inst *inst, u32 pixfmt, u32 type)
+@@ -284,7 +286,8 @@
+ 	fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, 32);
+ 	fmt->fmt.pix_mp.num_planes = 1;
+ 	fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
+-	fmt->fmt.pix_mp.plane_fmt[0].bytesperline = ALIGN(f->fmt.pix_mp.width, 128);
++	fmt->fmt.pix_mp.plane_fmt[0].bytesperline = fmt->fmt.pix_mp.width *
++		(f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 ? 2 : 1);
+ 	fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_INPUT);
+ 
+ 	fmt->fmt.pix_mp.colorspace = f->fmt.pix_mp.colorspace;
