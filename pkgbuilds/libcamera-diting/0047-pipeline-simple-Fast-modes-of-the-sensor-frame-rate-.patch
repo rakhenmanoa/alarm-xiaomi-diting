@@ -1,0 +1,339 @@
+From 754422770206047819cbd93e3608a6513381a205 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 19:32:03 +0300
+Subject: [PATCH] pipeline: simple: Fast modes of the sensor, frame rate of the
+ application (diting)
+
+CameraConfiguration::sensorConfig picks the mode of its output size: the
+1920x1080 one of the S5KHP1, 120 images per second, instead of the reduced
+4096x2304 one. FrameDurationLimits holds the rate, also in the dark, and
+shortens the frames as far as the driver allows: 240 images per second. The
+BPS is told, for its clock.
+---
+ .../internal/converter/converter_v4l2_m2m.h   |   2 +
+ include/libcamera/internal/v4l2_videodevice.h |   1 +
+ src/ipa/simple/algorithms/agc.cpp             |   2 +-
+ .../converter/converter_v4l2_m2m.cpp          |  16 +++
+ src/libcamera/pipeline/simple/simple.cpp      | 109 ++++++++++++++----
+ src/libcamera/v4l2_videodevice.cpp            |  18 +++
+ 6 files changed, 125 insertions(+), 23 deletions(-)
+
+diff --git a/include/libcamera/internal/converter/converter_v4l2_m2m.h b/include/libcamera/internal/converter/converter_v4l2_m2m.h
+index 4766ab0..09b0bac 100644
+--- a/include/libcamera/internal/converter/converter_v4l2_m2m.h
++++ b/include/libcamera/internal/converter/converter_v4l2_m2m.h
+@@ -84,6 +84,7 @@ public:
+ 	bool supportsRequests();
+ 
+ 	bool setScaler(std::shared_ptr<MediaDevice> media);
++	void setFrameDuration(int64_t microseconds);
+ 	void addScaledSize(const Size &size) { scaledSizes_.insert(size); }
+ 
+ private:
+@@ -103,6 +104,7 @@ private:
+ 		void stop();
+ 
+ 		int applyControls(ControlList &ctrls, const V4L2Request *request = nullptr);
++		void setFrameDuration(int64_t microseconds);
+ 
+ 		int queueBuffers(FrameBuffer *input, FrameBuffer *output,
+ 				 const V4L2Request *request = nullptr);
+diff --git a/include/libcamera/internal/v4l2_videodevice.h b/include/libcamera/internal/v4l2_videodevice.h
+index 57db003..b0eae77 100644
+--- a/include/libcamera/internal/v4l2_videodevice.h
++++ b/include/libcamera/internal/v4l2_videodevice.h
+@@ -223,6 +223,7 @@ public:
+ 
+ 	int streamOn();
+ 	int streamOff();
++	int setFrameDuration(int64_t microseconds);
+ 
+ 	void setDequeueTimeout(utils::Duration timeout);
+ 	Signal<> dequeueTimeout;
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index e233989..ad97e49 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -85,7 +85,7 @@ int Agc::init(IPAContext &context, const YamlObject &tuningData)
+ 	context.ctrlMap[&controls::AeEnable] = ControlInfo(false, true, true);
+ 	context.ctrlMap[&controls::ExposureValue] = ControlInfo(-6.0f, 4.0f, 0.0f);
+ 	context.ctrlMap[&controls::FrameDurationLimits] =
+-		ControlInfo(INT64_C(8000), INT64_C(500000), INT64_C(33333));
++		ControlInfo(INT64_C(16000), INT64_C(500000), INT64_C(33333));
+ 
+ 	maxFrameDuration_ = tuningData["maxFrameDuration"].get<double>(100000.0) * 1us;
+ 	gainThreshold_ = tuningData["gainThreshold"].get<double>(4.0);
+diff --git a/src/libcamera/converter/converter_v4l2_m2m.cpp b/src/libcamera/converter/converter_v4l2_m2m.cpp
+index 905aff2..f675c54 100644
+--- a/src/libcamera/converter/converter_v4l2_m2m.cpp
++++ b/src/libcamera/converter/converter_v4l2_m2m.cpp
+@@ -446,6 +446,12 @@ int V4L2M2MConverter::V4L2M2MStream::applyControls(ControlList &ctrls,
+ 	return m2m_->capture()->setControls(&ctrls, request);
+ }
+ 
++void V4L2M2MConverter::V4L2M2MStream::setFrameDuration(int64_t microseconds)
++{
++	/* Not all of the drivers have a use for it */
++	m2m_->output()->setFrameDuration(microseconds);
++}
++
+ /* -----------------------------------------------------------------------------
+  * V4L2M2MConverter
+  */
+@@ -997,6 +1003,16 @@ int V4L2M2MConverter::applyControls(const Stream *stream, ControlList &ctrls,
+ 	return iter->second->applyControls(ctrls, request);
+ }
+ 
++/**
++ * \brief Announce the duration of the frames to the device
++ * \param[in] microseconds The duration, 0 when it is not known
++ */
++void V4L2M2MConverter::setFrameDuration(int64_t microseconds)
++{
++	for (auto &[stream, m2m] : streams_)
++		m2m->setFrameDuration(microseconds);
++}
++
+ /**
+  * \copydoc libcamera::MediaDevice::allocateRequests
+  */
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index cc62460..8f354ee 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -320,6 +320,7 @@ public:
+ 	 */
+ 	void bpsAeControls(const ControlList &controls);
+ 	void bpsAeSend(double total);
++	void bpsFrameLimits();
+ 	bool bpsAeFrozen_ = false;
+ 	double bpsEv_ = 0.0;
+ 	double bpsEvSent_ = 0.0;
+@@ -458,6 +459,13 @@ public:
+ 	double pdafLast_ = 0.0;
+ 	bool bpsAfInterrupted_ = false; /* stopped during a search */
+ 	int32_t bpsVblankMin_ = 0;
++	/* What the mode allows, and its own */
++	int32_t bpsVblankLow_ = 0, bpsVblankHigh_ = 0, bpsVblankDefault_ = 0;
++	/* Frame durations asked for by the application, in us; 0: as it comes */
++	std::array<int64_t, 2> bpsLimits_ = { 0, 0 };
++	unsigned int internalBuffers_ = 4;
++	/* The loops count in images, 60 per second: one in how many, which one */
++	unsigned int bpsLoopEvery_ = 1, bpsLoopImage_ = 0;
+ 	int32_t bpsExposureMargin_ = 0;
+ 	/*
+ 	 * Exposure time kept across configurations: the sensor keeps its
+@@ -711,8 +719,10 @@ protected:
+ 	int queueRequestDevice(Camera *camera, Request *request) override;
+ 
+ private:
+-	static constexpr unsigned int kMaxQueuedRequestsDevice = 4;
++	static constexpr unsigned int kMaxQueuedRequestsDevice = 12;
+ 	static constexpr unsigned int kNumInternalBuffers = 4;
++	/* Fast modes: 4 images are only 17 ms at 240 images per second */
++	static constexpr unsigned int kNumInternalBuffersFast = 12;
+ 
+ 	struct EntityData {
+ 		std::unique_ptr<V4L2VideoDevice> video;
+@@ -931,6 +941,7 @@ int SimpleCameraData::init()
+ 					{ &controls::ExposureValue, ControlInfo(-6.0f, 4.0f, 0.0f) },
+ 					/* Both, with AeEnable off; cut to what the sensor can do */
+ 					{ &controls::ExposureTime, ControlInfo(20, 500000, 10000) },
++					{ &controls::FrameDurationLimits, ControlInfo(INT64_C(33333), INT64_C(500000), INT64_C(33333)) },
+ 					{ &controls::AnalogueGain, ControlInfo(1.0f, 64.0f, 1.0f) },
+ 				};
+ 				/* The gain in units of its minimum, as in the loop */
+@@ -955,6 +966,11 @@ int SimpleCameraData::init()
+ 						Rectangle{});
+ 				}
+ 
++				/* Its 1920x1080 mode, with CameraConfiguration::sensorConfig */
++				if (sensor_->model() == "s5khp1")
++					map[&controls::FrameDurationLimits] =
++						ControlInfo(INT64_C(4166), INT64_C(500000), INT64_C(16667));
++
+ 				/* Known by its parameter block, for the centre half of the array */
+ 				sensorZoom_ = true;
+ 				for (unsigned int code : sensor_->mbusCodes()) {
+@@ -1409,6 +1425,42 @@ void SimpleCameraData::conversionInputDone(FrameBuffer *buffer)
+ /* Slowest images for a positive exposure correction in the dark */
+ constexpr int kBpsSlowFps = 15;
+ 
++/*
++ * The exposure follows the frame length, between the one of the mode and
++ * LIBCAMERA_QCOM_BPS_MIN_FPS, or between what the application asked for.
++ */
++void SimpleCameraData::bpsFrameLimits()
++{
++	if (bpsVblank_ < 0 || bpsLineTime_ <= 0)
++		return;
++
++	const int32_t height = bpsSensorSize_.height;
++	auto vblank = [&](double seconds) {
++		const double lines = std::round(seconds / bpsLineTime_) - height;
++		return static_cast<int32_t>(std::clamp<double>(lines, bpsVblankLow_, bpsVblankHigh_));
++	};
++	int32_t dark, slow;
++	if (bpsLimits_[1] > 0) {
++		bpsVblankMin_ = vblank(bpsLimits_[0] * 1e-6);
++		dark = std::max(vblank(bpsLimits_[1] * 1e-6), bpsVblankMin_);
++		slow = dark;
++	} else {
++		const char *env = utils::secure_getenv("LIBCAMERA_QCOM_BPS_MIN_FPS");
++		const int fps = env ? std::atoi(env) : 60;
++		bpsVblankMin_ = bpsVblankDefault_;
++		dark = fps > 0 ? std::max(vblank(1.0 / fps), bpsVblankMin_) : bpsVblankMin_;
++		slow = std::max(vblank(1.0 / kBpsSlowFps), dark);
++	}
++	bpsExposureMax_ = height + dark - bpsExposureMargin_;
++	bpsExposureLong_ = height + slow - bpsExposureMargin_;
++
++	bpsLoopEvery_ = bpsLimits_[0] > 0 ? std::max<int64_t>(1, std::lround(16667.0 / bpsLimits_[0])) : 1;
++
++	/* The BPS needs a faster clock for the fast modes */
++	if (auto *m2m = dynamic_cast<V4L2M2MConverter *>(converter_.get()))
++		m2m->setFrameDuration(bpsLimits_[1] > 0 ? bpsLimits_[0] : 0);
++}
++
+ void SimpleCameraData::bpsAeStart()
+ {
+ 	const ControlInfoMap &infos = sensor_->controls();
+@@ -1453,27 +1505,14 @@ void SimpleCameraData::bpsAeStart()
+ 		const int64_t rate = t.get(V4L2_CID_PIXEL_RATE).get<int64_t>();
+ 		const int32_t vblank = t.get(V4L2_CID_VBLANK).get<int32_t>();
+ 		bpsLineTime_ = rate > 0 ? static_cast<double>(line) / rate : 0.0;
+-		const char *env = utils::secure_getenv("LIBCAMERA_QCOM_BPS_MIN_FPS");
+-		const int fps = env ? std::atoi(env) : 60;
+-		const int64_t lines = line > 0 && fps > 0 ? rate / (line * fps) : 0;
+-		const int32_t vbMax = std::min<int64_t>(vb->second.max().get<int32_t>(),
+-							lines - height);
+ 		bpsExposureMargin_ = height + vblank - bpsExposureMax_;
+ 		if (vb->second.max().get<int32_t>() > vblank && bpsExposureMargin_ >= 0) {
+ 			bpsVblank_ = vblank;
+-			bpsVblankMin_ = vblank;
+-		}
+-		if (bpsVblank_ >= 0 && vbMax > vblank) {
+-			bpsExposureMax_ = height + vbMax - bpsExposureMargin_;
+-		}
+-		if (bpsVblank_ >= 0)
+-			bpsExposureLimit_ = height + vb->second.max().get<int32_t>() - bpsExposureMargin_;
+-		if (bpsVblank_ >= 0 && line > 0) {
+-			const int64_t slow = rate / (line * kBpsSlowFps);
+-			const int32_t vbLong = std::min<int64_t>(vb->second.max().get<int32_t>(),
+-								 slow - height);
+-			bpsExposureLong_ = std::max(bpsExposureMax_,
+-						    height + vbLong - bpsExposureMargin_);
++			bpsVblankDefault_ = vblank;
++			bpsVblankLow_ = vb->second.min().get<int32_t>();
++			bpsVblankHigh_ = vb->second.max().get<int32_t>();
++			bpsExposureLimit_ = height + bpsVblankHigh_ - bpsExposureMargin_;
++			bpsFrameLimits();
+ 		}
+ 	}
+ 
+@@ -2057,6 +2096,20 @@ void SimpleCameraData::bpsAeControls(const ControlList &controls)
+ 	const bool frozen = !controls.get(controls::AeEnable).value_or(true);
+ 	const double sent = frozen ? bpsEv_ : 0.0;
+ 
++	/* Another frame rate: the same light, with another gain */
++	const auto limits = controls.get(controls::FrameDurationLimits);
++	const std::array<int64_t, 2> asked = limits ? std::array<int64_t, 2>{ (*limits)[0], (*limits)[1] } :
++						      std::array<int64_t, 2>{ 0, 0 };
++	if (asked != bpsLimits_) {
++		bpsLimits_ = asked;
++		bpsFrameLimits();
++		if (!frozen) {
++			std::tie(bpsExposure_, bpsGain_) = bpsAeSplit(bpsAeCorrected());
++			bpsAeSend(bpsAeCorrected());
++			bpsAeFrame_ = 1;
++		}
++	}
++
+ 	/*
+ 	 * A correction asked by the user: at once, the loop only refines. The
+ 	 * scene did not change, so take a new focus reference instead of a
+@@ -3363,7 +3416,8 @@ void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
+ 	 * the photos next to the viewfinder: the exposure and the focus must
+ 	 * not move from one image of a burst to the next.
+ 	 */
+-	if (bpsAe_ && request->findBuffer(&streams_[0]) == buffer)
++	if (bpsAe_ && request->findBuffer(&streams_[0]) == buffer &&
++	    ++bpsLoopImage_ % bpsLoopEvery_ == 0)
+ 		bpsAeProcess(buffer);
+ 
+ 	/* Complete the buffer and the request. */
+@@ -3690,6 +3744,10 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 		const Size &captureSize = pipeConfig->captureSize;
+ 		const Size &maxOutputSize = pipeConfig->outputSizes.max;
+ 
++		/* A mode of the sensor by its size: the fast ones */
++		if (sensorConfig && captureSize != sensorConfig->outputSize)
++			continue;
++
+ 		if (maxOutputSize.width >= maxProcessedStreamSize.width &&
+ 		    maxOutputSize.height >= maxProcessedStreamSize.height &&
+ 		    captureSize.width >= maxRawStreamSize.width &&
+@@ -3727,6 +3785,11 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 	/* If no configuration was large enough, select the largest one. */
+ 	if (!pipeConfig_)
+ 		pipeConfig_ = maxPipeConfig;
++	if (!pipeConfig_) {
++		LOG(SimplePipeline, Error)
++			<< "No mode of the sensor with " << sensorConfig->outputSize;
++		return Invalid;
++	}
+ 
+ 	LOG(SimplePipeline, Debug)
+ 		<< "Picked "
+@@ -4148,7 +4211,9 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	inputCfg.pixelFormat = videoFormat.toPixelFormat();
+ 	inputCfg.size = pipeConfig->captureSize;
+ 	inputCfg.stride = captureFormat.planes[0].bpl;
+-	inputCfg.bufferCount = kNumInternalBuffers;
++	data->internalBuffers_ = config->sensorConfig && !data->sensorZoom_ ?
++				 kNumInternalBuffersFast : kNumInternalBuffers;
++	inputCfg.bufferCount = data->internalBuffers_;
+ 
+ 	if (data->converter_) {
+ 		return data->converter_->configure(inputCfg, outputCfgs);
+@@ -4201,7 +4266,7 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 		 * When using the converter allocate a fixed number of internal
+ 		 * buffers.
+ 		 */
+-		ret = video->allocateBuffers(kNumInternalBuffers,
++		ret = video->allocateBuffers(data->internalBuffers_,
+ 					     &data->conversionBuffers_);
+ 	} else {
+ 		/*
+diff --git a/src/libcamera/v4l2_videodevice.cpp b/src/libcamera/v4l2_videodevice.cpp
+index 25b61d0..aa37846 100644
+--- a/src/libcamera/v4l2_videodevice.cpp
++++ b/src/libcamera/v4l2_videodevice.cpp
+@@ -2009,6 +2009,24 @@ int V4L2VideoDevice::streamOn()
+ 	return 0;
+ }
+ 
++/**
++ * \brief Announce the duration of the frames
++ * \param[in] microseconds The duration, 0 when it is not known
++ *
++ * A memory to memory device may choose its clock from it.
++ *
++ * \return 0 on success or a negative error code otherwise
++ */
++int V4L2VideoDevice::setFrameDuration(int64_t microseconds)
++{
++	struct v4l2_streamparm parm = {};
++
++	parm.type = bufferType_;
++	parm.parm.output.timeperframe.numerator = microseconds;
++	parm.parm.output.timeperframe.denominator = microseconds ? 1000000 : 0;
++	return ioctl(VIDIOC_S_PARM, &parm);
++}
++
+ /**
+  * \brief Stop the video stream
+  *
+-- 
+2.43.0
+

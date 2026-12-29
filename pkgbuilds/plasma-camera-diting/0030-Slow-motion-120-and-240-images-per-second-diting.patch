@@ -1,0 +1,524 @@
+From 74d08695d4d5c3d135c46d9091770ab22c28d825 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 19:32:03 +0300
+Subject: [PATCH] Slow motion, 120 and 240 images per second (diting)
+
+With the fast mode of the main camera, 1080p, played 4 or 8 times slower,
+without sound. A button for the images per second next to the size.
+---
+ src/contents/ui/SettingsDialog.qml            |  2 +
+ .../ui/camera/CameraExtraControls.qml         | 24 ++++++++++++
+ src/contents/ui/camera/CameraPage.qml         | 23 +++++++++--
+ src/plasmacamera.cpp                          | 15 ++++++++
+ src/plasmacamera.h                            |  5 ++-
+ src/plasmacamera/moviewriter.cpp              | 21 +++++-----
+ src/plasmacamera/moviewriter.h                |  1 +
+ src/plasmacamera/settings.cpp                 |  2 +-
+ src/plasmacamera/settings.h                   |  5 ++-
+ src/plasmacamera/worker.cpp                   | 38 +++++++++++++++++--
+ src/plasmacamera/worker.h                     |  2 +
+ src/plasmacameramanager.cpp                   | 20 +++++++---
+ src/plasmacameramanager.h                     |  1 +
+ 13 files changed, 134 insertions(+), 25 deletions(-)
+
+diff --git a/src/contents/ui/SettingsDialog.qml b/src/contents/ui/SettingsDialog.qml
+index 410be9a..4410f63 100644
+--- a/src/contents/ui/SettingsDialog.qml
++++ b/src/contents/ui/SettingsDialog.qml
+@@ -238,6 +238,8 @@ Kirigami.MenuDialog {
+                         { name: "24 FPS", value: 24 },
+                         { name: "30 FPS", value: 30 },
+                         { name: "60 FPS", value: 60 },
++                        { name: i18n("120 FPS (slow motion, 4 times)"), value: 120 },
++                        { name: i18n("240 FPS (slow motion, 8 times)"), value: 240 },
+                     ]
+ 
+                     delegate: QQC2.RadioDelegate {
+diff --git a/src/contents/ui/camera/CameraExtraControls.qml b/src/contents/ui/camera/CameraExtraControls.qml
+index 2e3526e..309e2f7 100644
+--- a/src/contents/ui/camera/CameraExtraControls.qml
++++ b/src/contents/ui/camera/CameraExtraControls.qml
+@@ -27,6 +27,9 @@ Rectangle {
+     // HD, 4K or 8K
+     required property bool videoSizeShown
+     required property string videoSize
++    // Images per second: 30, 60, and 120 or 240 for the slow motion
++    required property bool frameRateShown
++    required property int frameRate
+     required property bool manualFocusActive
+     required property real manualFocusInitialPosition
+ 
+@@ -36,6 +39,7 @@ Rectangle {
+     signal manualFocusAutoRequested()
+     signal zoomRequested(zoom: real)
+     signal nextVideoSizeRequested()
++    signal nextFrameRateRequested()
+ 
+     // Large enough for a thumb
+     readonly property real buttonSize: Kirigami.Units.gridUnit * 3
+@@ -142,6 +146,26 @@ Rectangle {
+                 onClicked: root.nextVideoSizeRequested()
+             }
+ 
++            QQC2.ToolButton {
++                id: frameRateButton
++                Layout.preferredWidth: root.buttonSize
++                Layout.preferredHeight: root.buttonSize
++                visible: root.frameRateShown
++                text: root.frameRate
++                leftPadding: 0
++                rightPadding: 0
++                contentItem: QQC2.Label {
++                    text: frameRateButton.text
++                    // The slow motion is not to be left on by mistake
++                    color: root.frameRate >= 120 ? "orange" : "white"
++                    font.weight: Font.Bold
++                    horizontalAlignment: Text.AlignHCenter
++                    verticalAlignment: Text.AlignVCenter
++                }
++                Accessible.name: i18n("Images per second of the videos")
++                onClicked: root.nextFrameRateRequested()
++            }
++
+             QQC2.ToolButton {
+                 id: zoomButton
+                 Layout.preferredWidth: root.buttonSize
+diff --git a/src/contents/ui/camera/CameraPage.qml b/src/contents/ui/camera/CameraPage.qml
+index 994735c..dbc966d 100644
+--- a/src/contents/ui/camera/CameraPage.qml
++++ b/src/contents/ui/camera/CameraPage.qml
+@@ -31,6 +31,8 @@ Kirigami.Page {
+         Video
+     }
+ 
++    readonly property bool slowMotion: root.captureSession.videoRecordingFps >= 120 && root.captureSession.videoRecordingFps <= root.camera.maximumFrameRate
++
+     // The current mode of capturing the camera is going to do
+     property int captureMode: CameraPage.CaptureMode.Photo
+ 
+@@ -126,7 +128,11 @@ Kirigami.Page {
+             highResolution: root.captureMode === CameraPage.CaptureMode.Photo ? root.camera.highResolution : 0
+             normalResolution: root.camera.normalResolution
+             videoSizeShown: root.captureMode === CameraPage.CaptureMode.Video && root.camera.maximumVideoHeight > 1080 && !root.captureSession.isRecordingVideo && !root.captureSession.isSavingVideo
+-            videoSize: root.captureSession.videoResolution === PlasmaCameraManager.Resolution4320p && root.camera.maximumVideoHeight >= 4320 ? "8K"
++            readonly property int maximumRate: root.camera.maximumFrameRate
++            frameRateShown: root.captureMode === CameraPage.CaptureMode.Video && videoSize !== "8K" && !root.captureSession.isRecordingVideo && !root.captureSession.isSavingVideo
++            frameRate: root.captureSession.videoRecordingFps >= 120 && root.captureSession.videoRecordingFps <= maximumRate ? root.captureSession.videoRecordingFps
++                : root.captureSession.videoRecordingFps >= 60 ? 60 : 30
++            videoSize: frameRate >= 120 ? "HD" : root.captureSession.videoResolution === PlasmaCameraManager.Resolution4320p && root.camera.maximumVideoHeight >= 4320 ? "8K"
+                 : root.captureSession.videoResolution >= PlasmaCameraManager.Resolution2160p ? "4K" : "HD"
+             zoom: root.camera.zoom
+             maximumZoom: root.camera.maximumZoom
+@@ -139,8 +145,16 @@ Kirigami.Page {
+             onAudioEnabledChangeRequested: (enabled) => root.captureSession.audioRecordingEnabled = enabled;
+             onManualFocusPositionRequested: (position) => root.camera.manualFocus = position;
+             onManualFocusAutoRequested: root.camera.resetManualFocus();
+-            onNextVideoSizeRequested: root.captureSession.videoResolution = videoSize === "HD" ? PlasmaCameraManager.Resolution2160p
+-                : videoSize === "4K" && root.camera.maximumVideoHeight >= 4320 ? PlasmaCameraManager.Resolution4320p : PlasmaCameraManager.Resolution1080p
++            onNextVideoSizeRequested: {
++                const size = videoSize;
++                // The slow motion is in HD only
++                if (frameRate >= 120) {
++                    root.captureSession.videoRecordingFps = 30;
++                }
++                root.captureSession.videoResolution = size === "HD" ? PlasmaCameraManager.Resolution2160p
++                    : size === "4K" && root.camera.maximumVideoHeight >= 4320 ? PlasmaCameraManager.Resolution4320p : PlasmaCameraManager.Resolution1080p;
++            }
++            onNextFrameRateRequested: root.captureSession.videoRecordingFps = frameRate >= maximumRate ? 30 : frameRate * 2
+             onZoomRequested: (zoom) => root.camera.zoom = zoom;
+         }
+ 
+@@ -156,7 +170,8 @@ Kirigami.Page {
+ 
+             captureMode: root.captureMode
+             captureEnabled: captureAction.enabled
+-            switchCameraEnabled: switchCameraAction.enabled
++            // The other cameras cannot follow in slow motion
++            switchCameraEnabled: switchCameraAction.enabled && !(root.captureSession.isRecordingVideo && root.slowMotion)
+             timerButtonEnabled: !root.camera.busy
+ 
+             onCaptureButtonClicked: captureAction.triggered()
+diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
+index f36928a..2255c97 100644
+--- a/src/plasmacamera.cpp
++++ b/src/plasmacamera.cpp
+@@ -295,6 +295,11 @@ void PlasmaCamera::resetFocusPoint()
+     Q_EMIT focusPointChanged();
+ }
+ 
++int PlasmaCamera::maximumFrameRate() const
++{
++    return m_maximumFrameRate;
++}
++
+ int PlasmaCamera::maximumVideoHeight() const
+ {
+     return m_maximumVideoHeight;
+@@ -444,6 +449,10 @@ void PlasmaCamera::setRecorder(VideoRecorder *recorder)
+ void PlasmaCamera::setVideoHeight(int height, int rate)
+ {
+     m_videoMode = height > 0;
++    m_settings.setWholeSensor(m_videoMode && rate >= 120 && rate <= m_maximumFrameRate);
++    m_settings.setZoom(m_settings.zoom());
++    settleZoom();
++    Q_EMIT settingsChanged(m_settings);
+     m_cameraWorker->setVideoHeight(height, rate);
+ }
+ 
+@@ -833,6 +842,11 @@ bool PlasmaCamera::acquire()
+     // Load camera controls into settings
+     // m_camera->controls() is constant through the lifetime of m_camera, so we don't need to reload.
+     m_settings.load(m_camera->controls());
++    m_maximumFrameRate = 60;
++    if (const auto frame = m_camera->controls().find(&libcamera::controls::FrameDurationLimits); frame != m_camera->controls().end()) {
++        const int64_t shortest = frame->second.min().get<int64_t>();
++        m_maximumFrameRate = shortest * 240 <= 1000000 ? 240 : shortest * 120 <= 1000000 ? 120 : 60;
++    }
+     m_maximumVideoHeight = 1080;
+     if (const auto config = m_camera->generateConfiguration({libcamera::StreamRole::Viewfinder}); config && !config->empty()) {
+         for (const libcamera::Size &size : config->at(0).formats().sizes(libcamera::formats::NV12)) {
+@@ -861,6 +875,7 @@ bool PlasmaCamera::acquire()
+     }
+     const auto side = m_camera->properties().get(libcamera::properties::Location);
+     m_settings.setFlashAvailable(side && *side == libcamera::properties::CameraLocationBack && QFileInfo(Settings::lampFile()).isWritable());
++    Q_EMIT limitsChanged();
+     Q_EMIT settingsChanged(m_settings);
+     Q_EMIT focusPointChanged();
+ 
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index 2c38291..45de277 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -66,6 +66,7 @@ class PlasmaCamera : public QObject
+     Q_PROPERTY(bool focusPointAvailable READ focusPointAvailable NOTIFY settingsChanged)
+     Q_PROPERTY(bool focusPointSet READ focusPointSet NOTIFY focusPointChanged)
+     Q_PROPERTY(QPointF focusPoint READ focusPoint NOTIFY focusPointChanged)
++    Q_PROPERTY(int maximumFrameRate READ maximumFrameRate NOTIFY settingsChanged) // 60, or 240: slow motion
+     Q_PROPERTY(int maximumVideoHeight READ maximumVideoHeight NOTIFY settingsChanged) // 1080, 2160 (4K) or 4320 (8K)
+     Q_PROPERTY(int highResolution READ highResolution NOTIFY settingsChanged) // megapixels, 0 without
+     Q_PROPERTY(int normalResolution READ normalResolution NOTIFY settingsChanged)
+@@ -177,6 +178,7 @@ public:
+      */
+     bool focusPointAvailable() const;
+     int maximumVideoHeight() const;
++    int maximumFrameRate() const;
+     int highResolution() const;
+     int normalResolution() const;
+     float zoom() const;
+@@ -249,6 +251,7 @@ Q_SIGNALS:
+ 
+     void availableChanged(bool available);
+     void cameraDeviceChanged(const QString &cameraDevice);
++    void limitsChanged(); // another camera: maximumVideoHeight, maximumFrameRate
+     void cameraFormatChanged();
+     void busyChanged();
+     void photosInProgressChanged();
+@@ -366,7 +369,7 @@ private:
+     // Whether the camera output should be mirrored
+     bool m_mirrorOutput = false;
+ 
+-    int m_maximumVideoHeight = 1080;
++    int m_maximumVideoHeight = 1080, m_maximumFrameRate = 60;
+     bool m_videoMode = false;
+     int m_normalResolution = 0;
+     QElapsedTimer m_lateClock;
+diff --git a/src/plasmacamera/moviewriter.cpp b/src/plasmacamera/moviewriter.cpp
+index e483097..6d7f063 100644
+--- a/src/plasmacamera/moviewriter.cpp
++++ b/src/plasmacamera/moviewriter.cpp
+@@ -26,6 +26,7 @@ namespace
+ constexpr AVRational kVideoBase{1, 90000};
+ constexpr size_t kQueue = 8; // images: a quarter of a second
+ constexpr size_t kLargeQueue = 5; // of 50 MB: 8K
++constexpr size_t kFastQueue = 48; // slow motion, 1080p
+ constexpr int kRate = 48000, kChannels = 2;
+ 
+ int64_t monotonic()
+@@ -88,7 +89,7 @@ MovieWriter::MovieWriter(const Options &options, std::function<void(const std::s
+     : m_options(options)
+     , m_failed(std::move(failed))
+ {
+-    if (m_options.audio) {
++    if (m_options.audio && m_options.slow == 1) {
+         const AVCodec *codec = avcodec_find_encoder(AV_CODEC_ID_AAC);
+         m_audio = codec ? avcodec_alloc_context3(codec) : nullptr;
+         if (m_audio) {
+@@ -193,7 +194,7 @@ void MovieWriter::giveBack(AVFrame *frame)
+         const std::lock_guard lock(m_mutex);
+         m_spare.push_back(frame);
+         frame = nullptr;
+-        if (m_spare.size() > kQueue + 2) { // the oldest: of a size no longer used
++        if (m_spare.size() > (m_options.slow > 1 ? kFastQueue : kQueue) + 2) { // the oldest: of a size no longer used
+             frame = m_spare.front();
+             m_spare.erase(m_spare.begin());
+         }
+@@ -218,7 +219,7 @@ bool MovieWriter::add(const uint8_t *y, size_t stride, const uint8_t *uv, size_t
+         if (!dueLocked(time)) {
+             return true; // the camera is faster
+         }
+-        if (m_queue.size() >= (width > 4096 ? kLargeQueue : kQueue)) {
++        if (m_queue.size() >= (width > 4096 ? kLargeQueue : m_options.slow > 1 ? kFastQueue : kQueue)) {
+             m_dropped++;
+             return false;
+         }
+@@ -259,7 +260,7 @@ bool MovieWriter::add(const uint8_t *y, size_t stride, const uint8_t *uv, size_t
+     }
+     {
+         const std::lock_guard lock(m_mutex);
+-        frame->pts = av_rescale(time - m_first, kVideoBase.den, 1000000000);
++        frame->pts = av_rescale((time - m_first) * m_options.slow, kVideoBase.den, 1000000000);
+         m_queue.push_back({frame, raw || !fits ? State::Raw : State::Ready, raw});
+     }
+     m_changed.notify_all();
+@@ -268,13 +269,15 @@ bool MovieWriter::add(const uint8_t *y, size_t stride, const uint8_t *uv, size_t
+ 
+ bool MovieWriter::openVideo(int width, int height)
+ {
+-    const double rate = static_cast<double>(width) * height * m_options.fps * m_options.bitsPerPixel;
++    // The encoder counts in the time of the file. Noisy images, looked at for longer: a little more
++    const double slow = m_options.slow > 1 ? 1.5 / m_options.slow : 1;
++    const double rate = static_cast<double>(width) * height * m_options.fps * m_options.bitsPerPixel * slow;
+     for (const bool hevc : {true, false}) {
+         if (hevc && !m_options.hevc) {
+             continue;
+         }
+         m_soc = std::make_unique<V4l2Encoder>();
+-        if (!m_soc->open({hevc, width, height, m_options.fps, static_cast<int>(std::min(rate * (hevc ? 0.65 : 1), 1e8)), static_cast<int>(std::lround(m_options.fps))})) {
++        if (!m_soc->open({hevc, width, height, m_options.fps, static_cast<int>(std::min(rate * (hevc ? 0.65 : 1), 1e8)), static_cast<int>(std::lround(m_options.slow > 1 ? 60 : m_options.fps))})) {
+             fprintf(stderr, "Encoder of the SoC, %s %dx%d: %s\n", hevc ? "HEVC" : "H.264", width, height, m_soc->error().c_str());
+             m_soc.reset();
+             continue;
+@@ -295,7 +298,7 @@ bool MovieWriter::openVideo(int width, int height)
+             avcodec_parameters_copy(m_colours->par_in, m_format);
+             m_colours->time_base_in = kVideoBase;
+             /* Nor the right level, what a player has to be able to do: always the one of 4K at 30 images per second */
+-            const double load = static_cast<double>(width) * height * m_options.fps;
++            const double load = static_cast<double>(width) * height * m_options.fps / m_options.slow;
+             if (load > 2.68e8) {
+                 const bool larger = width > 4096;
+                 av_opt_set_int(m_colours->priv_data, "level", hevc ? (load > 1.07e9 ? 183 : larger ? 180 : 153) : (larger ? 60 : 52), 0);
+@@ -378,7 +381,7 @@ bool MovieWriter::start(const std::vector<uint8_t> &headers)
+         avcodec_parameters_copy(m_videoStream->codecpar, m_format);
+         m_videoStream->codecpar->codec_tag = m_format->codec_id == AV_CODEC_ID_HEVC ? MKTAG('h', 'v', 'c', '1') : 0;
+         m_videoStream->time_base = kVideoBase;
+-        m_videoStream->avg_frame_rate = av_d2q(m_options.fps, 1001000);
++        m_videoStream->avg_frame_rate = av_d2q(m_options.fps / m_options.slow, 1001000);
+         AVCodecParameters *par = m_videoStream->codecpar;
+         if (!headers.empty()) {
+             av_freep(&par->extradata);
+@@ -470,7 +473,7 @@ bool MovieWriter::writeVideo(AVPacket *packet)
+         packet->dts = packet->pts;
+     }
+     if (!packet->duration) {
+-        packet->duration = std::lround(static_cast<float>(kVideoBase.den) / m_options.fps);
++        packet->duration = std::lround(static_cast<float>(kVideoBase.den * m_options.slow) / m_options.fps);
+     }
+     const std::lock_guard lock(m_fileMutex);
+     return write(packet, m_videoStream);
+diff --git a/src/plasmacamera/moviewriter.h b/src/plasmacamera/moviewriter.h
+index 79d6455..64890a1 100644
+--- a/src/plasmacamera/moviewriter.h
++++ b/src/plasmacamera/moviewriter.h
+@@ -40,6 +40,7 @@ public:
+         bool audio = true;
+         int height = 0; // of the video, at most that of the whole images; 0: that
+         float fps = 30; // at most
++        int slow = 1; // slow motion: played that many times slower; no sound then
+         float bitsPerPixel = 0.15f; // H.264; less for HEVC
+         int rotation = 0; // clockwise, for the player
+         /* What is left to do to the chroma of an image added raw; w bytes per line of out */
+diff --git a/src/plasmacamera/settings.cpp b/src/plasmacamera/settings.cpp
+index cc48132..2ba9655 100644
+--- a/src/plasmacamera/settings.cpp
++++ b/src/plasmacamera/settings.cpp
+@@ -210,7 +210,7 @@ void Settings::setZoom(const float zoom)
+ 
+ bool Settings::settleZoom()
+ {
+-    const bool sensor = m_zoomLocked ? sensorZoom() : m_zoomAvailable && m_zoom >= kSensorZoom;
++    const bool sensor = m_zoomLocked ? sensorZoom() : m_zoomAvailable && !m_wholeSensor && m_zoom >= kSensorZoom;
+     const float digital = sensor ? m_zoom / kSensorZoom : m_zoom;
+     if (sensor == m_sensorZoom && digital == m_afZoom) {
+         return false;
+diff --git a/src/plasmacamera/settings.h b/src/plasmacamera/settings.h
+index 7ce1879..2e0db18 100644
+--- a/src/plasmacamera/settings.h
++++ b/src/plasmacamera/settings.h
+@@ -92,10 +92,12 @@ public:
+      */
+     static constexpr float kSensorZoom = 2;
+     float zoom() const { return m_zoom; }
+-    float maximumZoom() const { return m_zoomAvailable && !(m_zoomLocked && !m_sensorZoom) ? 10 : 5; }
++    float maximumZoom() const { return m_zoomAvailable && !m_wholeSensor && !(m_zoomLocked && !m_sensorZoom) ? 10 : 5; }
+     void setZoom(float zoom); // leaves the mode of the sensor at once under 2x
+     // In a video: the mode of the sensor stays, changing it stops the images for half a second
+     void lockZoom(bool locked) { m_zoomLocked = locked; }
++    // The fast modes of the sensor have no 2x zoom of their own
++    void setWholeSensor(bool whole) { m_wholeSensor = whole; }
+     bool settleZoom(); // enters it from 2x on; true when something changed
+     bool sensorZoom() const { return m_zoomAvailable && m_sensorZoom; }
+     float digitalZoom() const { return std::max(1.0f, sensorZoom() ? m_zoom / kSensorZoom : m_zoom); }
+@@ -239,6 +241,7 @@ private:
+     float m_zoom = 1;
+     bool m_sensorZoom = false;
+     bool m_zoomLocked = false;
++    bool m_wholeSensor = false;
+     float m_afZoom = 1; // digital zoom the default focus window is for
+     libcamera::Rectangle m_zoomCrop; // lower limit of ScalerCrop
+ 
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 06d22fa..93c3897 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -467,7 +467,9 @@ void Worker::setControls(libcamera::Request *request)
+     m_settings.set(request->controls());
+ 
+     // Videos of the software ISP: a steady rate, also in the dark
+-    if (m_videoHeight && !m_stillConfig && m_camera->controls().count(&libcamera::controls::FrameDurationLimits)) {
++    // and those in slow motion
++    if (m_videoHeight && !m_stillConfig && m_camera->controls().count(&libcamera::controls::FrameDurationLimits)
++        && (slowMotion() || getNativeFormats().contains(m_format))) {
+         const int64_t frame = 1000000 / std::max<int>(m_videoRate, 1);
+         const std::array<int64_t, 2> limits{frame, frame};
+         request->controls().set(libcamera::controls::FrameDurationLimits, limits);
+@@ -603,11 +605,23 @@ QRect Worker::viewPart(float zoom) const
+     return zoomRect(video, zoom).translated((m_size.width() - video.width()) / 4 * 2, (m_size.height() - video.height()) / 4 * 2);
+ }
+ 
++bool Worker::slowMotion() const
++{
++    if (m_videoRate < 120) {
++        return false;
++    }
++    const auto info = m_camera->controls().find(&libcamera::controls::FrameDurationLimits);
++    return info != m_camera->controls().end() && info->second.min().get<int64_t>() * m_videoRate <= 1000000;
++}
++
+ libcamera::Size Worker::videoSize() const
+ {
+     if (m_stillConfig || !m_videoHeight) {
+         return {};
+     }
++    if (slowMotion()) {
++        return {1920, 1080};
++    }
+     // 4K for 1080p as well: something is left to zoom into
+     const int height = std::max<int>(m_videoHeight, 2160);
+     libcamera::Size best;
+@@ -865,11 +879,19 @@ void Worker::processRequestDataAndEmit()
+         }
+         m_focusing = searching(request);
+         QVideoFrame frame;
+-        const bool shown = m_framesInFlight < kMaxFramesInFlight;
++        bool shown = m_framesInFlight < kMaxFramesInFlight;
++        if (slowMotion() && !m_stillConfig) {
++            // 240 images per second: this thread has no time to draw more of them than needed
++            const int64_t time = request->metadata().get(libcamera::controls::SensorTimestamp).value_or(0);
++            shown = shown && std::abs(time - m_shownTime) >= 30000000;
++            m_shownTime = shown ? time : m_shownTime;
++        }
+         if ((shown || recording(request)) && request->buffers().count(m_stream)) {
+             const Image *view = m_mappedBuffers[request->buffers().at(m_stream)].get();
+-            m_viewMean = Fusion::meanLuma(view->data(0).data(), m_converter.stride(), m_size.width(), m_size.height(), 32);
+-            followMovement(request, view);
++            if (shown) {
++                m_viewMean = Fusion::meanLuma(view->data(0).data(), m_converter.stride(), m_size.width(), m_size.height(), 32);
++                followMovement(request, view);
++            }
+             frame = nativeFrame(view, request, shown);
+         }
+         recycleRequest(request);
+@@ -1532,6 +1554,14 @@ bool Worker::configure()
+             streamConfig.pixelFormat = libcamera::formats::NV12;
+         }
+         streamConfig.size = m_videoSize;
++        if (slowMotion()) {
++            // Not the mode of the viewfinder, reduced, but the one of that size
++            libcamera::SensorConfiguration sensor;
++            sensor.bitDepth = 10;
++            sensor.outputSize = m_videoSize;
++            m_config->sensorConfig = sensor;
++            streamConfig.bufferCount = 12; // 50 ms
++        }
+     }
+ 
+     if (m_stillConfig && m_high) {
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index 1c638c2..b01c6b2 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -157,7 +157,9 @@ private:
+     QRect viewPart(float zoom) const; // of the images
+     void followZoom(int64_t time);
+     float m_zoom = 1; // of the image that is shown
++    int64_t m_shownTime = 0; // of the last image of the viewfinder in slow motion
+     int64_t m_zoomTime = 0;
++    bool slowMotion() const; // a fast mode of the sensor, that this camera has
+     libcamera::Size videoSize() const; // of the images for the video, null: as the viewfinder
+     std::atomic<int> m_videoHeight = 0, m_videoRate = 30;
+     libcamera::Size m_videoSize; // as configured
+diff --git a/src/plasmacameramanager.cpp b/src/plasmacameramanager.cpp
+index 242d701..34fb734 100644
+--- a/src/plasmacameramanager.cpp
++++ b/src/plasmacameramanager.cpp
+@@ -191,11 +191,18 @@ void PlasmaCameraManager::setVideoMode(bool enabled)
+     }
+ }
+ 
++int PlasmaCameraManager::slowMotion() const
++{
++    const int rate = m_videoRecordingFps >= 240 ? 240 : m_videoRecordingFps >= 120 ? 120 : 0;
++    return m_plasmaCamera && rate <= m_plasmaCamera->maximumFrameRate() ? rate : 0;
++}
++
+ void PlasmaCameraManager::updateVideoHeight()
+ {
+     if (m_plasmaCamera) {
+-        m_plasmaCamera->setVideoHeight(!m_videoMode ? 0 : m_videoResolution == Resolution4320p ? 4320 : m_videoResolution == Resolution2160p ? 2160 : m_videoResolution == Resolution1440p ? 1440 : 1080,
+-                                       m_videoRecordingFps >= 60 ? 60 : 30);
++        const int height = m_videoResolution == Resolution4320p ? 4320 : m_videoResolution == Resolution2160p ? 2160 : m_videoResolution == Resolution1440p ? 1440 : 1080;
++        const int slow = slowMotion();
++        m_plasmaCamera->setVideoHeight(!m_videoMode ? 0 : slow ? 1080 : height, slow ? slow : m_videoRecordingFps >= 60 ? 60 : 30);
+     }
+ }
+ 
+@@ -232,11 +239,13 @@ void PlasmaCameraManager::startRecordingVideo()
+     constexpr float quality[] = {0.05f, 0.09f, 0.16f, 0.25f, 0.4f}; // bits per pixel: 10 Mbit/s for 1080p at "normal"
+     MovieWriter::Options options;
+     options.path = folder.absoluteFilePath(name).toStdString();
+-    const bool full = m_videoResolution == Resolution4320p && m_plasmaCamera->maximumVideoHeight() >= 4320;
++    const int slow = slowMotion();
++    const bool full = !slow && m_videoResolution == Resolution4320p && m_plasmaCamera->maximumVideoHeight() >= 4320;
+     options.hevc = m_videoCodec == H265 || full; // hardly anything plays H.264 in 8K
+     options.audio = m_audioRecordingEnabled;
+-    options.height = heights[std::clamp<int>(m_videoResolution, 0, 6)];
+-    options.fps = m_videoRecordingFps >= 60 && !full ? 60 : 30; // the viewfinder of the hardware ISP has 60, the others less
++    options.height = slow ? 1080 : heights[std::clamp<int>(m_videoResolution, 0, 6)];
++    options.slow = slow ? slow / 30 : 1;
++    options.fps = slow ? slow : m_videoRecordingFps >= 60 && !full ? 60 : 30; // the viewfinder of the hardware ISP has 60, the others less
+     options.bitsPerPixel = quality[std::clamp<int>(m_quality, 0, 4)];
+     options.rotation = qRound(outputOrientationDegrees()) % 360;
+     options.clean = [](const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, uint8_t *out) {
+@@ -348,6 +357,7 @@ void PlasmaCameraManager::setPlasmaCamera(PlasmaCamera *plasmaCamera)
+         m_plasmaCamera = plasmaCamera;
+ 
+         if (m_plasmaCamera) {
++            connect(plasmaCamera, &PlasmaCamera::limitsChanged, this, &PlasmaCameraManager::updateVideoHeight);
+             connect(plasmaCamera, &PlasmaCamera::availableChanged, this, &PlasmaCameraManager::setReadyForCapture);
+             connect(plasmaCamera, &PlasmaCamera::settingsChanged, this, &PlasmaCameraManager::setSettings);
+             connect(plasmaCamera, &PlasmaCamera::viewFinderFrame, this, &PlasmaCameraManager::processViewfinderFrame);
+diff --git a/src/plasmacameramanager.h b/src/plasmacameramanager.h
+index 66ff0c8..0679123 100644
+--- a/src/plasmacameramanager.h
++++ b/src/plasmacameramanager.h
+@@ -281,6 +281,7 @@ private:
+     QVideoSink *m_videoSink = nullptr;
+     VideoRecorder *m_recorder;
+     bool m_videoMode = false;
++    int slowMotion() const; // images per second: 120, 240, or 0
+     void updateVideoHeight(); // of the images of the camera
+     QAudioInput *m_audioInput = nullptr;
+     float m_videoRecordingFps = 24.0f;
+-- 
+2.43.0
+

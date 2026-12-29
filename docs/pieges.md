@@ -42,6 +42,11 @@ Retour au [README principal](../README.md).
     précédent, et la photo passait de 50 à 33 ms à la 4e image. libcamera `0031` ;
   - principale (S5KHP1, BPS) : VBLANK et exposition envoyés ensemble, l'exposition était bornée à l'ancienne
     limite (2584 lignes au lieu de 5190) et l'aperçu restait sombre. libcamera `0032`.
+- **Aperçu de la caméra en retard** : l'ISP n'y est pour rien (BPS et IPE tiennent 60 et 30 i/s sans image perdue). La
+  conversion en RVB de plasma-camera prenait 71 % d'un cœur, sur un petit cœur en profil `low-power`, et les images en
+  retard étaient toutes affichées. Patch 0008 : conversion vectorisée hors des petits cœurs (18 % à 60 i/s), seule la
+  dernière image est affichée. Ne pas passer le NV12 directement à Qt (6.12) : son shader inverse les coefficients
+  rouge et bleu du BT.601 pleine plage.
 - **Vibreur** : aucun pilote mainline pour le bloc haptique haute tension du PM8350B ; le patch noyau `0904` ajoute un pilote minimal (vibration constante, ff-memless, séquence du pilote `qcom-hv-haptics`, Vmax 2000 mV) et le nœud DT. Plasma Mobile vibre par feedbackd (`org.sigxcpu.Feedback.Haptic`) ; diting-device en dépend et installe la règle udev `90-diting-vibreur.rules` (`FEEDBACKD_TYPE=vibra`). Test : `diting-vibrate 300 100` ou `fbcli -e phone-incoming-call`. Pour tester sans recompiler le paquet : `extra/pm8350b-haptics/`.
 - **PolicyKit** : sans règle, appels et USSD sont refusés à plasma-dialer ; diting-device installe `50-diting-modemmanager.rules` (groupe wheel).
 - **Waydroid : « espace insuffisant » dans le Play Store**, stockage partagé jamais monté : le manifeste du vendor déclare le HAL OMX sans service, `mediaserver` l'attend sans fin. Correction par un overlay Waydroid, voir [waydroid-stockage-mediaserver.md](waydroid-stockage-mediaserver.md).
@@ -49,3 +54,45 @@ Retour au [README principal](../README.md).
   GCC 16.
 - Après un échec de `makepkg`, relancez avec **`-C`** : les fichiers créés par les patches restent
   sinon dans `src/`.
+
+## Commandes de plasma-camera qui semblent ne pas répondre
+
+Ce n'était pas le rendu : 5 ms par image sur le GPU à sa fréquence minimale
+(`QSG_RENDER_TIMING=1`), sur un écran virtuel. Les causes trouvées :
+
+- la molette d'exposition envoyait sa valeur au premier contact, et partait
+  de -2 : remplacée par un curseur qui part de la valeur de la caméra ;
+- un changement d'exposition passait pour un changement de scène et lançait
+  une recherche de mise au point ;
+- la protection des hautes lumières annulait une correction négative ;
+- une fenêtre de mise au point identique ne relance pas de recherche : l'appli
+  la change d'un rien quand on retouche le même point ;
+- le bouton de zoom disparaissait pendant le calcul d'une photo : la demande
+  est maintenant gardée et appliquée après.
+
+## plasma-camera : revue du code (version 19, libcamera 50)
+
+- Ne rien faire de long dans le fil de l'interface : rotation, JPEG de 12 Mpx et vignette le bloquaient environ une
+  demi-seconde, et les images de l'aperçu (12 Mo chacune) s'accumulaient pendant ce temps.
+- L'orientation et la date se prennent au déclenchement : la photo n'arrive que 2 à 3 s plus tard.
+- Les réglages changés pendant une photo attendent sa fin (`m_heldSettings`).
+- Une photo attend la fin d'une recherche de mise au point (`AfState`), 1,5 s au plus : elle recommence sans cesse
+  tant que le téléphone bouge.
+- `Settings::load` repart de zéro : les commandes d'une caméra restaient proposées pour la suivante.
+
+## Deux flux du BPS en même temps
+
+- Chaque flux a son propre contexte V4L2, donc sa session dans le firmware : les paramètres doivent être envoyés aux deux.
+- Les boucles d'exposition et de mise au point ne suivent que le premier flux, sinon elles bougent pendant la rafale
+  (et la mesure de netteté change avec la taille de l'image).
+- Ne pas laisser le second flux avec une seule demande en attente : la caméra saute alors une image sur deux.
+
+## Photo et zoom lents : le démarrage du capteur
+
+- 0,85 s entre le démarrage du flux et la première image du HP1, dont 0,6 s à écrire la table « init » par I2C. Le patch
+  noyau `0946` ne l'écrit qu'à la mise sous tension (le capteur reste alimenté 1 s après l'arrêt). Les tables 12 Mpx
+  chargent aussi 12 Ko de code (≈ 0,3 s), gardés de la même façon ; même chose pour la frontale (`0947`). Se mesure dans le
+  journal de plasma-camera (« Photo image N at … ms »).
+- L'aperçu du HP1 reste sur le mode 1080p à 60 i/s : le mode 12 Mpx s'arrête à 30 i/s, avec 30 ms de retard en plus.
+  Réglage « Viewfinder » de l'appli pour avoir le cadre exact et la photo sans redémarrage.
+- Module compilé à part : `make KERNELRELEASE=7.4.0-diting …`, sinon le vermagic finit par `-dirty` et il est refusé.

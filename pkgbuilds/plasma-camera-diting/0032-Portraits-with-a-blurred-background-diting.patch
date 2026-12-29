@@ -1,0 +1,844 @@
+From 070349c7050d80e6a4367446d90c38594626f9cc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 21:24:08 +0300
+Subject: [PATCH] Portraits with a blurred background (diting)
+
+RobustVideoMatting finds the people, with OpenCV, and the rest is blurred by a
+disc in linear light. The ordinary photo is kept next to the portrait.
+---
+ src/CMakeLists.txt                            |   8 +-
+ src/camerasettings.kcfg                       |   5 +
+ src/contents/ui/camera/CameraControls.qml     |  15 +-
+ .../ui/camera/CameraExtraControls.qml         |  31 ++
+ src/contents/ui/camera/CameraPage.qml         |  15 +-
+ src/contents/ui/camera/CaptureButton.qml      |   2 +-
+ src/contents/ui/camera/CaptureController.qml  |   6 +-
+ src/plasmacamera.cpp                          |   5 +
+ src/plasmacamera.h                            |   1 +
+ src/plasmacamera/portrait.cpp                 | 272 ++++++++++++++++++
+ src/plasmacamera/portrait.h                   |  30 ++
+ src/plasmacamera/worker.cpp                   |   2 +-
+ src/plasmacamera/worker.h                     |   4 +
+ src/plasmacameramanager.cpp                   |  86 ++++--
+ src/plasmacameramanager.h                     |  10 +
+ 15 files changed, 461 insertions(+), 31 deletions(-)
+ create mode 100644 src/plasmacamera/portrait.cpp
+ create mode 100644 src/plasmacamera/portrait.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 8ec5e51..a80246c 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -21,6 +21,7 @@ set(plasma-camera_SRCS
+     plasmacamera/image.cpp
+     plasmacamera/opticalstabilizer.cpp
+     plasmacamera/path.cpp
++    plasmacamera/portrait.cpp
+     plasmacamera/sensorhub.cpp
+     plasmacamera/settings.cpp
+     plasmacamera/stabilizer.cpp
+@@ -31,7 +32,11 @@ set(plasma-camera_SRCS
+ find_package(Qt6 REQUIRED COMPONENTS Multimedia)
+ 
+ # loops on 12 MP images
+-set_source_files_properties(plasmacamera/fringes.cpp plasmacamera/fusion.cpp plasmacamera/converter.cpp plasmacamera/stabilizer.cpp plasmacamera/moviewriter.cpp videorecorder.cpp PROPERTIES COMPILE_OPTIONS -O3)
++set_source_files_properties(plasmacamera/fringes.cpp plasmacamera/fusion.cpp plasmacamera/converter.cpp plasmacamera/stabilizer.cpp plasmacamera/moviewriter.cpp plasmacamera/portrait.cpp videorecorder.cpp PROPERTIES COMPILE_OPTIONS -O3)
++
++# only for the portraits
++find_package(OpenCV REQUIRED COMPONENTS core imgproc dnn)
++set_source_files_properties(plasmacamera/portrait.cpp PROPERTIES INCLUDE_DIRECTORIES "${OpenCV_INCLUDE_DIRS}")
+ 
+ add_executable(plasma-camera ${plasma-camera_SRCS})
+ target_compile_options(plasma-camera PUBLIC -fexceptions)
+@@ -47,6 +52,7 @@ target_link_libraries(
+         KF6::I18n
+         KF6::ConfigGui
+         LibExiv2::LibExiv2
++        ${OpenCV_LIBS}
+ )
+ 
+ find_package(PkgConfig)
+diff --git a/src/camerasettings.kcfg b/src/camerasettings.kcfg
+index 2751295..a84a430 100644
+--- a/src/camerasettings.kcfg
++++ b/src/camerasettings.kcfg
+@@ -40,6 +40,11 @@
+         <entry key="highResolution" type="bool">
+             <default>false</default> <!-- photos of the largest size of the sensor -->
+         </entry>
++        <entry key="portraitBlur" type="int">
++            <default>50</default> <!-- portraits: blur of the background, 0 to 100 -->
++            <min>0</min>
++            <max>100</max>
++        </entry>
+         <entry key="rawPhotos" type="bool">
+             <default>false</default> <!-- photos: what the sensor gives as well, in a DNG file -->
+         </entry>
+diff --git a/src/contents/ui/camera/CameraControls.qml b/src/contents/ui/camera/CameraControls.qml
+index 538751f..de5ce80 100644
+--- a/src/contents/ui/camera/CameraControls.qml
++++ b/src/contents/ui/camera/CameraControls.qml
+@@ -19,6 +19,7 @@ Rectangle {
+     required property CaptureController captureController
+ 
+     required property int captureMode
++    required property bool portraitAvailable
+     required property bool captureEnabled
+     required property bool switchCameraEnabled
+     required property bool timerButtonEnabled
+@@ -164,22 +165,32 @@ Rectangle {
+             Layout.alignment: Qt.AlignHCenter
+             Layout.fillWidth: true
+             Layout.margins: Kirigami.Units.largeSpacing * 3
+-            Layout.maximumWidth: Kirigami.Units.gridUnit * 10
++            Layout.maximumWidth: Kirigami.Units.gridUnit * (root.portraitAvailable ? 16 : 10)
+             consistentWidth: true
+ 
+             Kirigami.Theme.inherit: false
+             Kirigami.Theme.colorSet: Kirigami.Theme.Complementary
+ 
+-            actions: [
++            actions: root.portraitAvailable ? [photoAction, videoAction, portraitAction] : [photoAction, videoAction]
++
++            readonly property list<Kirigami.Action> all: [
+                 Kirigami.Action {
++                    id: photoAction
+                     text: i18n("Photo")
+                     icon.name: "camera-photo-symbolic"
+                     onTriggered: root.switchCaptureModeRequested(CameraPage.CaptureMode.Photo)
+                 },
+                 Kirigami.Action {
++                    id: videoAction
+                     text: i18n("Video")
+                     icon.name: "emblem-videos-symbolic"
+                     onTriggered: root.switchCaptureModeRequested(CameraPage.CaptureMode.Video)
++                },
++                Kirigami.Action {
++                    id: portraitAction
++                    text: i18n("Portrait")
++                    icon.name: "user-symbolic"
++                    onTriggered: root.switchCaptureModeRequested(CameraPage.CaptureMode.Portrait)
+                 }
+             ]
+         }
+diff --git a/src/contents/ui/camera/CameraExtraControls.qml b/src/contents/ui/camera/CameraExtraControls.qml
+index 9b03fa6..734741b 100644
+--- a/src/contents/ui/camera/CameraExtraControls.qml
++++ b/src/contents/ui/camera/CameraExtraControls.qml
+@@ -15,6 +15,7 @@ Rectangle {
+ 
+     required property PlasmaCamera camera
+     required property bool photo // or a video
++    required property bool portrait // a photo with a blurred background
+     required property bool audioRecordingEnabled
+     required property bool audioRecordingEnabledShown
+     required property bool exposureValueEnabled
+@@ -260,6 +261,36 @@ Rectangle {
+             Layout.fillWidth: true
+         }
+ 
++        RowLayout {
++            visible: root.portrait
++            Layout.fillWidth: true
++            Layout.leftMargin: Kirigami.Units.largeSpacing
++            Layout.rightMargin: Kirigami.Units.largeSpacing
++            spacing: Kirigami.Units.largeSpacing
++
++            QQC2.Label {
++                text: i18n("Blur")
++                color: "white"
++                font.weight: Font.Bold
++            }
++            QQC2.Slider {
++                Layout.fillWidth: true
++                Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
++                from: 10
++                to: 100
++                stepSize: 5
++                snapMode: QQC2.Slider.SnapAlways
++                value: CameraSettings.portraitBlur
++                onMoved: CameraSettings.portraitBlur = value
++                Accessible.name: i18n("Blur of the background")
++            }
++            QQC2.Label {
++                text: CameraSettings.portraitBlur
++                color: "white"
++                Layout.preferredWidth: Kirigami.Units.gridUnit * 2
++            }
++        }
++
+         ProSelectStrip {
+             id: proSelectStrip
+             shown: false // Set by proButton
+diff --git a/src/contents/ui/camera/CameraPage.qml b/src/contents/ui/camera/CameraPage.qml
+index c512bbe..15ec14e 100644
+--- a/src/contents/ui/camera/CameraPage.qml
++++ b/src/contents/ui/camera/CameraPage.qml
+@@ -28,7 +28,8 @@ Kirigami.Page {
+ 
+     enum CaptureMode {
+         Photo,
+-        Video
++        Video,
++        Portrait // a photo
+     }
+ 
+     readonly property bool slowMotion: root.captureSession.videoRecordingFps >= 120 && root.captureSession.videoRecordingFps <= root.camera.maximumFrameRate
+@@ -40,6 +41,8 @@ Kirigami.Page {
+         id: captureSession
+         plasmaCamera: root.camera
+         videoMode: root.captureMode === CameraPage.CaptureMode.Video
++        portrait: root.captureMode === CameraPage.CaptureMode.Portrait
++        onNobodyFound: showPassiveNotification(i18n("Nobody was found: ordinary photo"))
+         videoSink: viewfinder.videoSink
+ 
+         onErrorOccurred: {
+@@ -67,14 +70,14 @@ Kirigami.Page {
+             text: i18n("Switch mode")
+             icon.color: "transparent"
+             icon.name: {
+-                if (root.captureMode === CameraPage.CaptureMode.Photo)
++                if (root.captureMode !== CameraPage.CaptureMode.Video)
+                     return "emblem-videos-symbolic";
+                 else if (root.captureMode === CameraPage.CaptureMode.Video)
+                     return "camera-photo-symbolic";
+             }
+             enabled: true
+             onTriggered: {
+-                if (root.captureMode === CameraPage.CaptureMode.Photo)
++                if (root.captureMode !== CameraPage.CaptureMode.Video)
+                     root.captureMode = CameraPage.CaptureMode.Video;
+                 else
+                     root.captureMode = CameraPage.CaptureMode.Photo;
+@@ -122,7 +125,8 @@ Kirigami.Page {
+             anchors.right: parent.right
+ 
+             camera: root.camera
+-            photo: root.captureMode === CameraPage.CaptureMode.Photo
++            photo: root.captureMode !== CameraPage.CaptureMode.Video
++            portrait: root.captureMode === CameraPage.CaptureMode.Portrait
+             audioRecordingEnabled: root.captureSession.audioRecordingEnabled
+             audioRecordingEnabledShown: root.captureMode === CameraPage.CaptureMode.Video && !root.captureSession.isRecordingVideo && !root.captureSession.isSavingVideo
+             exposureValueEnabled: root.camera.exposureValueAvailable
+@@ -138,7 +142,7 @@ Kirigami.Page {
+                 : root.captureSession.videoResolution >= PlasmaCameraManager.Resolution2160p ? "4K" : "HD"
+             zoom: root.camera.zoom
+             maximumZoom: root.camera.maximumZoom
+-            flashEnabled: root.camera.flashAvailable && root.captureMode === CameraPage.CaptureMode.Photo
++            flashEnabled: root.camera.flashAvailable && root.captureMode !== CameraPage.CaptureMode.Video
+ 
+             onExposureValueRequested: (value) => root.camera.exposureValue = value;
+             onAudioEnabledChangeRequested: (enabled) => root.captureSession.audioRecordingEnabled = enabled;
+@@ -166,6 +170,7 @@ Kirigami.Page {
+             captureController: root.captureController
+ 
+             captureMode: root.captureMode
++            portraitAvailable: root.captureSession.portraitAvailable
+             captureEnabled: captureAction.enabled
+             // The other cameras cannot follow in slow motion
+             switchCameraEnabled: switchCameraAction.enabled && !(root.captureSession.isRecordingVideo && root.slowMotion)
+diff --git a/src/contents/ui/camera/CaptureButton.qml b/src/contents/ui/camera/CaptureButton.qml
+index 61f0291..0ab0dcf 100644
+--- a/src/contents/ui/camera/CaptureButton.qml
++++ b/src/contents/ui/camera/CaptureButton.qml
+@@ -40,7 +40,7 @@ QQC2.ToolButton {
+         }
+ 
+         color: {
+-            if (root.captureMode === CameraPage.CaptureMode.Photo) {
++            if (root.captureMode !== CameraPage.CaptureMode.Video) {
+                 return Kirigami.ColorUtils.linearInterpolation(Kirigami.Theme.hoverColor, "transparent", 0.6);
+             }
+             return Kirigami.Theme.negativeTextColor;
+diff --git a/src/contents/ui/camera/CaptureController.qml b/src/contents/ui/camera/CaptureController.qml
+index 79509ce..a640c2a 100644
+--- a/src/contents/ui/camera/CaptureController.qml
++++ b/src/contents/ui/camera/CaptureController.qml
+@@ -36,7 +36,7 @@ QtObject {
+     readonly property string intendedText: {
+         if (captureTimerRunning)
+             return i18n("Cancel self-timer");
+-        else if (root.captureMode === CameraPage.CaptureMode.Photo)
++        else if (root.captureMode !== CameraPage.CaptureMode.Video)
+             return i18n("Capture photo");
+         else if (root.isRecording)
+             return i18n("Stop recording video");
+@@ -48,7 +48,7 @@ QtObject {
+     readonly property string intendedIcon: {
+         if (captureTimerRunning)
+             return "dialog-error-symbolic";
+-        else if (root.captureMode === CameraPage.CaptureMode.Photo)
++        else if (root.captureMode !== CameraPage.CaptureMode.Video)
+             return "camera-photo-symbolic";
+         else if (root.isRecording)
+             return "media-playback-stop";
+@@ -86,7 +86,7 @@ QtObject {
+         repeat: false
+ 
+         onTriggered: {
+-            if (root.captureMode === CameraPage.CaptureMode.Photo) {
++            if (root.captureMode !== CameraPage.CaptureMode.Video) {
+                 if (root.captureSession.readyForCapture) {
+                     root.captureSession.captureImageToFile("");
+                     console.log("Took a photo");
+diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
+index c5752ac..021f20e 100644
+--- a/src/plasmacamera.cpp
++++ b/src/plasmacamera.cpp
+@@ -495,6 +495,11 @@ void PlasmaCamera::setVideoHeight(int height, int rate)
+     m_cameraWorker->setVideoHeight(height, rate);
+ }
+ 
++void PlasmaCamera::setPortrait(bool portrait)
++{
++    m_cameraWorker->setPortrait(portrait);
++}
++
+ bool PlasmaCamera::mirrorOutput() const
+ {
+     return m_mirrorOutput;
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index 871226a..0ec2bd9 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -269,6 +269,7 @@ public:
+ 
+     void setRecorder(VideoRecorder *recorder); // see Worker
+     void setVideoHeight(int height, int rate);
++    void setPortrait(bool portrait);
+     void lockZoom(bool locked); // see Settings
+ 
+ Q_SIGNALS:
+diff --git a/src/plasmacamera/portrait.cpp b/src/plasmacamera/portrait.cpp
+new file mode 100644
+index 0000000..8357fab
+--- /dev/null
++++ b/src/plasmacamera/portrait.cpp
+@@ -0,0 +1,272 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "portrait.h"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <vector>
++
++#include <opencv2/dnn.hpp>
++#include <opencv2/imgproc.hpp>
++
++namespace
++{
++
++constexpr int kModelLongest = 1024; // of the image given to the network
++constexpr float kInside = 384; // and of the one it looks at as a whole; larger, holes in the clothes
++constexpr float kLeastShare = 0.015f; // under that: nobody
++constexpr float kLeastSure = 0.65f; // nor when most of the mask is neither one nor the other
++
++/* Blur at full strength, as a share of the longest side */
++constexpr float kLargestRadius = 0.045f;
++constexpr int kRenderLongest = 1024;
++
++int elapsed(std::chrono::steady_clock::time_point since)
++{
++    return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - since).count());
++}
++
++const std::array<float, 256> &linearTable()
++{
++    static const std::array<float, 256> table = [] {
++        std::array<float, 256> t{};
++        for (int i = 0; i < 256; i++) {
++            const float v = static_cast<float>(i) / 255;
++            t[i] = v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
++        }
++        return t;
++    }();
++    return table;
++}
++
++/* Of the square root of the light, for the shadows; in 0-255 */
++constexpr int kGammaSize = 4096;
++const std::array<float, kGammaSize + 1> &gammaTable()
++{
++    static const std::array<float, kGammaSize + 1> table = [] {
++        std::array<float, kGammaSize + 1> t{};
++        for (int i = 0; i <= kGammaSize; i++) {
++            const float r = static_cast<float>(i) / kGammaSize, v = r * r;
++            t[i] = 255 * (v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1 / 2.4f) - 0.055f);
++        }
++        return t;
++    }();
++    return table;
++}
++
++cv::Mat disc(float radius)
++{
++    const int r = static_cast<int>(std::ceil(radius));
++    cv::Mat kernel(2 * r + 1, 2 * r + 1, CV_32F);
++    for (int j = -r; j <= r; j++) {
++        for (int i = -r; i <= r; i++) {
++            kernel.at<float>(j + r, i + r) = std::clamp(radius + 0.5f - std::hypot(static_cast<float>(i), static_cast<float>(j)), 0.0f, 1.0f);
++        }
++    }
++    return kernel / cv::sum(kernel)[0];
++}
++
++/*
++ * The mask of the network follows the outlines of the small image: a local
++ * linear function of the brightness, that is then applied to the large one
++ * (guided filter).
++ */
++void refine(const cv::Mat &luma, const cv::Mat &alpha, cv::Mat &a, cv::Mat &b)
++{
++    const cv::Size box(9, 9);
++    cv::Mat meanI, meanP, meanIP, meanII;
++    cv::blur(luma, meanI, box);
++    cv::blur(alpha, meanP, box);
++    cv::blur(luma.mul(alpha), meanIP, box);
++    cv::blur(luma.mul(luma), meanII, box);
++    const cv::Mat variance = meanII - meanI.mul(meanI);
++    a = (meanIP - meanI.mul(meanP)) / (variance + 1e-3);
++    b = meanP - a.mul(meanI);
++    cv::blur(a, a, cv::Size(5, 5));
++    cv::blur(b, b, cv::Size(5, 5));
++}
++
++}
++
++/* alpha: 32-bit floats; foreground: colours of the people, B G R, 0-1, not linear. Both of any size */
++void renderPortrait(cv::Mat &image, const cv::Mat &alpha, const cv::Mat &foreground, float strength)
++{
++    const int longest = std::max(image.cols, image.rows);
++    const float scale = std::min(1.0f, static_cast<float>(kRenderLongest) / static_cast<float>(longest));
++    const cv::Size small(std::max(1, cvRound(image.cols * scale)), std::max(1, cvRound(image.rows * scale)));
++    cv::Mat reduced, mask, people;
++    cv::resize(image, reduced, small, 0, 0, cv::INTER_AREA);
++    cv::cvtColor(reduced, reduced, cv::COLOR_BGRA2BGR);
++    cv::resize(alpha, mask, small, 0, 0, cv::INTER_LINEAR);
++    cv::resize(foreground, people, small, 0, 0, cv::INTER_LINEAR);
++
++    // Background alone, in linear light: the outlines of the people must not
++    // spread in it. The brightest points weigh more: they are clipped in the photo
++    const auto &linear = linearTable();
++    cv::Mat light(small, CV_32FC3), weight(small, CV_32F);
++    for (int j = 0; j < small.height; j++) {
++        const auto *in = reduced.ptr<cv::Vec3b>(j);
++        const auto *m = mask.ptr<float>(j);
++        auto *out = light.ptr<cv::Vec3f>(j);
++        auto *w = weight.ptr<float>(j);
++        for (int i = 0; i < small.width; i++) {
++            const cv::Vec3f c(linear[in[i][0]], linear[in[i][1]], linear[in[i][2]]);
++            const float away = std::clamp(1 - 1.1f * m[i], 0.0f, 1.0f);
++            const float brightest = std::max({c[0], c[1], c[2]});
++            w[i] = away * away * (1 + 6 * std::max(brightest - 0.75f, 0.0f)) + 1e-5f;
++            out[i] = c * w[i];
++        }
++    }
++    const float radius = std::max(kLargestRadius * strength * static_cast<float>(std::max(small.width, small.height)), 1.0f);
++    const cv::Mat kernel = disc(radius);
++    cv::Mat blurred, sum;
++    cv::filter2D(light, blurred, -1, kernel, cv::Point(-1, -1), 0, cv::BORDER_REFLECT);
++    cv::filter2D(weight, sum, -1, kernel, cv::Point(-1, -1), 0, cv::BORDER_REFLECT);
++    for (int j = 0; j < small.height; j++) {
++        auto *c = blurred.ptr<cv::Vec3f>(j);
++        const auto *w = sum.ptr<float>(j);
++        for (int i = 0; i < small.width; i++) {
++            c[i] /= std::max(w[i], 1e-6f);
++            for (int k = 0; k < 3; k++) {
++                c[i][k] = std::max(c[i][k], 0.0f);
++            }
++        }
++    }
++
++    cv::Mat luma, a, b, residual;
++    cv::cvtColor(reduced, luma, cv::COLOR_BGR2GRAY);
++    luma.convertTo(luma, CV_32F, 1.0 / 255);
++    refine(luma, mask, a, b);
++    // What the background left in the colours of the outlines
++    reduced.convertTo(residual, CV_32FC3, 1.0 / 255);
++    residual = (people - residual) * 255;
++
++    // Each line of the large image from those of the small ones
++    const auto &gamma = gammaTable();
++    const float stepX = static_cast<float>(small.width) / static_cast<float>(image.cols), stepY = static_cast<float>(small.height) / static_cast<float>(image.rows);
++    cv::parallel_for_(cv::Range(0, image.rows), [&](const cv::Range &range) {
++        std::vector<float> line(static_cast<size_t>(small.width) * 9);
++        for (int j = range.start; j < range.end; j++) {
++            const float y = std::clamp((static_cast<float>(j) + 0.5f) * stepY - 0.5f, 0.0f, static_cast<float>(small.height - 1));
++            const int y0 = static_cast<int>(y), y1 = std::min(y0 + 1, small.height - 1);
++            const float v = y - static_cast<float>(y0), u = 1 - v;
++            for (int i = 0; i < small.width; i++) {
++                float *l = &line[static_cast<size_t>(i) * 9];
++                for (int k = 0; k < 3; k++) {
++                    l[k] = u * blurred.at<cv::Vec3f>(y0, i)[k] + v * blurred.at<cv::Vec3f>(y1, i)[k];
++                    l[3 + k] = u * residual.at<cv::Vec3f>(y0, i)[k] + v * residual.at<cv::Vec3f>(y1, i)[k];
++                }
++                l[6] = u * a.at<float>(y0, i) + v * a.at<float>(y1, i);
++                l[7] = u * b.at<float>(y0, i) + v * b.at<float>(y1, i);
++                l[8] = u * mask.at<float>(y0, i) + v * mask.at<float>(y1, i);
++            }
++            uint32_t noise = static_cast<uint32_t>(j) * 2654435761U + 12345;
++            uint8_t *pixel = image.ptr<uint8_t>(j);
++            for (int i = 0; i < image.cols; i++, pixel += 4) {
++                const float x = std::clamp((static_cast<float>(i) + 0.5f) * stepX - 0.5f, 0.0f, static_cast<float>(small.width - 1));
++                const int x0 = static_cast<int>(x), x1 = std::min(x0 + 1, small.width - 1);
++                const float t = x - static_cast<float>(x0), s = 1 - t;
++                const float *l0 = &line[static_cast<size_t>(x0) * 9], *l1 = &line[static_cast<size_t>(x1) * 9];
++                const auto at = [&](int k) {
++                    return s * l0[k] + t * l1[k];
++                };
++                const float m = at(8);
++                float whole = m;
++                if (m > 0.02f && m < 0.98f) {
++                    const float brightness = (0.114f * pixel[0] + 0.587f * pixel[1] + 0.299f * pixel[2]) / 255;
++                    // Not far from the network: another object may have the brightness of the person
++                    whole = std::clamp(at(6) * brightness + at(7), m - 0.35f, m + 0.35f);
++                }
++                whole = std::clamp((whole - 0.03f) / 0.94f, 0.0f, 1.0f);
++                if (whole >= 1) {
++                    continue;
++                }
++                // Against the steps of a smooth background: noise of one level
++                noise = noise * 1664525 + 1013904223;
++                const float dither = static_cast<float>(noise >> 16) / 65536;
++                for (int k = 0; k < 3; k++) {
++                    float c = at(k);
++                    if (whole > 0) {
++                        const float person = std::clamp(static_cast<float>(pixel[k]) + at(3 + k), 0.0f, 255.0f);
++                        c = whole * linear[static_cast<int>(person)] + (1 - whole) * c;
++                    }
++                    const float r = std::sqrt(std::min(c, 1.0f)) * kGammaSize;
++                    pixel[k] = static_cast<uint8_t>(std::min(gamma[static_cast<int>(r)] + dither, 255.0f));
++                }
++            }
++        }
++    });
++}
++
++bool Portrait::blur(uint8_t *pixels, size_t stride, int width, int height, float strength, const std::string &model, Stats &stats, std::string &error)
++{
++    stats = {};
++    try {
++        const auto start = std::chrono::steady_clock::now();
++        cv::Mat image(height, width, CV_8UC4, pixels, stride);
++
++        // Multiples of 32 for the network
++        const float scale = std::min(1.0f, static_cast<float>(kModelLongest) / static_cast<float>(std::max(width, height)));
++        const cv::Size size(std::max(1, cvRound(static_cast<float>(width) * scale / 32)) * 32, std::max(1, cvRound(static_cast<float>(height) * scale / 32)) * 32);
++        cv::Mat reduced;
++        cv::resize(image, reduced, size, 0, 0, cv::INTER_AREA);
++        cv::cvtColor(reduced, reduced, cv::COLOR_BGRA2BGR);
++        const cv::Mat input = cv::dnn::blobFromImage(reduced, 1.0 / 255, cv::Size(), cv::Scalar(), true, false);
++
++        cv::dnn::Net net = cv::dnn::readNetFromONNX(model);
++        const std::array<int, 4> one{1, 1, 1, 1};
++        const cv::Mat zero = cv::Mat::zeros(4, one.data(), CV_32F);
++        cv::Mat ratio(1, 1, CV_32F, cv::Scalar(std::min(1.0f, kInside / static_cast<float>(std::max(size.width, size.height)))));
++        ratio = ratio.reshape(1, std::vector<int>{1});
++        net.setInput(input, "src");
++        net.setInput(ratio, "downsample_ratio");
++        // Made for videos: the second time, it knows what it saw before
++        const std::array<cv::String, 4> memory{"r1i", "r2i", "r3i", "r4i"};
++        std::array<cv::Mat, 4> seen{zero, zero, zero, zero};
++        std::vector<cv::Mat> out;
++        for (int pass = 0; pass < 2; pass++) {
++            for (size_t i = 0; i < memory.size(); i++) {
++                net.setInput(seen[i], memory[i]);
++            }
++            net.forward(out, std::vector<cv::String>{"fgr", "pha", "r1o", "r2o", "r3o", "r4o"});
++            if (out.size() != 6) {
++                break;
++            }
++            // Half precision on some processors, as in the file
++            for (cv::Mat &result : out) {
++                cv::Mat floats;
++                result.convertTo(floats, CV_32F);
++                result = floats;
++            }
++            std::copy(out.begin() + 2, out.end(), seen.begin());
++        }
++        if (out.size() != 6 || out[0].type() != CV_32F || out[1].type() != CV_32F || !out[0].isContinuous() || !out[1].isContinuous() || out[1].total() != static_cast<size_t>(size.area()) || out[0].total() != 3 * out[1].total()) {
++            error = "unexpected answer of the network";
++            return false;
++        }
++        const cv::Mat alpha(size, CV_32F, out[1].ptr<float>());
++        std::vector<cv::Mat> planes;
++        for (int k : {2, 1, 0}) {
++            planes.emplace_back(size, CV_32F, out[0].ptr<float>() + static_cast<size_t>(k) * size.area());
++        }
++        cv::Mat people;
++        cv::merge(planes, people);
++        stats.share = static_cast<float>(cv::countNonZero(alpha > 0.5)) / static_cast<float>(size.area());
++        stats.msModel = elapsed(start);
++        stats.sure = static_cast<float>(cv::countNonZero(alpha > 0.9)) / static_cast<float>(std::max(cv::countNonZero(alpha > 0.1), 1));
++        if (stats.share < kLeastShare || stats.sure < kLeastSure) {
++            return false;
++        }
++
++        const auto then = std::chrono::steady_clock::now();
++        renderPortrait(image, alpha, people, std::clamp(strength, 0.0f, 1.0f));
++        stats.msRender = elapsed(then);
++        return true;
++    } catch (const std::exception &e) {
++        error = e.what();
++        return false;
++    }
++}
+diff --git a/src/plasmacamera/portrait.h b/src/plasmacamera/portrait.h
+new file mode 100644
+index 0000000..d0e9fd0
+--- /dev/null
++++ b/src/plasmacamera/portrait.h
+@@ -0,0 +1,30 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++/*
++ * Portraits: a small network finds the people (RobustVideoMatting, with OpenCV),
++ * the rest is blurred as by a lens with a wide aperture.
++ */
++namespace Portrait
++{
++
++struct Stats {
++    float share = 0; // of the image that is a person
++    float sure = 0; // how sharp the outline is, 0 to 1
++    int msModel = 0, msRender = 0;
++};
++
++/*
++ * 32 bits per pixel, B G R x, the right way up: blurred in place. strength: 0 to
++ * 1. False: nobody, or the network does not work (error is not empty); the
++ * image is as it was.
++ */
++bool blur(uint8_t *pixels, size_t stride, int width, int height, float strength, const std::string &model, Stats &stats, std::string &error);
++
++}
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 18555c3..ee15dd8 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -338,7 +338,7 @@ void Worker::capture()
+ bool Worker::wantsHighResolution() const
+ {
+     // The 2x mode of the sensor has the same pixels, for its part of the image
+-    if (!CameraSettings::self()->highResolution() || m_settings.highResolution().isNull() || m_settings.sensorZoom()) {
++    if (m_portrait || !CameraSettings::self()->highResolution() || m_settings.highResolution().isNull() || m_settings.sensorZoom()) {
+         return false;
+     }
+     if (const int memory = availableMemoryMB(); memory < kHighMemoryMB || m_fusionPool.activeThreadCount()) {
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index fcf69a4..0ab68eb 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -77,6 +77,9 @@ public:
+     // Gets every image of the viewfinder while it records; nullptr: none (any thread)
+     void setRecorder(VideoRecorder *recorder);
+ 
++    // Portraits: never the largest size (any thread)
++    void setPortrait(bool portrait) { m_portrait = portrait; }
++
+     // Lines of the video that may be taken; 0: photos (any thread)
+     void setVideoHeight(int height, int rate);
+ 
+@@ -219,6 +222,7 @@ private:
+     // Queue of images for capturing a photo
+     QMutex m_stillCaptureFramesMutex;
+     QQueue<QImage> m_stillCaptureFrames;
++    std::atomic<bool> m_portrait = false;
+     bool wantsHighResolution() const;
+     bool m_high = false; // this photo has the largest size
+     bool m_stillConfig = false; // camera configured for the StillCapture role
+diff --git a/src/plasmacameramanager.cpp b/src/plasmacameramanager.cpp
+index ecbde7f..aa70902 100644
+--- a/src/plasmacameramanager.cpp
++++ b/src/plasmacameramanager.cpp
+@@ -4,10 +4,12 @@
+ 
+ #include <QElapsedTimer>
+ #include <QSize>
++#include <QStandardPaths>
+ 
+ #include "camerasettings.h"
+ #include "plasmacamera/heifwriter.h"
+ #include "plasmacamera/path.h"
++#include "plasmacamera/portrait.h"
+ #include "plasmacameramanager.h"
+ 
+ #include <exiv2/exiv2.hpp>
+@@ -177,6 +179,24 @@ void PlasmaCameraManager::setAudioRecordingEnabledInternal(bool enabled)
+     Q_EMIT audioRecordingEnabledChanged();
+ }
+ 
++QString PlasmaCameraManager::portraitModel()
++{
++    static const QString file = QStandardPaths::locate(QStandardPaths::GenericDataLocation, QStringLiteral("plasma-camera/rvm_mobilenetv3_fp16.onnx"));
++    return file;
++}
++
++void PlasmaCameraManager::setPortrait(bool portrait)
++{
++    portrait = portrait && portraitAvailable();
++    if (m_portrait != portrait) {
++        m_portrait = portrait;
++        if (m_plasmaCamera) {
++            m_plasmaCamera->setPortrait(portrait);
++        }
++        Q_EMIT portraitChanged();
++    }
++}
++
+ bool PlasmaCameraManager::videoMode() const
+ {
+     return m_videoMode;
+@@ -532,7 +552,7 @@ void PlasmaCameraManager::processCaptureImage(const QQueue<QImage> &frames)
+ 
+     // 12 MP take about half a second: not in the thread of the interface
+     m_savePool.start([this, image = frames.head(), id = photo.id, requested = m_imageCaptureFileName, pattern = m_filenamePattern,
+-                      path = m_outputPath, mirror = photo.mirror, degrees = photo.degrees, time = photo.time, heif = fileFormat() == HEIF, raw = photo.raw]() mutable {
++                      path = m_outputPath, mirror = photo.mirror, degrees = photo.degrees, time = photo.time, heif = fileFormat() == HEIF, portrait = photo.portrait, raw = photo.raw]() mutable {
+         const auto newFile = [&](const QString &extension) {
+             QString name = PlasmaLibcameraUtils::generateFileName(requested, extension, pattern, path);
+             // Two photos in the same second
+@@ -568,25 +588,55 @@ void PlasmaCameraManager::processCaptureImage(const QQueue<QImage> &frames)
+         transform.rotate(degrees);
+         image = image.transformed(transform);
+ 
+-        // diting: full quality, the default of 50 smeared the details of 12 MP photos
+-        qDebug() << "saving image to " << fileName;
+-        QFile file(fileName);
+-        bool saved = heif && saveHeif(file, image, time);
+-        if (heif && !saved) {
+-            // No encoder: the photo matters more than its format
++        // name: changed when the format has to be
++        const auto save = [&](const QImage &photoImage, QString &name) {
++            qDebug() << "saving image to " << name;
++            QFile file(name);
++            bool done = name.endsWith(QLatin1String("heic")) && saveHeif(file, photoImage, time);
++            if (done) {
++                return true;
++            }
++            if (name.endsWith(QLatin1String("heic"))) {
++                // No encoder: the photo matters more than its format
++                file.close();
++                file.remove();
++                name = name.chopped(4) + QStringLiteral("jpg");
++                file.setFileName(name);
++            }
++            // diting: full quality, the default of 50 smeared the details of 12 MP photos
++            done = photoImage.save(&file, "JPEG", photoImage.width() * photoImage.height() > 20000000 ? 95 : 100); // 50 MP: 48 MB with 100
+             file.close();
+-            file.remove();
+-            heif = false;
+-            fileName = newFile(QStringLiteral("jpg"));
+-            file.setFileName(fileName);
+-        }
+-        saved = saved || image.save(&file, "JPEG", image.width() * image.height() > 20000000 ? 95 : 100); // 50 MP: 48 MB with 100
+-        file.close();
+-        if (saved && !heif) {
+-            writeExifData(fileName, time);
++            if (done) {
++                writeExifData(name, time);
++            }
++            return done;
++        };
++        const bool saved = save(image, fileName);
++
++        // The ordinary photo stays, in case the outline is wrong
++        bool nobody = false;
++        if (saved && portrait >= 0) {
++            if (image.format() != QImage::Format_RGB32) {
++                image = image.convertToFormat(QImage::Format_RGB32);
++            }
++            Portrait::Stats stats;
++            std::string error;
++            const bool found = Portrait::blur(image.bits(), image.bytesPerLine(), image.width(), image.height(), static_cast<float>(portrait) / 100, portraitModel().toStdString(), stats, error);
++            qInfo() << "Portrait: people" << 100 * stats.share << "% of the image, sure" << stats.sure << ", network" << stats.msModel << "ms, blur of" << portrait << "in" << stats.msRender << "ms" << error.c_str();
++            nobody = !found;
++            if (found) {
++                const QFileInfo sharp(fileName);
++                QString name = sharp.dir().filePath(sharp.completeBaseName() + QStringLiteral("_portrait.") + sharp.suffix());
++                if (save(image, name)) {
++                    fileName = name;
++                }
++            }
+         }
+ 
+-        QMetaObject::invokeMethod(this, [this, saved, id, fileName]() {
++        QMetaObject::invokeMethod(this, [this, saved, id, fileName, nobody]() {
++            if (nobody) {
++                Q_EMIT nobodyFound();
++            }
+             if (saved) {
+                 Q_EMIT imageSaved(id, fileName);
+             } else {
+@@ -721,7 +771,7 @@ int PlasmaCameraManager::captureImageInternal()
+ 
+     m_imageCaptureNum = newImageCaptureId;
+     if (m_plasmaCamera->captureImage()) {
+-        m_photos.enqueue({newImageCaptureId, QDateTime::currentDateTime(), outputOrientationDegrees(), m_plasmaCamera->mirrorOutput(), nullptr});
++        m_photos.enqueue({newImageCaptureId, QDateTime::currentDateTime(), outputOrientationDegrees(), m_plasmaCamera->mirrorOutput(), m_portrait ? CameraSettings::self()->portraitBlur() : -1, nullptr});
+     }
+ 
+     return newImageCaptureId;
+diff --git a/src/plasmacameramanager.h b/src/plasmacameramanager.h
+index 26bdb7d..f891383 100644
+--- a/src/plasmacameramanager.h
++++ b/src/plasmacameramanager.h
+@@ -56,6 +56,8 @@ class PlasmaCameraManager : public QObject
+     Q_PROPERTY(Resolution videoResolution READ videoResolution WRITE setVideoResolution NOTIFY videoResolutionChanged)
+     Q_PROPERTY(VideoCodec videoCodec READ videoCodec WRITE setVideoCodec NOTIFY videoCodecChanged)
+ 
++    Q_PROPERTY(bool portraitAvailable READ portraitAvailable CONSTANT) // the network is there
++    Q_PROPERTY(bool portrait READ portrait WRITE setPortrait NOTIFY portraitChanged) // the next photos: people sharp, the rest blurred
+     Q_PROPERTY(bool videoMode READ videoMode WRITE setVideoMode NOTIFY videoModeChanged) // a video is about to be taken
+     Q_PROPERTY(bool isRecordingVideo READ isRecordingVideo NOTIFY isRecordingVideoChanged)
+     Q_PROPERTY(bool isSavingVideo READ isSavingVideo NOTIFY isSavingVideoChanged)
+@@ -155,6 +157,9 @@ public:
+     void setAudioRecordingEnabled(bool enabled);
+ 
+     bool videoMode() const;
++    bool portraitAvailable() const { return !portraitModel().isEmpty(); }
++    bool portrait() const { return m_portrait; }
++    void setPortrait(bool portrait);
+     void setVideoMode(bool enabled);
+     bool isRecordingVideo() const;
+     bool isSavingVideo() const;
+@@ -192,6 +197,8 @@ Q_SIGNALS:
+ 
+     void audioRecordingEnabledChanged();
+     void videoModeChanged();
++    void portraitChanged();
++    void nobodyFound(); // an ordinary photo instead of the portrait
+     void isRecordingVideoChanged();
+     void isSavingVideoChanged();
+ 
+@@ -281,6 +288,8 @@ private:
+     QVideoSink *m_videoSink = nullptr;
+     VideoRecorder *m_recorder;
+     bool m_videoMode = false;
++    bool m_portrait = false;
++    static QString portraitModel(); // file of the network
+     int slowMotion() const; // images per second: 120, 240, or 0
+     void updateVideoHeight(); // of the images of the camera
+     QAudioInput *m_audioInput = nullptr;
+@@ -305,6 +314,7 @@ private:
+         QDateTime time;
+         float degrees;
+         bool mirror;
++        int portrait; // blur, 0 to 100; -1: ordinary photo
+         std::shared_ptr<RawImage> raw; // as well
+     };
+     QQueue<Photo> m_photos;
+-- 
+2.43.0
+

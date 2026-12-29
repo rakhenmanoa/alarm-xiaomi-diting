@@ -1,0 +1,983 @@
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 13:10:00 +0300
+Subject: [PATCH] media: qcom: iris: SM8450/SM8475 hardware encoder
+
+Port to the driver of Linux 7.4 of the encoder work of
+https://github.com/denialwm/linux-perpetua/pull/206, tested by its author on
+the Zenfone 9 (same SoC and same firmware, vpu20_4v).
+
+The encoder firmware keeps its ARP buffer in the secure non-pixel context
+bank. Without it the firmware hung at the start of a session and the next
+register access reset the SoC: allocate that buffer from a child device with
+its own SMMU stream, and lend its pages and page tables to CP_NON_PIXEL.
+
+Also: Iris2 encoder buffer sizes, one DPB for each reconstructed frame, crop
+on the bitstream port only, CSC and SECURE properties, DRAIN answered without
+flags, and no wait on the interrupt thread while the VPU is powered off.
+
+The encoder is registered with qcom_iris.encoder=1 only, until it is proven here.
+
+Co-developed-by: Martin Farias
+Co-developed-by: Mingxuan Guo
+Co-developed-by: wkai343
+---
+--- a/arch/arm64/boot/dts/qcom/sm8450.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8450.dtsi
+@@ -3288,6 +3288,13 @@
+ 			 */
+ 			status = "disabled";
+ 
++			/* Encoder ARP buffer, isolated in CP_NON_PIXEL */
++			secure-non-pixel {
++				compatible = "qcom,sm8450-iris-cp-nonpixel";
++				iommus = <&apps_smmu 0x2184 0x400>;
++				dma-noncoherent;
++			};
++
+ 			iris_opp_table: opp-table {
+ 				compatible = "operating-points-v2";
+ 
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.h
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.h
+@@ -6,9 +6,12 @@
+ #ifndef _ARM_SMMU_QCOM_H
+ #define _ARM_SMMU_QCOM_H
+ 
++struct workqueue_struct;
++
+ struct qcom_smmu {
+ 	struct arm_smmu_device smmu;
+ 	const struct qcom_smmu_match_data *data;
++	struct workqueue_struct *iris_reclaim;
+ 	bool bypass_quirk;
+ 	u8 bypass_cbndx;
+ 	u32 stall_enabled;
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -10,6 +10,7 @@
+ #include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
++#include <linux/workqueue.h>
+ 
+ #include "arm-smmu.h"
+ #include "arm-smmu-qcom.h"
+@@ -430,6 +431,81 @@
+ 	{ }
+ };
+ 
++/*
++ * The Iris2 CP_NON_PIXEL context walks stage-1 tables through VMID 0xb's
++ * stage 2. Keep writes private to HLOS and grant CP_NON_PIXEL read-only
++ * access. Reserve the reclaim work item at allocation time so freeing a
++ * table never needs either a blocking SCM call in atomic context or an
++ * atomic allocation.
++ */
++struct iris_pgtbl {
++	struct work_struct reclaim;
++	struct page *page;
++	unsigned int order;
++	u64 owners;
++};
++
++static void iris_pgtbl_reclaim(struct work_struct *work)
++{
++	struct iris_pgtbl *pt = container_of(work, struct iris_pgtbl, reclaim);
++	const struct qcom_scm_vmperm host = { QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RWX };
++	int ret;
++
++	ret = qcom_scm_assign_mem(page_to_phys(pt->page), PAGE_SIZE << pt->order,
++				  &pt->owners, &host, 1);
++	if (ret)
++		pr_err_ratelimited("arm-smmu: retaining shared Iris page table (%d)\n", ret);
++	else
++		__free_pages(pt->page, pt->order);
++	kfree(pt);
++}
++
++static void *iris_pgtbl_alloc(void *cookie, size_t bytes, gfp_t gfp)
++{
++	const struct qcom_scm_vmperm access[] = {
++		{ QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RW },
++		{ QCOM_SCM_VMID_CP_NON_PIXEL, QCOM_SCM_PERM_READ },
++	};
++	struct iris_pgtbl *pt;
++
++	if (WARN_ON_ONCE(!gfpflags_allow_blocking(gfp)))
++		return NULL;
++
++	pt = kmalloc_obj(*pt, gfp);
++	if (!pt)
++		return NULL;
++
++	pt->order = get_order(PAGE_ALIGN(bytes));
++	pt->page = alloc_pages(gfp | __GFP_ZERO, pt->order);
++	if (!pt->page)
++		goto err_free;
++
++	pt->owners = BIT_ULL(QCOM_SCM_VMID_HLOS);
++	if (qcom_scm_assign_mem(page_to_phys(pt->page), PAGE_SIZE << pt->order,
++				&pt->owners, access, ARRAY_SIZE(access))) {
++		__free_pages(pt->page, pt->order);
++		goto err_free;
++	}
++
++	INIT_WORK(&pt->reclaim, iris_pgtbl_reclaim);
++	set_page_private(pt->page, (unsigned long)pt);
++	return page_address(pt->page);
++
++err_free:
++	kfree(pt);
++	return NULL;
++}
++
++static void iris_pgtbl_free(void *cookie, void *addr, size_t bytes)
++{
++	struct arm_smmu_domain *domain = cookie;
++	struct page *page = virt_to_page(addr);
++	struct iris_pgtbl *pt = (void *)page_private(page);
++
++	set_page_private(page, 0);
++	queue_work(to_qcom_smmu(domain->smmu)->iris_reclaim, &pt->reclaim);
++}
++
+ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+ 		struct io_pgtable_cfg *pgtbl_cfg, struct device *dev)
+ {
+@@ -438,6 +514,16 @@
+ 	const struct of_device_id *client_match;
+ 	int cbndx = smmu_domain->cfg.cbndx;
+ 
++	if (dev && of_device_is_compatible(dev->of_node, "qcom,sm8450-iris-cp-nonpixel")) {
++		if (!qsmmu->iris_reclaim)
++			return -ENODEV;
++
++		/* Avoid 2 MiB block mappings that could split in atomic context. */
++		pgtbl_cfg->pgsize_bitmap &= SZ_4K;
++		pgtbl_cfg->alloc = iris_pgtbl_alloc;
++		pgtbl_cfg->free = iris_pgtbl_free;
++	}
++
+ 	smmu_domain->cfg.flush_walk_prefer_tlbiasid = true;
+ 
+ 	client_match = qsmmu->data->client_match;
+@@ -691,6 +777,15 @@
+ 
+ 	qsmmu->smmu.impl = impl;
+ 	qsmmu->data = data;
++	qsmmu->iris_reclaim = NULL;
++
++	if (of_device_is_compatible(np, "qcom,sm8450-smmu-500") &&
++	    !of_device_is_compatible(np, "qcom,adreno-smmu")) {
++		qsmmu->iris_reclaim = devm_alloc_ordered_workqueue(qsmmu->smmu.dev,
++								   "iris-pgtbl", WQ_MEM_RECLAIM);
++		if (!qsmmu->iris_reclaim)
++			return ERR_PTR(-ENOMEM);
++	}
+ 
+ 	return &qsmmu->smmu;
+ }
+--- a/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+@@ -2397,6 +2397,122 @@
+ 	u32 (*handle)(struct iris_inst *inst);
+ };
+ 
++/* Iris2 encoder: reconstructed frames kept for the reference structure, plus one */
++static u32 iris_vpu2_enc_recon_count(struct iris_inst *inst)
++{
++	u32 layers = inst->hfi_layer_count;
++	u32 refs = inst->fw_caps[B_FRAME].value ? 2 : 1;
++
++	if (inst->hfi_layer_type != HFI_HIER_B && layers > 1) {
++		if (inst->hfi_layer_type == HFI_HIER_P_HYBRID_LTR ||
++		    inst->codec == V4L2_PIX_FMT_HEVC)
++			refs = (layers + 1) >> 1;
++		else if (layers < 4)
++			refs = layers - 1;
++		else
++			refs = layers;
++	}
++	refs += inst->fw_caps[LTR_COUNT].value;
++	if (inst->hfi_layer_type == HFI_HIER_B && layers > 1) {
++		if (inst->codec == V4L2_PIX_FMT_HEVC)
++			refs = layers;
++		else
++			refs = (1U << (layers - 2)) + 1;
++	}
++
++	return refs + 1;
++}
++
++/* Iris2 encoder bin buffer: bitstream and SAO data for each VPP pipe */
++static u32 iris_vpu2_enc_bin_size(struct iris_inst *inst)
++{
++	u32 width = iris_vpu_enc_get_bitstream_width(inst);
++	u32 height = iris_vpu_enc_get_bitstream_height(inst);
++	u32 pipes = inst->core->iris_platform_data->num_vpp_pipe;
++	u32 lcu = inst->codec == V4L2_PIX_FMT_HEVC ? 32 : 16;
++	u32 aw = ALIGN(width, lcu), ah = ALIGN(height, lcu);
++	u32 rc = inst->hfi_rc_type, bitstream, bitbin, single, sao, count;
++
++	bitstream = aw * ah * 3;
++	if (inst->fw_caps[STAGE].value == STAGE_2) {
++		if (rc == HFI_RC_CQ || rc == HFI_RC_OFF) {
++			bitstream >>= 1;
++		} else {
++			if (rc == HFI_RC_LOSSLESS)
++				bitstream = bitstream * 3 >> 2;
++			else if (aw * ah > 4096 * 2176)
++				bitstream >>= 3;
++			else if (aw * ah > 480 * 320)
++				bitstream >>= 2;
++			if (lcu == 32)
++				bitstream = bitstream * 5 >> 2;
++		}
++		bitstream = ALIGN(bitstream, 256);
++		bitbin = ALIGN(bitstream * 17 / 10, 256);
++		count = 3;
++	} else {
++		if (lcu == 32 && pipes == 1)
++			return 0;
++		bitbin = ALIGN(bitstream, 256);
++		count = 1;
++	}
++
++	if (aw * ah > 3840 * 2160)
++		single = bitbin / pipes;
++	else if (pipes > 2)
++		single = bitbin / 2;
++	else
++		single = bitbin;
++	if (rc == HFI_RC_LOSSLESS)
++		single <<= 1;
++	sao = 64 * (((width + 32) * (height + 32)) >> 10) + 384;
++	single = ALIGN(sao + ALIGN(single, 256), 256);
++
++	return ALIGN(single * pipes, 256) * count + 512;
++}
++
++u32 iris_vpu2_sm8450_buf_size(struct iris_inst *inst, enum iris_buffer_type type)
++{
++	u32 width, height, lcu, codec;
++	bool ten_bit;
++
++	if (inst->domain != ENCODER)
++		return iris_vpu_buf_size(inst, type);
++
++	width = iris_vpu_enc_get_bitstream_width(inst);
++	height = iris_vpu_enc_get_bitstream_height(inst);
++	lcu = inst->codec == V4L2_PIX_FMT_HEVC ? 32 : 16;
++	codec = inst->codec == V4L2_PIX_FMT_HEVC ? HFI_CODEC_ENCODE_HEVC :
++		HFI_CODEC_ENCODE_AVC;
++	ten_bit = inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 ||
++		inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC10C;
++
++	switch (type) {
++	case BUF_BIN:
++		return iris_vpu2_enc_bin_size(inst);
++	case BUF_COMV:
++		return hfi_buffer_comv_enc(width, height, lcu,
++					   iris_vpu2_enc_recon_count(inst), codec);
++	case BUF_NON_COMV:
++		return hfi_buffer_non_comv_enc(width, height,
++				inst->core->iris_platform_data->num_vpp_pipe, lcu, codec);
++	case BUF_LINE:
++		return hfi_buffer_line_enc(width, height,
++				inst->codec == V4L2_PIX_FMT_HEVC && ten_bit,
++				inst->core->iris_platform_data->num_vpp_pipe, lcu, codec);
++	case BUF_SCRATCH_2:
++		/* One buffer per reconstructed frame, see iris_vpu_buf_count() */
++		return hfi_buffer_dpb_enc(width, height,
++					  inst->codec == V4L2_PIX_FMT_HEVC && ten_bit);
++	case BUF_VPSS:
++		return hfi_buffer_vpss_enc(inst->fmt_dst->fmt.pix_mp.width,
++					   inst->fmt_dst->fmt.pix_mp.height,
++					   is_scaling_enabled(inst), 0, ten_bit);
++	default:
++		return iris_vpu_buf_size(inst, type);
++	}
++}
++
+ u32 iris_vpu_buf_size(struct iris_inst *inst, enum iris_buffer_type buffer_type)
+ {
+ 	const struct iris_vpu_buf_type_handle *buf_type_handle_arr = NULL;
+@@ -2615,6 +2731,10 @@
+ 		return internal_buffer_count(inst, buffer_type);
+ 	case BUF_SCRATCH_1:
+ 	case BUF_SCRATCH_2:
++		if (buffer_type == BUF_SCRATCH_2 && inst->domain == ENCODER &&
++		    inst->core->iris_firmware_data->iris2_enc_recon_buffers)
++			return iris_vpu2_enc_recon_count(inst);
++		return 1;
+ 	case BUF_VPSS:
+ 	case BUF_ARP:
+ 	case BUF_PARTIAL:
+--- a/drivers/media/platform/qcom/iris/iris_probe.c
++++ b/drivers/media/platform/qcom/iris/iris_probe.c
+@@ -5,7 +5,9 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/interconnect.h>
++#include <linux/iommu.h>
+ #include <linux/module.h>
++#include <linux/of_platform.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_opp.h>
+ #include <linux/pm_runtime.h>
+@@ -201,11 +203,25 @@
+ 	return ret;
+ }
+ 
++/*
++ * With isolated_arp only: a firmware that hangs in the encoder resets the SoC,
++ * so that the encoder is asked for until it is proven on the device.
++ */
++static bool encoder;
++module_param(encoder, bool, 0444);
++MODULE_PARM_DESC(encoder, "Register the encoder on SM8450/SM8475 (default: N)");
++
+ static int iris_register_video_device(struct iris_core *core, enum domain_type type)
+ {
+ 	struct video_device *vdev;
+ 	int ret;
+ 
++	if (type == ENCODER && core->iris_platform_data->isolated_arp && !core->arp_dev) {
++		dev_info(core->dev, "%s, exposing decoder only\n",
++			 encoder ? "no isolated ARP context" : "encoder not asked for");
++		return 0;
++	}
++
+ 	vdev = video_device_alloc();
+ 	if (!vdev)
+ 		return -ENOMEM;
+@@ -251,9 +267,11 @@
+ 	if (!core)
+ 		return;
+ 
+-	cancel_delayed_work_sync(&core->sys_error_handler);
++	disable_delayed_work_sync(&core->sys_error_handler);
+ 
+ 	iris_core_deinit(core);
++	synchronize_irq(core->irq);
++	devm_free_irq(core->dev, core->irq, core);
+ 
+ 	video_unregister_device(core->vdev_dec);
+ 	video_unregister_device(core->vdev_enc);
+@@ -274,6 +292,69 @@
+ 	iris_core_init(core);
+ }
+ 
++/* This child gets its own DMA domain through the normal platform bus. */
++static int iris_arp_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	const struct iris_platform_data *pdata = of_device_get_match_data(dev->parent);
++	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
++	const struct tz_cp_config *cp;
++	u64 end;
++
++	if (!pdata || !pdata->tz_cp_config_data)
++		return -EINVAL;
++
++	cp = pdata->tz_cp_config_data;
++	end = (u64)cp->cp_nonpixel_start + cp->cp_nonpixel_size;
++
++	if (!domain || !iommu_is_dma_domain(domain) ||
++	    domain == iommu_get_domain_for_dev(dev->parent))
++		return dev_err_probe(dev, -EINVAL, "missing isolated ARP DMA domain\n");
++
++	return dma_set_mask_and_coherent(dev, end - 1);
++}
++
++static const struct of_device_id iris_arp_match[] = {
++	{ .compatible = "qcom,sm8450-iris-cp-nonpixel" },
++	{ }
++};
++
++static struct platform_driver iris_arp_driver = {
++	.probe = iris_arp_probe,
++	.driver = {
++		.name = "qcom-iris-arp",
++		.of_match_table = iris_arp_match,
++		.probe_type = PROBE_FORCE_SYNCHRONOUS,
++		.suppress_bind_attrs = true,
++	},
++};
++
++static void iris_arp_remove(void *data)
++{
++	of_platform_device_destroy(data, NULL);
++}
++
++static struct device *iris_arp_init(struct device *parent)
++{
++	struct device_node *np __free(device_node) =
++		of_get_compatible_child(parent->of_node, iris_arp_match[0].compatible);
++	struct platform_device *pdev;
++
++	if (!np || !of_device_is_available(np))
++		return NULL;
++
++	pdev = of_platform_device_create(np, NULL, parent);
++	if (!pdev || devm_add_action_or_reset(parent, iris_arp_remove, &pdev->dev))
++		return NULL;
++
++	/* A failed child probe must not disable the working decoder. */
++	guard(device)(&pdev->dev);
++	if (!device_is_bound(&pdev->dev) || pdev->dev.driver != &iris_arp_driver.driver)
++		return NULL;
++
++	return &pdev->dev;
++}
++
+ static int iris_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -324,6 +405,9 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (core->iris_platform_data->isolated_arp && encoder)
++		core->arp_dev = iris_arp_init(dev);
++
+ 	ret = iris_reserve_iova_region(dev, &core->iova_state, IRIS_NP_RESERVE_IOVA_START,
+ 				       IRIS_NP_RESERVE_IOVA_SIZE);
+ 	if (ret)
+@@ -337,11 +421,9 @@
+ 	if (ret)
+ 		goto err_v4l2_unreg;
+ 
+-	if (!core->iris_platform_data->no_encoder) {
+-		ret = iris_register_video_device(core, ENCODER);
+-		if (ret)
+-			goto err_vdev_unreg_dec;
+-	}
++	ret = iris_register_video_device(core, ENCODER);
++	if (ret)
++		goto err_vdev_unreg_dec;
+ 
+ 	platform_set_drvdata(pdev, core);
+ 
+@@ -474,6 +556,21 @@
+ 	},
+ };
+ 
+-module_platform_driver(qcom_iris_driver);
++static struct platform_driver * const iris_drivers[] = {
++	&iris_arp_driver,
++	&qcom_iris_driver,
++};
++
++static int __init iris_init(void)
++{
++	return platform_register_drivers(iris_drivers, ARRAY_SIZE(iris_drivers));
++}
++module_init(iris_init);
++
++static void __exit iris_exit(void)
++{
++	platform_unregister_drivers(iris_drivers, ARRAY_SIZE(iris_drivers));
++}
++module_exit(iris_exit);
+ MODULE_DESCRIPTION("Qualcomm iris video driver");
+ MODULE_LICENSE("GPL");
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+@@ -167,6 +167,18 @@
+ 					inst_hfi_gen2->packet->size);
+ }
+ 
++static int iris_hfi_gen2_set_enc_csc(struct iris_inst *inst, u32 plane)
++{
++	u32 src = inst->fmt_src->fmt.pix_mp.colorspace;
++	u32 dst = inst->fmt_dst->fmt.pix_mp.colorspace;
++	u32 csc = src != dst && dst == V4L2_COLORSPACE_REC709;
++
++	return iris_hfi_gen2_session_set_property(inst, HFI_PROP_CSC,
++						  HFI_HOST_FLAGS_NONE,
++						  iris_hfi_gen2_get_port(inst, plane),
++						  HFI_PAYLOAD_U32, &csc, sizeof(csc));
++}
++
+ static int iris_hfi_gen2_set_raw_resolution(struct iris_inst *inst, u32 plane)
+ {
+ 	u32 resolution = inst->enc_raw_width << 16 | inst->enc_raw_height;
+@@ -673,6 +685,7 @@
+ 	int ret;
+ 
+ 	static const struct iris_hfi_prop_type_handle prop_type_handle_arr[] = {
++		{HFI_PROP_CSC,                        iris_hfi_gen2_set_enc_csc                },
+ 		{HFI_PROP_RAW_RESOLUTION,             iris_hfi_gen2_set_raw_resolution         },
+ 		{HFI_PROP_BITSTREAM_RESOLUTION,       iris_hfi_gen2_set_bitstream_resolution   },
+ 		{HFI_PROP_CROP_OFFSETS,               iris_hfi_gen2_set_crop_offsets           },
+@@ -832,9 +845,16 @@
+ 
+ 	if (inst->domain == DECODER) {
+ 		ret = iris_hfi_gen2_session_set_default_header(inst);
+-		if (ret)
+-			goto fail_free_packet;
++	} else if (inst->core->iris_platform_data->isolated_arp) {
++		/* ARP lives in CP_NON_PIXEL, but the session itself is non-secure. */
++		u32 secure = 0;
++
++		ret = iris_hfi_gen2_session_set_property(inst, HFI_PROP_SECURE,
++							 HFI_HOST_FLAGS_NONE, HFI_PORT_NONE,
++							 HFI_PAYLOAD_U32, &secure, sizeof(secure));
+ 	}
++	if (ret)
++		goto fail_free_packet;
+ 
+ 	return 0;
+ 
+@@ -1305,7 +1325,8 @@
+ 	buf->data_size = buffer->data_size;
+ 	if (buffer->attr & BUF_ATTR_PENDING_RELEASE)
+ 		buf->flags |= HFI_BUF_HOST_FLAG_RELEASE;
+-	buf->flags |= HFI_BUF_HOST_FLAGS_CB_NON_SECURE;
++	if (!buffer->arp)
++		buf->flags |= HFI_BUF_HOST_FLAGS_CB_NON_SECURE;
+ 	buf->timestamp = buffer->timestamp;
+ }
+ 
+--- a/drivers/media/platform/qcom/iris/iris_vpu_buffer.h
++++ b/drivers/media/platform/qcom/iris/iris_vpu_buffer.h
+@@ -322,6 +322,7 @@
+ }
+ 
+ u32 iris_vpu_buf_size(struct iris_inst *inst, enum iris_buffer_type buffer_type);
++u32 iris_vpu2_sm8450_buf_size(struct iris_inst *inst, enum iris_buffer_type buffer_type);
+ u32 iris_vpu33_buf_size(struct iris_inst *inst, enum iris_buffer_type buffer_type);
+ u32 iris_vpu4x_buf_size(struct iris_inst *inst, enum iris_buffer_type buffer_type);
+ u32 iris_vpu_ar50lt_gen1_buf_size(struct iris_inst *inst, enum iris_buffer_type buffer_type);
+--- a/drivers/media/platform/qcom/iris/iris_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_buffer.c
+@@ -3,6 +3,8 @@
+  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+  */
+ 
++#include <linux/dma-mapping.h>
++#include <linux/firmware/qcom/qcom_scm.h>
+ #include <media/v4l2-event.h>
+ #include <media/v4l2-mem2mem.h>
+ 
+@@ -527,12 +529,91 @@
+ 		iris_fill_internal_buf_info(inst, internal_buf_type[i]);
+ }
+ 
++/*
++ * SCM changes ownership one physical extent at a time. Only a prefix
++ * can be protected if assignment fails. Never recycle an allocation if
++ * any of its pages are still owned by the video firmware.
++ */
++static void iris_arp_release(struct device *dev, struct sg_table *sgt,
++			     size_t size, unsigned int granted)
++{
++	const struct qcom_scm_vmperm host = { QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RWX };
++	struct scatterlist *sg;
++	unsigned int i;
++	bool retained = false;
++
++	for_each_sg(sgt->sgl, sg, granted, i) {
++		u64 owner = BIT_ULL(QCOM_SCM_VMID_CP_NON_PIXEL);
++
++		if (qcom_scm_assign_mem(sg_phys(sg), sg->length, &owner, &host, 1))
++			retained = true;
++	}
++
++	if (retained) {
++		dev_err_ratelimited(dev, "ARP reclaim failed, retaining protected allocation\n");
++		return;
++	}
++
++	dma_free_noncontiguous(dev, size, sgt, DMA_BIDIRECTIONAL);
++}
++
++static int iris_arp_alloc(struct iris_core *core, struct iris_buffer *buf)
++{
++	const struct tz_cp_config *cp = core->iris_platform_data->tz_cp_config_data;
++	const struct qcom_scm_vmperm vpu = { QCOM_SCM_VMID_CP_NON_PIXEL, QCOM_SCM_PERM_RW };
++	struct device *dev = core->arp_dev;
++	size_t size = PAGE_ALIGN(buf->buffer_size);
++	struct scatterlist *sg;
++	struct sg_table *sgt;
++	dma_addr_t iova;
++	unsigned int i;
++	int ret;
++
++	if (!dev || !cp)
++		return -ENODEV;
++
++	/*
++	 * One contiguous IOVA backed by non-contiguous pages, with sleepable
++	 * page-table allocation for SCM. On the dma-noncoherent secure CB,
++	 * dma_alloc_noncontiguous() cleans the zeroed pages to PoC; sync for
++	 * CPU as well to invalidate any remaining cache lines before lending
++	 * the pages exclusively to VMID_CP_NON_PIXEL.
++	 */
++	sgt = dma_alloc_noncontiguous(dev, size, DMA_BIDIRECTIONAL, GFP_KERNEL | __GFP_ZERO, 0);
++	if (!sgt)
++		return -ENOMEM;
++
++	iova = sg_dma_address(sgt->sgl);
++	if (iova < cp->cp_nonpixel_start || size > cp->cp_nonpixel_size ||
++	    iova - cp->cp_nonpixel_start > cp->cp_nonpixel_size - size) {
++		dma_free_noncontiguous(dev, size, sgt, DMA_BIDIRECTIONAL);
++		return -ERANGE;
++	}
++
++	dma_sync_sgtable_for_cpu(dev, sgt, DMA_BIDIRECTIONAL);
++
++	for_each_sgtable_sg(sgt, sg, i) {
++		u64 owner = BIT_ULL(QCOM_SCM_VMID_HLOS);
++
++		ret = qcom_scm_assign_mem(sg_phys(sg), sg->length, &owner, &vpu, 1);
++		if (ret) {
++			iris_arp_release(dev, sgt, size, i);
++			return ret;
++		}
++	}
++
++	buf->arp = sgt;
++	buf->device_addr = iova;
++	return 0;
++}
++
+ static int iris_create_internal_buffer(struct iris_inst *inst,
+ 				       enum iris_buffer_type buffer_type, u32 index)
+ {
+ 	struct iris_buffers *buffers = &inst->buffers[buffer_type];
+ 	struct iris_core *core = inst->core;
+ 	struct iris_buffer *buffer;
++	int ret;
+ 
+ 	if (!buffers->size)
+ 		return 0;
+@@ -545,13 +626,20 @@
+ 	buffer->type = buffer_type;
+ 	buffer->index = index;
+ 	buffer->buffer_size = buffers->size;
+-	buffer->dma_attrs = DMA_ATTR_WRITE_COMBINE | DMA_ATTR_NO_KERNEL_MAPPING;
+ 
+-	buffer->kvaddr = dma_alloc_attrs(core->dev, buffer->buffer_size,
+-					 &buffer->device_addr, GFP_KERNEL, buffer->dma_attrs);
+-	if (!buffer->kvaddr) {
++	if (buffer_type == BUF_ARP && inst->domain == ENCODER &&
++	    core->iris_platform_data->isolated_arp) {
++		ret = iris_arp_alloc(core, buffer);
++	} else {
++		buffer->dma_attrs = DMA_ATTR_WRITE_COMBINE | DMA_ATTR_NO_KERNEL_MAPPING;
++		buffer->kvaddr = dma_alloc_attrs(core->dev, buffer->buffer_size,
++						 &buffer->device_addr, GFP_KERNEL,
++						 buffer->dma_attrs);
++		ret = buffer->kvaddr ? 0 : -ENOMEM;
++	}
++	if (ret) {
+ 		kfree(buffer);
+-		return -ENOMEM;
++		return ret;
+ 	}
+ 
+ 	list_add_tail(&buffer->list, &buffers->list);
+@@ -653,8 +741,13 @@
+ 	struct iris_core *core = inst->core;
+ 
+ 	list_del(&buffer->list);
+-	dma_free_attrs(core->dev, buffer->buffer_size, buffer->kvaddr,
+-		       buffer->device_addr, buffer->dma_attrs);
++	if (buffer->arp)
++		iris_arp_release(core->arp_dev, buffer->arp,
++				 PAGE_ALIGN(buffer->buffer_size),
++				 buffer->arp->orig_nents);
++	else
++		dma_free_attrs(core->dev, buffer->buffer_size, buffer->kvaddr,
++			       buffer->device_addr, buffer->dma_attrs);
+ 	kfree(buffer);
+ }
+ 
+--- a/drivers/media/platform/qcom/iris/iris_core.h
++++ b/drivers/media/platform/qcom/iris/iris_core.h
+@@ -40,6 +40,7 @@
+  * struct iris_core - holds core parameters valid for all instances
+  *
+  * @dev: reference to device structure
++ * @arp_dev: isolated CP_NON_PIXEL DMA device for Iris2 encoder ARP buffers
+  * @reg_base: IO memory base address
+  * @irq: iris irq
+  * @v4l2_dev: a holder for v4l2 device structure
+@@ -62,6 +63,7 @@
+  * @iris_firmware_desc: a pointer to the firmware-specific descriptive data
+  * @ubwc_cfg: UBWC configuration for the platform
+  * @state: current state of core
++ * @powered: whether the VPU is powered, protected by core lock
+  * @iface_q_table_daddr: device address for interface queue table memory
+  * @sfr_daddr: device address for SFR (Sub System Failure Reason) register memory
+  * @iface_q_table_vaddr: virtual address for interface queue table memory
+@@ -86,6 +88,7 @@
+ 
+ struct iris_core {
+ 	struct device				*dev;
++	struct device				*arp_dev;
+ 	void __iomem				*reg_base;
+ 	int					irq;
+ 	struct v4l2_device			v4l2_dev;
+@@ -108,6 +111,7 @@
+ 	const struct iris_firmware_desc		*iris_firmware_desc;
+ 	const struct qcom_ubwc_cfg_data		*ubwc_cfg;
+ 	enum iris_core_state			state;
++	bool					powered;
+ 	dma_addr_t				iface_q_table_daddr;
+ 	dma_addr_t				sfr_daddr;
+ 	void					*iface_q_table_vaddr;
+--- a/drivers/media/platform/qcom/iris/iris_hfi_common.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_common.c
+@@ -100,19 +100,26 @@
+ irqreturn_t iris_hfi_isr_handler(int irq, void *data)
+ {
+ 	struct iris_core *core = data;
++	bool watchdog;
+ 
+ 	if (!core)
+ 		return IRQ_NONE;
+ 
+ 	mutex_lock(&core->lock);
++	if (!core->powered) {
++		mutex_unlock(&core->lock);
++		enable_irq(irq);
++		return IRQ_HANDLED;
++	}
+ 	pm_runtime_mark_last_busy(core->dev);
+ 	iris_vpu_clear_interrupt(core);
++	watchdog = iris_vpu_watchdog(core, core->intr_status);
+ 	mutex_unlock(&core->lock);
+ 
+ 	if (core->hfi_sys_ops)
+ 		core->hfi_sys_ops->sys_hfi_response_handler(core);
+ 
+-	if (!iris_vpu_watchdog(core, core->intr_status))
++	if (!watchdog)
+ 		enable_irq(irq);
+ 
+ 	return IRQ_HANDLED;
+--- a/drivers/media/platform/qcom/iris/iris_vpu_common.c
++++ b/drivers/media/platform/qcom/iris/iris_vpu_common.c
+@@ -234,13 +234,14 @@
+ 
+ void iris_vpu_power_off(struct iris_core *core)
+ {
++	core->powered = false;
++	if (!iris_vpu_watchdog(core, core->intr_status))
++		disable_irq_nosync(core->irq);
++
+ 	iris_opp_set_rate(core->dev, 0);
+ 	core->iris_platform_data->vpu_ops->power_off_hw(core);
+ 	core->iris_platform_data->vpu_ops->power_off_controller(core);
+ 	iris_unset_icc_bw(core);
+-
+-	if (!iris_vpu_watchdog(core, core->intr_status))
+-		disable_irq(core->irq);
+ }
+ 
+ int iris_vpu_power_on_controller(struct iris_core *core)
+@@ -521,6 +522,7 @@
+ 
+ 	core->iris_platform_data->vpu_ops->interrupt_init(core);
+ 	core->intr_status = 0;
++	core->powered = true;
+ 	enable_irq(core->irq);
+ 
+ 	return 0;
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_defines.h
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_defines.h
+@@ -41,6 +41,7 @@
+ #define HFI_PROP_UBWC_BANK_SPREADING		0x03000009
+ #define HFI_PROP_CODEC				0x03000100
+ #define HFI_PROP_COLOR_FORMAT			0x03000101
++#define HFI_PROP_SECURE				0x03000102
+ #define HFI_PROP_BITSTREAM_RESOLUTION		0x03000103
+ #define HFI_PROP_LINEAR_STRIDE_SCANLINE		0x03000104
+ #define HFI_PROP_CROP_OFFSETS			0x03000105
+@@ -130,6 +131,7 @@
+ 
+ #define HFI_PROP_FLIP				0x0300014c
+ #define HFI_PROP_SIGNAL_COLOR_INFO		0x03000155
++#define HFI_PROP_CSC				0x03000157
+ #define HFI_PROP_PICTURE_TYPE			0x03000162
+ #define HFI_PROP_DEC_DEFAULT_HEADER		0x03000168
+ #define HFI_PROP_DEC_START_FROM_RAP_FRAME	0x03000169
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
+@@ -510,7 +510,11 @@
+ {
+ 	int ret = 0;
+ 
+-	if (!(pkt->flags & HFI_FW_FLAGS_SUCCESS)) {
++	/* A zero-flag DRAIN on Iris2 precedes the last encoded picture. */
++	if ((pkt->flags & (HFI_FW_FLAGS_SYSTEM_ERROR | HFI_FW_FLAGS_SESSION_ERROR)) ||
++	    (!(pkt->flags & HFI_FW_FLAGS_SUCCESS) &&
++	     (pkt->flags || inst->domain != ENCODER ||
++	      !inst->core->iris_firmware_data->drain_without_success_flag))) {
+ 		iris_inst_change_state(inst, IRIS_INST_ERROR);
+ 		return 0;
+ 	}
+--- a/drivers/media/platform/qcom/iris/iris_platform_common.h
++++ b/drivers/media/platform/qcom/iris/iris_platform_common.h
+@@ -318,6 +318,10 @@
+ 
+ 	/* HFI_CMD_RESUME without payload (Gen2 firmware of VPU 2.0 SoCs) */
+ 	bool resume_without_payload;
++	/* One DPB (BUF_SCRATCH_2) buffer for each reconstructed frame (Iris2) */
++	bool iris2_enc_recon_buffers;
++	/* HFI_CMD_DRAIN of the encoder answered without flags (Iris2) */
++	bool drain_without_success_flag;
+ };
+ 
+ struct iris_firmware_desc {
+@@ -354,8 +358,8 @@
+ 	u32 tz_cp_config_data_size;
+ 	u32 num_vpp_pipe;
+ 	bool no_aon;
+-	/* Do not register the encoder (encoding not working on this SoC) */
+-	bool no_encoder;
++	/* The encoder ARP buffer lives in the secure non-pixel context */
++	bool isolated_arp;
+ 	bool no_rpmh;
+ 	u32 wd_intr_mask;
+ 	u32 icc_ib_multiplier;
+--- a/drivers/media/platform/qcom/iris/iris_platform_vpu2.c
++++ b/drivers/media/platform/qcom/iris/iris_platform_vpu2.c
+@@ -45,7 +45,7 @@
+ 
+ static const struct iris_firmware_desc iris_vpu20_p4_gen2_desc = {
+ 	.firmware_data = &iris_hfi_gen2_vpu2_data,
+-	.get_vpu_buffer_size = iris_vpu_buf_size,
++	.get_vpu_buffer_size = iris_vpu2_sm8450_buf_size,
+ 	.fwname = "qcom/vpu/vpu20_p4_gen2.mbn",
+ };
+ 
+@@ -211,11 +211,7 @@
+ 	.num_vpp_pipe = 4,
+ 	.wd_intr_mask = WRAPPER_INTR_STATUS_A2HWD_BMSK,
+ 	.icc_ib_multiplier = 1,
+-	/*
+-	 * The encoder hangs the firmware at the start of a session and the
+-	 * next register access resets the SoC; keep it off until fixed.
+-	 */
+-	.no_encoder = true,
++	.isolated_arp = true,
+ 	.max_session_count = 16,
+ 	.max_core_mbpf = NUM_MBS_8K,
+ 	.max_core_mbps = ((7680 * 4320) / 256) * 60,
+--- a/drivers/media/platform/qcom/iris/iris_buffer.h
++++ b/drivers/media/platform/qcom/iris/iris_buffer.h
+@@ -78,6 +78,7 @@
+  * @data_size: data size in bytes
+  * @device_addr: device address of the buffer
+  * @kvaddr: kernel virtual address of the buffer
++ * @arp: DMA allocation owned by CP_NON_PIXEL for Iris2 ARP, NULL otherwise
+  * @dma_attrs: dma attributes
+  * @flags: buffer flags. It is represented as bit masks.
+  * @timestamp: timestamp of the buffer in nano seconds (ns)
+@@ -95,6 +96,7 @@
+ 	size_t				data_size;
+ 	dma_addr_t			device_addr;
+ 	void				*kvaddr;
++	struct sg_table			*arp;
+ 	unsigned long			dma_attrs;
+ 	u32				flags; /* V4L2_BUF_FLAG_* */
+ 	u64				timestamp;
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2.c
+@@ -2025,15 +2025,41 @@
+ 	BUF_LINE,
+ };
+ 
++/* BUF_SCRATCH_2 maps to HFI_BUFFER_DPB, one for each reconstructed frame */
++static const u32 sm8450_enc_op_int_buf_tbl[] = {
++	BUF_BIN,
++	BUF_COMV,
++	BUF_NON_COMV,
++	BUF_LINE,
++	BUF_SCRATCH_2,
++};
++
++/* The crop is for the bitstream port only */
++static const u32 sm8450_venc_input_config_params[] = {
++	HFI_PROP_COLOR_FORMAT,
++	HFI_PROP_RAW_RESOLUTION,
++	HFI_PROP_LINEAR_STRIDE_SCANLINE,
++	HFI_PROP_SIGNAL_COLOR_INFO,
++};
++
++static const u32 sm8450_venc_output_config_params[] = {
++	HFI_PROP_BITSTREAM_RESOLUTION,
++	HFI_PROP_CROP_OFFSETS,
++	HFI_PROP_FRAME_RATE,
++	HFI_PROP_CSC,
++};
++
+ const struct iris_firmware_data iris_hfi_gen2_vpu2_data = {
+ 	.init_hfi_ops = iris_hfi_gen2_sys_ops_init,
+ 
+ 	.core_arch = VIDEO_ARCH_LX,
++	.iris2_enc_recon_buffers = true,
++	.drain_without_success_flag = true,
+ 
+ 	.inst_fw_caps_dec = inst_fw_cap_sm8550_dec,
+ 	.inst_fw_caps_dec_size = ARRAY_SIZE(inst_fw_cap_sm8550_dec),
+-	.inst_fw_caps_enc = inst_fw_cap_sm8550_enc,
+-	.inst_fw_caps_enc_size = ARRAY_SIZE(inst_fw_cap_sm8550_enc),
++	.inst_fw_caps_enc = inst_fw_cap_milos_enc,
++	.inst_fw_caps_enc_size = ARRAY_SIZE(inst_fw_cap_milos_enc),
+ 
+ 	.dec_input_config_params_default =
+ 		sm8550_vdec_input_config_params_default,
+@@ -2057,13 +2083,13 @@
+ 		ARRAY_SIZE(sm8550_vdec_output_config_params),
+ 
+ 	.enc_input_config_params =
+-		sm8550_venc_input_config_params,
++		sm8450_venc_input_config_params,
+ 	.enc_input_config_params_size =
+-		ARRAY_SIZE(sm8550_venc_input_config_params),
++		ARRAY_SIZE(sm8450_venc_input_config_params),
+ 	.enc_output_config_params =
+-		sm8550_venc_output_config_params,
++		sm8450_venc_output_config_params,
+ 	.enc_output_config_params_size =
+-		ARRAY_SIZE(sm8550_venc_output_config_params),
++		ARRAY_SIZE(sm8450_venc_output_config_params),
+ 
+ 	.dec_input_prop = sm8550_vdec_subscribe_input_properties,
+ 	.dec_input_prop_size = ARRAY_SIZE(sm8550_vdec_subscribe_input_properties),
+@@ -2087,8 +2113,8 @@
+ 
+ 	.enc_ip_int_buf_tbl = sm8550_enc_ip_int_buf_tbl,
+ 	.enc_ip_int_buf_tbl_size = ARRAY_SIZE(sm8550_enc_ip_int_buf_tbl),
+-	.enc_op_int_buf_tbl = sm8550_enc_op_int_buf_tbl,
+-	.enc_op_int_buf_tbl_size = ARRAY_SIZE(sm8550_enc_op_int_buf_tbl),
++	.enc_op_int_buf_tbl = sm8450_enc_op_int_buf_tbl,
++	.enc_op_int_buf_tbl_size = ARRAY_SIZE(sm8450_enc_op_int_buf_tbl),
+ 	.resume_without_payload = true,
+ };
+ 
+--- a/drivers/media/platform/qcom/iris/iris_hfi_queue.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_queue.c
+@@ -158,7 +158,7 @@
+ 	int ret = 0;
+ 
+ 	mutex_lock(&core->lock);
+-	if (core->state != IRIS_CORE_INIT) {
++	if (core->state != IRIS_CORE_INIT || !core->powered) {
+ 		ret = -EINVAL;
+ 		goto unlock;
+ 	}
+@@ -180,7 +180,7 @@
+ 	int ret = 0;
+ 
+ 	mutex_lock(&core->lock);
+-	if (core->state != IRIS_CORE_INIT) {
++	if (core->state != IRIS_CORE_INIT || !core->powered) {
+ 		ret = -EINVAL;
+ 		goto unlock;
+ 	}

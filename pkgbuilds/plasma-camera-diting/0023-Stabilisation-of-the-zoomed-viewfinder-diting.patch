@@ -1,0 +1,935 @@
+From 6add3c9c82f7e36357fac6fc722f3976401cc3a2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 08:00:39 +0300
+Subject: [PATCH] Stabilisation of the zoomed viewfinder (diting)
+
+The part of the image shown follows the scene instead of the hand, from the
+gyroscope of the sensor processor, read with its time at 416 Hz.
+---
+ src/CMakeLists.txt              |   4 +-
+ src/plasmacamera/gyroscope.cpp  | 457 ++++++++++++++++++++++++++++++++
+ src/plasmacamera/gyroscope.h    |  57 ++++
+ src/plasmacamera/stabilizer.cpp | 157 +++++++++++
+ src/plasmacamera/stabilizer.h   |  53 ++++
+ src/plasmacamera/worker.cpp     |  55 +++-
+ src/plasmacamera/worker.h       |  10 +-
+ 7 files changed, 786 insertions(+), 7 deletions(-)
+ create mode 100644 src/plasmacamera/gyroscope.cpp
+ create mode 100644 src/plasmacamera/gyroscope.h
+ create mode 100644 src/plasmacamera/stabilizer.cpp
+ create mode 100644 src/plasmacamera/stabilizer.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 5e761f0..72421f3 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -10,10 +10,12 @@ set(plasma-camera_SRCS
+     plasmacameramanager.cpp
+     plasmacamera/converter.cpp
+     plasmacamera/fusion.cpp
++    plasmacamera/gyroscope.cpp
+     plasmacamera/ipe.cpp
+     plasmacamera/image.cpp
+     plasmacamera/path.cpp
+     plasmacamera/settings.cpp
++    plasmacamera/stabilizer.cpp
+     plasmacamera/worker.cpp
+     resources.qrc
+ )
+@@ -21,7 +23,7 @@ set(plasma-camera_SRCS
+ find_package(Qt6 REQUIRED COMPONENTS Multimedia)
+ 
+ # loops on 12 MP images
+-set_source_files_properties(plasmacamera/fusion.cpp plasmacamera/converter.cpp PROPERTIES COMPILE_OPTIONS -O3)
++set_source_files_properties(plasmacamera/fusion.cpp plasmacamera/converter.cpp plasmacamera/stabilizer.cpp PROPERTIES COMPILE_OPTIONS -O3)
+ 
+ add_executable(plasma-camera ${plasma-camera_SRCS})
+ target_compile_options(plasma-camera PUBLIC -fexceptions)
+diff --git a/src/plasmacamera/gyroscope.cpp b/src/plasmacamera/gyroscope.cpp
+new file mode 100644
+index 0000000..d3572e7
+--- /dev/null
++++ b/src/plasmacamera/gyroscope.cpp
+@@ -0,0 +1,457 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "gyroscope.h"
++
++#include <QDebug>
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <ctime>
++#include <initializer_list>
++
++#ifdef __linux__
++#include <linux/qrtr.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#endif
++
++/*
++ * Protocol: QMI service 400 of the sensor processor, whose messages hold
++ * protobufs (those of libssc: data/ssc-common.proto). Only what the gyroscope
++ * needs is here.
++ */
++static constexpr uint32_t kSensorService = 400;
++static constexpr uint16_t kControl = 0x20; // QMI message
++static constexpr uint64_t kLookupUid = 0xababababababababULL;
++static constexpr uint32_t kLookup = 512, kFound = 768, kStream = 513, kStop = 10, kMeasure = 1025;
++static constexpr float kRate = 416; // Hz
++static constexpr size_t kSamples = 512; // more than a second
++static constexpr double kTicksPerSecond = 19200000; // system counter, also that of the sensor processor
++static constexpr float kOffsetTime = 15; // s
++static constexpr float kOffsetMost = 0.05f; // rad/s
++static constexpr float kStill = 0.02f; // rad/s, between the extremes of half a second
++static constexpr int kStillCount = 208;
++static constexpr int64_t kAhead = 12000000; // ns: how far the latest measurement can be prolonged
++
++#if defined(__linux__) && defined(__aarch64__)
++
++namespace
++{
++
++using Bytes = std::vector<uint8_t>;
++
++uint64_t counter()
++{
++    uint64_t value;
++    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(value));
++    return value;
++}
++
++void append(Bytes &out, const void *data, size_t size)
++{
++    const uint8_t *bytes = static_cast<const uint8_t *>(data);
++    out.insert(out.end(), bytes, bytes + size);
++}
++
++template<typename T>
++void appendValue(Bytes &out, T value)
++{
++    append(out, &value, sizeof(value));
++}
++
++/* Protobuf fields; the numbers and the lengths here are under 128 */
++void fixed64(Bytes &out, int field, uint64_t value)
++{
++    out.push_back(static_cast<uint8_t>(field << 3 | 1));
++    appendValue(out, value);
++}
++
++void fixed32(Bytes &out, int field, uint32_t value)
++{
++    out.push_back(static_cast<uint8_t>(field << 3 | 5));
++    appendValue(out, value);
++}
++
++void small(Bytes &out, int field, uint8_t value)
++{
++    out.push_back(static_cast<uint8_t>(field << 3));
++    out.push_back(value);
++}
++
++void bytes(Bytes &out, int field, const Bytes &value)
++{
++    out.push_back(static_cast<uint8_t>(field << 3 | 2));
++    out.push_back(static_cast<uint8_t>(value.size()));
++    append(out, value.data(), value.size());
++}
++
++struct Field {
++    int number = 0;
++    uint64_t value = 0;
++    const uint8_t *data = nullptr; // of a length delimited field
++    size_t size = 0;
++};
++
++/* Reads the fields of a message one after the other */
++struct Reader {
++    const uint8_t *at, *end;
++
++    bool varint(uint64_t &value)
++    {
++        value = 0;
++        for (int shift = 0; at < end && shift < 64; shift += 7) {
++            const uint8_t byte = *at++;
++            value |= static_cast<uint64_t>(byte & 127) << shift;
++            if (!(byte & 128)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    bool next(Field &field)
++    {
++        uint64_t key;
++        if (at == nullptr || !varint(key)) {
++            return false;
++        }
++        field = {};
++        field.number = static_cast<int>(key >> 3);
++        const size_t left = static_cast<size_t>(end - at);
++        switch (key & 7) {
++        case 0:
++            return varint(field.value);
++        case 1:
++        case 5: {
++            const size_t size = (key & 7) == 1 ? 8 : 4;
++            if (left < size) {
++                return false;
++            }
++            memcpy(&field.value, at, size);
++            at += size;
++            return true;
++        }
++        case 2: {
++            uint64_t size;
++            if (!varint(size) || size > static_cast<uint64_t>(end - at)) {
++                return false;
++            }
++            field.data = at;
++            field.size = size;
++            at += size;
++            return true;
++        }
++        default:
++            return false;
++        }
++    }
++};
++
++Reader reader(const Field &field)
++{
++    return {field.data, field.data + field.size};
++}
++
++struct Uid {
++    uint64_t low = 0, high = 0;
++    bool operator==(const Uid &) const = default;
++};
++
++Uid readUid(const Field &field)
++{
++    Uid uid;
++    Field part;
++    for (Reader parts = reader(field); parts.next(part);) {
++        (part.number == 1 ? uid.low : uid.high) = part.value;
++    }
++    return uid;
++}
++
++/* A request to a sensor, for the application processor */
++Bytes message(uint16_t transaction, const Uid &sensor, uint32_t id, const Bytes &content)
++{
++    Bytes uid, config, body, request;
++    fixed64(uid, 1, sensor.low);
++    fixed64(uid, 2, sensor.high);
++    small(config, 1, 1);
++    small(config, 2, 0);
++    if (!content.empty()) {
++        bytes(body, 2, content);
++    }
++    bytes(request, 1, uid);
++    fixed32(request, 2, id);
++    bytes(request, 3, config);
++    bytes(request, 4, body);
++
++    const auto size = static_cast<uint16_t>(request.size());
++    Bytes out;
++    out.push_back(0);
++    appendValue(out, transaction);
++    appendValue(out, kControl);
++    appendValue(out, static_cast<uint16_t>(3 + 2 + size + 4));
++    out.push_back(1);
++    appendValue(out, static_cast<uint16_t>(2 + size));
++    appendValue(out, size);
++    append(out, request.data(), size);
++    out.push_back(0x10); // large reports
++    appendValue(out, static_cast<uint16_t>(1));
++    out.push_back(1);
++    return out;
++}
++
++}
++
++void Gyroscope::run()
++{
++    const int fd = socket(AF_QIPCRTR, SOCK_DGRAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) {
++        qInfo() << "Gyroscope: no QRTR";
++        return;
++    }
++    sockaddr_qrtr control{}, service{};
++    socklen_t length = sizeof(control);
++    getsockname(fd, reinterpret_cast<sockaddr *>(&control), &length);
++    control.sq_port = QRTR_PORT_CTRL;
++    qrtr_ctrl_pkt lookup{};
++    lookup.cmd = QRTR_TYPE_NEW_LOOKUP;
++    lookup.server.service = kSensorService;
++    if (sendto(fd, &lookup, sizeof(lookup), 0, reinterpret_cast<sockaddr *>(&control), sizeof(control)) < 0) {
++        qInfo() << "Gyroscope: no QRTR name server";
++        close(fd);
++        return;
++    }
++
++    uint16_t transaction = 0;
++    const auto ask = [&](const Uid &sensor, uint32_t id, const Bytes &content) {
++        const Bytes out = message(++transaction, sensor, id, content);
++        sendto(fd, out.data(), out.size(), 0, reinterpret_cast<sockaddr *>(&service), sizeof(service));
++    };
++
++    Uid sensor;
++    bool found = false, asked = false;
++    Bytes buffer(65536);
++    while (m_running) {
++        pollfd wait{fd, POLLIN, 0};
++        if (poll(&wait, 1, 20) <= 0) {
++            continue;
++        }
++        sockaddr_qrtr from{};
++        length = sizeof(from);
++        const ssize_t size = recvfrom(fd, buffer.data(), buffer.size(), 0, reinterpret_cast<sockaddr *>(&from), &length);
++        if (size <= 0) {
++            continue;
++        }
++        if (from.sq_port == QRTR_PORT_CTRL) {
++            qrtr_ctrl_pkt packet{};
++            memcpy(&packet, buffer.data(), std::min(sizeof(packet), static_cast<size_t>(size)));
++            if (packet.cmd == QRTR_TYPE_NEW_SERVER && packet.server.service == kSensorService && !asked) {
++                asked = true;
++                service.sq_family = AF_QIPCRTR;
++                service.sq_node = packet.server.node;
++                service.sq_port = packet.server.port;
++                Bytes type;
++                bytes(type, 1, {'g', 'y', 'r', 'o'});
++                ask({kLookupUid, kLookupUid}, kLookup, type);
++            }
++            continue;
++        }
++        // Indications, whose value of type 2 holds the reports
++        if (from.sq_node != service.sq_node || from.sq_port != service.sq_port || size < 7 || buffer[0] != 4) {
++            continue;
++        }
++        const uint8_t *at = buffer.data() + 7, *end = buffer.data() + size;
++        while (end - at >= 3) {
++            const uint8_t type = at[0];
++            const size_t valueSize = at[1] | at[2] << 8;
++            at += 3;
++            if (static_cast<size_t>(end - at) < valueSize) {
++                break;
++            }
++            if (type == 2 && valueSize > 2) {
++                Uid origin;
++                Field field, part;
++                for (Reader report{at + 2, at + valueSize}; report.next(field);) {
++                    if (field.number == 1) {
++                        origin = readUid(field);
++                        continue;
++                    }
++                    if (field.number != 2) {
++                        continue;
++                    }
++                    uint64_t id = 0, ticks = 0;
++                    Field content;
++                    for (Reader parts = reader(field); parts.next(part);) {
++                        if (part.number == 1) {
++                            id = part.value;
++                        } else if (part.number == 2) {
++                            ticks = part.value;
++                        } else if (part.number == 3) {
++                            content = part;
++                        }
++                    }
++                    if (id == kFound && origin.low == kLookupUid && !found) {
++                        for (Reader parts = reader(content); parts.next(part);) {
++                            if (part.number == 2 && !found) {
++                                found = true;
++                                sensor = readUid(part);
++                                uint32_t rate;
++                                memcpy(&rate, &kRate, sizeof(rate));
++                                Bytes config;
++                                fixed32(config, 1, rate);
++                                ask(sensor, kStream, config);
++                                qInfo() << "Gyroscope: started";
++                            }
++                        }
++                    } else if (id == kMeasure && origin == sensor) {
++                        float rate[3];
++                        int count = 0;
++                        for (Reader parts = reader(content); parts.next(part);) {
++                            if (part.number != 1) {
++                                continue;
++                            }
++                            if (part.data) { // packed
++                                for (size_t i = 0; i + 4 <= part.size && count < 3; i += 4) {
++                                    memcpy(&rate[count++], part.data + i, 4);
++                                }
++                            } else if (count < 3) {
++                                memcpy(&rate[count++], &part.value, 4);
++                            }
++                        }
++                        if (count == 3) {
++                            add(ticks, rate);
++                        }
++                    }
++                }
++            }
++            at += valueSize;
++        }
++    }
++    if (found) {
++        ask(sensor, kStop, {});
++    }
++    close(fd);
++}
++
++void Gyroscope::add(uint64_t ticks, const float *raw)
++{
++    // The system counter against CLOCK_MONOTONIC, that is slightly adjusted
++    timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    const double age = static_cast<double>(static_cast<int64_t>(counter() - ticks)) / kTicksPerSecond;
++    const int64_t time = now.tv_sec * 1000000000LL + now.tv_nsec - static_cast<int64_t>(age * 1e9);
++
++    // Without the offset
++    std::array<float, 3> rate;
++    bool still = true;
++    for (int i = 0; i < 3; i++) {
++        m_low[i] = m_count ? std::min(m_low[i], raw[i]) : raw[i];
++        m_high[i] = m_count ? std::max(m_high[i], raw[i]) : raw[i];
++        m_sum[i] = (m_count ? m_sum[i] : 0) + raw[i];
++        still &= m_high[i] - m_low[i] < kStill;
++        const float off = raw[i] - m_offset[i];
++        if (std::abs(off) < 3 * kOffsetMost) {
++            m_offset[i] += off / (kRate * kOffsetTime);
++        }
++    }
++    if (++m_count == kStillCount) {
++        m_count = 0;
++    }
++    for (int i = 0; i < 3; i++) {
++        if (!m_count && still) {
++            m_offset[i] = m_sum[i] / kStillCount;
++        }
++        m_offset[i] = std::clamp(m_offset[i], -kOffsetMost, kOffsetMost);
++        rate[i] = raw[i] - m_offset[i];
++    }
++
++    const std::lock_guard lock(m_mutex);
++    Sample sample{time, {}};
++    if (!m_samples.empty()) {
++        const Sample &last = m_samples[(m_next + m_samples.size() - 1) % m_samples.size()];
++        if (time <= last.time) {
++            return;
++        }
++        const double passed = static_cast<double>(time - last.time) / 1e9;
++        for (int i = 0; i < 3; i++) {
++            sample.angles[i] = last.angles[i] + (m_rate[i] + rate[i]) / 2 * passed;
++        }
++    }
++    m_rate = rate;
++    if (m_samples.size() < kSamples) {
++        m_samples.push_back(sample);
++        m_next = 0;
++    } else {
++        m_samples[m_next] = sample;
++        m_next = (m_next + 1) % kSamples;
++    }
++}
++
++#else
++
++void Gyroscope::run()
++{
++}
++
++void Gyroscope::add(uint64_t, const float *)
++{
++}
++
++#endif
++
++Gyroscope::~Gyroscope()
++{
++    stop();
++}
++
++void Gyroscope::start()
++{
++    if (m_running) {
++        return;
++    }
++    m_running = true;
++    m_thread = std::thread(&Gyroscope::run, this);
++}
++
++void Gyroscope::stop()
++{
++    if (!m_running) {
++        return;
++    }
++    m_running = false;
++    m_thread.join();
++    const std::lock_guard lock(m_mutex);
++    m_samples.clear();
++    m_next = 0;
++}
++
++bool Gyroscope::angles(int64_t time, Angles &result) const
++{
++    const std::lock_guard lock(m_mutex);
++    const size_t count = m_samples.size();
++    const auto sample = [&](size_t i) -> const Sample & {
++        return m_samples[(m_next + i) % count];
++    };
++    if (count < 2 || time < sample(0).time || time > sample(count - 1).time + kAhead) {
++        return false;
++    }
++    const Sample &last = sample(count - 1);
++    if (time >= last.time) {
++        for (int i = 0; i < 3; i++) {
++            result[i] = last.angles[i] + m_rate[i] * static_cast<double>(time - last.time) / 1e9;
++        }
++        return true;
++    }
++    size_t low = 0, high = count - 1; // low.time <= time < high.time
++    while (high - low > 1) {
++        const size_t middle = (low + high) / 2;
++        (sample(middle).time <= time ? low : high) = middle;
++    }
++    const Sample &a = sample(low), &b = sample(high);
++    const double share = static_cast<double>(time - a.time) / static_cast<double>(b.time - a.time);
++    for (int i = 0; i < 3; i++) {
++        result[i] = a.angles[i] + (b.angles[i] - a.angles[i]) * share;
++    }
++    return true;
++}
+diff --git a/src/plasmacamera/gyroscope.h b/src/plasmacamera/gyroscope.h
+new file mode 100644
+index 0000000..93b487d
+--- /dev/null
++++ b/src/plasmacamera/gyroscope.h
+@@ -0,0 +1,57 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++/*
++ * Gyroscope of the sensor processor of the Qualcomm SoCs (diting: LSM6DSO), read
++ * over QRTR at 416 Hz with the time of each measurement, on the clock of the
++ * camera images. iio-sensor-proxy and libssc give neither the time nor the
++ * rate. Nothing happens where the service does not exist.
++ */
++
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++class Gyroscope
++{
++public:
++    using Angles = std::array<double, 3>; // rad, axes of the sensor
++
++    ~Gyroscope();
++
++    void start(); // does nothing when it runs
++    void stop();
++
++    /*
++     * Sum of the rotation since the start, at a time of CLOCK_MONOTONIC (ns).
++     * False without measurements around it (or just before it).
++     */
++    bool angles(int64_t time, Angles &result) const;
++
++private:
++    struct Sample {
++        int64_t time;
++        Angles angles;
++    };
++
++    void run();
++    void add(uint64_t ticks, const float *rate);
++
++    std::thread m_thread;
++    std::atomic<bool> m_running = false;
++
++    mutable std::mutex m_mutex;
++    std::vector<Sample> m_samples; // ring
++    size_t m_next = 0;
++    std::array<float, 3> m_rate{};
++
++    // What it gives at rest, learnt slowly in the hand and at once when still
++    std::array<float, 3> m_offset{};
++    std::array<float, 3> m_low{}, m_high{}, m_sum{};
++    int m_count = 0;
++};
+diff --git a/src/plasmacamera/stabilizer.cpp b/src/plasmacamera/stabilizer.cpp
+new file mode 100644
+index 0000000..2329f37
+--- /dev/null
++++ b/src/plasmacamera/stabilizer.cpp
+@@ -0,0 +1,157 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "stabilizer.h"
++
++#include <QDebug>
++#include <QtEnvironmentVariables>
++#include <algorithm>
++#include <cmath>
++
++/* The view turns at the speed of the phone, smoothed over this time (s) twice */
++static constexpr double kSpeed = 0.3;
++/* and comes back to it in about this time, sooner far from it */
++static constexpr double kFollow = 0.8;
++static constexpr double kFollowFar = 2;
++/* The view goes no further than this share of what is shown */
++static constexpr double kFurthest = 0.35;
++static constexpr double kFurthestRoll = 0.03; // rad
++/* From the end of the readout to the time that the camera gives (ns) */
++static constexpr int64_t kLate = 1000000;
++static constexpr int kBlock = 16; // pixels moved together
++
++bool Stabilizer::Shift::none() const
++{
++    return x == 0 && y == 0 && xPerLine == 0 && yPerLine == 0 && yPerColumn == 0;
++}
++
++bool Stabilizer::wanted()
++{
++    return qEnvironmentVariable("PLASMA_CAMERA_EIS") != QLatin1String("0");
++}
++
++void Stabilizer::start()
++{
++    m_gyroscope.start();
++}
++
++void Stabilizer::stop()
++{
++    m_gyroscope.stop();
++    m_time = 0;
++}
++
++Stabilizer::Shift Stabilizer::follow(int64_t time, const QSize &size, const QRect &part, float focal, int rotation, int64_t readout)
++{
++    // When the middle of the part shown, and its first and last lines, were read
++    const int64_t end = time - kLate, begin = end - readout;
++    const auto lineTime = [&](double line) {
++        return begin + static_cast<int64_t>(static_cast<double>(readout) * line / size.height());
++    };
++    const double centre = part.y() + part.height() / 2.0;
++    Gyroscope::Angles middle, first, last;
++    if (focal <= 0 || !m_gyroscope.angles(lineTime(centre), middle) || !m_gyroscope.angles(lineTime(part.y()), first)
++        || !m_gyroscope.angles(lineTime(part.y() + part.height()), last)) {
++        m_time = 0;
++        return {};
++    }
++
++    const double passed = static_cast<double>(time - m_time) / 1e9;
++    if (!m_time || passed <= 0 || passed > 0.3) {
++        m_smooth = middle;
++        m_speed = m_smoothSpeed = {};
++    } else {
++        // Phone axes: x to the right, y to the top, z to the user. The room
++        // there is in each direction, and the zoom, limit the angles.
++        const bool turned = rotation % 180 != 0;
++        const double roomX = std::min(static_cast<double>(size.width() - part.width()) / 2 - 2, kFurthest * part.width());
++        const double roomY = std::min(static_cast<double>(size.height() - part.height()) / 2 - 2, kFurthest * part.height());
++        const std::array<double, 3> furthest = {std::max(turned ? roomX : roomY, 0.0) / focal, std::max(turned ? roomY : roomX, 0.0) / focal, kFurthestRoll};
++        for (int i = 0; i < 3; i++) {
++            // A movement that goes on is followed, without a jerk
++            const double share = 1 - std::exp(-passed / kSpeed);
++            m_speed[i] += share * ((middle[i] - m_last[i]) / passed - m_speed[i]);
++            m_smoothSpeed[i] += share * (m_speed[i] - m_smoothSpeed[i]);
++            const double off = middle[i] - m_smooth[i];
++            const double far = furthest[i] > 0 ? std::abs(off) / furthest[i] : 1;
++            m_smooth[i] += m_smoothSpeed[i] * passed + off * (1 - std::exp(-passed * (1 + kFollowFar * far * far) / kFollow));
++            m_smooth[i] = std::clamp(m_smooth[i], middle[i] - furthest[i], middle[i] + furthest[i]);
++        }
++    }
++    m_time = time;
++    m_last = middle;
++
++    // Where the scene went in the view held upright, u to the right and v to
++    // the bottom, then in the image of the sensor
++    const auto moved = [&](const Gyroscope::Angles &angles) {
++        const double u = focal * (angles[1] - m_smooth[1]), v = focal * (angles[0] - m_smooth[0]);
++        switch (((rotation % 360) + 360) % 360) {
++        case 90:
++            return std::array<double, 2>{v, -u};
++        case 180:
++            return std::array<double, 2>{-u, -v};
++        case 270:
++            return std::array<double, 2>{-v, u};
++        default:
++            return std::array<double, 2>{u, v};
++        }
++    };
++    const auto top = moved(first), bottom = moved(last);
++    const double roll = middle[2] - m_smooth[2]; // the same in the turned image
++    const double height = part.height();
++    Shift shift;
++    shift.xPerLine = static_cast<float>((bottom[0] - top[0]) / height - roll);
++    shift.yPerLine = static_cast<float>((bottom[1] - top[1]) / height);
++    shift.x = static_cast<float>(top[0] + roll * height / 2);
++    shift.yPerColumn = static_cast<float>(roll);
++    shift.y = static_cast<float>(top[1] - roll * part.width() / 2);
++    static const bool log = qEnvironmentVariable("PLASMA_CAMERA_EIS") == QLatin1String("log");
++    if (log) {
++        qInfo("Stabilisation: %.4f s, phone %.5f %.5f %.5f, shown %.5f %.5f %.5f", static_cast<double>(time) / 1e9, middle[0], middle[1], middle[2], m_smooth[0], m_smooth[1],
++              m_smooth[2]);
++    }
++    return shift;
++}
++
++/* Bilinear, with weights in 1/16 */
++static void blend(const uint8_t *__restrict a, const uint8_t *__restrict b, int step, int fx, int fy, uint8_t *__restrict out, int count)
++{
++    const auto w00 = static_cast<uint16_t>((16 - fx) * (16 - fy)), w01 = static_cast<uint16_t>(fx * (16 - fy));
++    const auto w10 = static_cast<uint16_t>((16 - fx) * fy), w11 = static_cast<uint16_t>(fx * fy);
++    for (int i = 0; i < count; i++) {
++        out[i] = static_cast<uint8_t>((a[i] * w00 + a[i + step] * w01 + b[i] * w10 + b[i + step] * w11 + 128) >> 8);
++    }
++}
++
++/* One plane; channels: values per pixel, that stay together */
++static void shiftPlane(const uint8_t *in, size_t stride, int width, int height, const QRect &part, const Stabilizer::Shift &shift, int channels, uint8_t *out)
++{
++    const int block = kBlock / channels;
++    for (int j = 0; j < part.height(); j++) {
++        const float x = static_cast<float>(part.x()) + shift.x + shift.xPerLine * static_cast<float>(j);
++        const float y = static_cast<float>(part.y() + j) + shift.y + shift.yPerLine * static_cast<float>(j);
++        uint8_t *to = out + static_cast<size_t>(j) * part.width() * channels;
++        for (int i = 0; i < part.width(); i += block) {
++            const int count = std::min(block, part.width() - i);
++            const int fx = std::clamp(static_cast<int>(std::lround((x + static_cast<float>(i)) * 16)), 0, (width - count - 1) * 16);
++            const int fy = std::clamp(static_cast<int>(std::lround((y + shift.yPerColumn * static_cast<float>(i + block / 2)) * 16)), 0, (height - 2) * 16);
++            const uint8_t *from = in + static_cast<size_t>(fy / 16) * stride + static_cast<size_t>(fx / 16) * channels;
++            if (count == block) {
++                blend(from, from + stride, channels, fx % 16, fy % 16, to + i * channels, kBlock);
++            } else {
++                blend(from, from + stride, channels, fx % 16, fy % 16, to + i * channels, count * channels);
++            }
++        }
++    }
++}
++
++void shiftedCrop(const uint8_t *y, const uint8_t *uv, size_t stride, const QSize &size, const QRect &part, const Stabilizer::Shift &shift, std::vector<uint8_t> &out)
++{
++    const size_t luma = static_cast<size_t>(part.width()) * part.height();
++    out.resize(luma * 3 / 2);
++    shiftPlane(y, stride, size.width(), size.height(), part, shift, 1, out.data());
++    Stabilizer::Shift half = shift;
++    half.x /= 2;
++    half.y /= 2;
++    shiftPlane(uv, stride, size.width() / 2, size.height() / 2, QRect(part.x() / 2, part.y() / 2, part.width() / 2, part.height() / 2), half, 2, out.data() + luma);
++}
+diff --git a/src/plasmacamera/stabilizer.h b/src/plasmacamera/stabilizer.h
+new file mode 100644
+index 0000000..74f4eb7
+--- /dev/null
++++ b/src/plasmacamera/stabilizer.h
+@@ -0,0 +1,53 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++/*
++ * Stabilisation of the zoomed viewfinder: the part of the image that is shown
++ * follows the scene instead of the hand. The rotation of the phone comes from
++ * the gyroscope; what is shown is a slow version of it. The image itself is
++ * not looked at, so somebody who walks past does not pull it.
++ */
++
++#pragma once
++
++#include "gyroscope.h"
++
++#include <QRect>
++#include <QSize>
++#include <cstdint>
++#include <vector>
++
++class Stabilizer
++{
++public:
++    /*
++     * What to shift, pixels of the image: at the first line, how much more at
++     * each line (rolling shutter and roll), and at each column (roll).
++     */
++    struct Shift {
++        float x = 0, y = 0;
++        float xPerLine = 0, yPerLine = 0;
++        float yPerColumn = 0;
++        bool none() const;
++    };
++
++    static bool wanted(); // PLASMA_CAMERA_EIS=0 disables, =log shows the angles
++
++    void start();
++    void stop();
++
++    /*
++     * For the image finished at this time (ns), of which part is shown.
++     * focal: of the lens, in pixels of the image; rotation: of the sensor, in
++     * degrees; readout: from the first line to the last, ns.
++     */
++    Shift follow(int64_t time, const QSize &size, const QRect &part, float focal, int rotation, int64_t readout);
++
++private:
++    Gyroscope m_gyroscope;
++    Gyroscope::Angles m_last{}, m_speed{}, m_smoothSpeed{}, m_smooth{};
++    int64_t m_time = 0; // of the last image, 0 without
++};
++
++/* The part of an NV12 image shifted that way, without padding: luma then chroma */
++void shiftedCrop(const uint8_t *y, const uint8_t *uv, size_t stride, const QSize &size, const QRect &part, const Stabilizer::Shift &shift, std::vector<uint8_t> &out);
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index ae2760e..8224797 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -156,6 +156,13 @@ static constexpr float kNightBlur = 2.5f;
+ static constexpr float kNightTotal = 3000;
+ static constexpr float kNightMean = 80;
+ static constexpr int kNightWait = 14;
++// Stabilisation: lenses for which it is known to be right, focal length in
++// widths of the image. From the first line to the last of the images (ns).
++static constexpr struct {
++    const char *model;
++    float focal;
++} kStabilized[] = {{"s5khp1", 0.73f}};
++static constexpr int64_t kReadoutWide = 15000000, kReadout = 30000000, kReadoutZoom = 19500000;
+ 
+ static int burstLength(float mean)
+ {
+@@ -662,7 +669,7 @@ void Worker::collectDirect()
+         const bool light = !m_lamp || settled(mean) || m_captureTime.elapsed() >= kLampWaitMs;
+         m_viewMean = mean;
+         if (m_framesInFlight < kMaxFramesInFlight) {
+-            const QVideoFrame frame = nativeFrame(view);
++            const QVideoFrame frame = nativeFrame(view, request);
+             if (frame.isValid()) {
+                 showFrame(frame);
+             }
+@@ -754,7 +761,7 @@ void Worker::processRequestDataAndEmit()
+             const Image *view = m_mappedBuffers[request->buffers().at(m_stream)].get();
+             m_viewMean = Fusion::meanLuma(view->data(0).data(), m_converter.stride(), m_size.width(), m_size.height(), 32);
+             followMovement(request, view);
+-            frame = nativeFrame(view);
++            frame = nativeFrame(view, request);
+         }
+         recycleRequest(request);
+         if (frame.isValid()) {
+@@ -816,17 +823,45 @@ void Worker::recycleRequest(libcamera::Request *request)
+     requestNextFrame();
+ }
+ 
+-QVideoFrame Worker::nativeFrame(const Image *image) const
++Stabilizer::Shift Worker::stabilize(const QRect &part, const libcamera::Request *request)
++{
++    // Only with a margin around what is shown, for the lenses that are known
++    if (!Stabilizer::wanted() || m_focal <= 0 || part.size() == m_size) {
++        m_stabilizer.stop();
++        return {};
++    }
++    m_stabilizer.start();
++    const bool closer = m_settings.sensorZoom();
++    const int64_t exposure = request->metadata().get(libcamera::controls::ExposureTime).value_or(0) * 1000LL;
++    const int64_t time = request->metadata().get(libcamera::controls::SensorTimestamp).value_or(0) - exposure / 2;
++    const bool wide = m_size.width() * 3 > m_size.height() * 4;
++    const int64_t readout = closer ? kReadoutZoom : wide ? kReadoutWide : kReadout;
++    const float focal = m_focal * static_cast<float>(m_size.width()) * (closer ? Settings::kSensorZoom : 1);
++    return m_stabilizer.follow(time, m_size, part, focal, m_rotation, readout);
++}
++
++QVideoFrame Worker::nativeFrame(const Image *image, const libcamera::Request *request)
+ {
+     // Not NV12 for the GPU: the shader of Qt (6.12) swaps the red and blue
+     // coefficients of BT.601 full range
+     const QRect part = zoomRect(m_size, m_settings.digitalZoom());
++    const Stabilizer::Shift shift = stabilize(part, request);
+     QVideoFrame frame(QVideoFrameFormat(part.size(), QVideoFrameFormat::Format_BGRX8888));
+     if (!frame.map(QVideoFrame::WriteOnly)) {
+         return {};
+     }
+-    const size_t stride = m_converter.stride();
+-    fullRangeNV12ToBGRX(image->data(0).data() + part.y() * stride + part.x(), image->data(1).data() + part.y() / 2 * stride + part.x(), stride, part.width(), part.height(), frame.bits(0), frame.bytesPerLine(0));
++    size_t stride = m_converter.stride();
++    const uint8_t *y = image->data(0).data(), *uv = image->data(1).data();
++    if (shift.none()) {
++        y += part.y() * stride + part.x();
++        uv += part.y() / 2 * stride + part.x();
++    } else {
++        shiftedCrop(y, uv, stride, m_size, part, shift, m_shifted);
++        stride = part.width();
++        y = m_shifted.data();
++        uv = y + stride * part.height();
++    }
++    fullRangeNV12ToBGRX(y, uv, stride, part.width(), part.height(), frame.bits(0), frame.bytesPerLine(0));
+     frame.unmap();
+     return frame;
+ }
+@@ -1023,6 +1058,15 @@ bool Worker::processRequestData()
+ 
+ bool Worker::startViewFinder()
+ {
++    const std::string model(m_camera->properties().get(libcamera::properties::Model).value_or(""));
++    m_focal = 0;
++    for (const auto &lens : kStabilized) {
++        if (model.find(lens.model) != std::string::npos) {
++            m_focal = lens.focal;
++        }
++    }
++    m_rotation = (360 - m_camera->properties().get(libcamera::properties::Rotation).value_or(0)) % 360;
++
+     if (!m_camera) {
+         return false;
+     }
+@@ -1099,6 +1143,7 @@ void Worker::stopViewFinder(bool release)
+ {
+     qDebug() << "stop view finder";
+     m_framePollTimer->stop();
++    m_stabilizer.stop();
+ 
+     if (m_camera) {
+         // All pending requests are cancelled. A camera that failed to
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index 6f5f251..ed52140 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -27,6 +27,7 @@
+ #include "fusion.h"
+ #include "image.h"
+ #include "settings.h"
++#include "stabilizer.h"
+ 
+ // needed to pass shared_ptr via signals
+ Q_DECLARE_METATYPE(const std::shared_ptr<libcamera::Camera>)
+@@ -142,7 +143,14 @@ private:
+     int createRequests();
+ 
+     void requestComplete(libcamera::Request *request);
+-    QVideoFrame nativeFrame(const Image *image) const; // from the NV12 of the hardware ISP
++    QVideoFrame nativeFrame(const Image *image, const libcamera::Request *request);
++    Stabilizer::Shift stabilize(const QRect &part, const libcamera::Request *request);
++
++    // Stabilisation of the zoomed viewfinder
++    Stabilizer m_stabilizer;
++    std::vector<uint8_t> m_shifted;
++    float m_focal = 0; // of the lens, in widths of its whole image; 0: not known
++    int m_rotation = 0; // clockwise, of the display // from the NV12 of the hardware ISP
+     void recycleRequest(libcamera::Request *request);
+     void askStillImages();
+     void collectDirect(); // photo from the second stream
+-- 
+2.43.0
+

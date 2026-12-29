@@ -1,0 +1,832 @@
+From 50f38cc815a21e5e073185207764b970cbee1d9b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 19:05:13 +0300
+Subject: [PATCH] HEIF photos with the encoder of the SoC (diting)
+
+About a sixth of the size of the JPEG ones. Constant quality, full range, in
+tiles when the encoder does not take the size of the image. JPEG stays the
+default, and what is saved when there is no encoder. One sequence of file names
+for both.
+---
+ src/CMakeLists.txt                 |   1 +
+ src/camerasettings.kcfg            |   3 +
+ src/contents/ui/SettingsDialog.qml |   7 +
+ src/plasmacamera/heifwriter.cpp    | 412 +++++++++++++++++++++++++++++
+ src/plasmacamera/heifwriter.h      |  32 +++
+ src/plasmacamera/path.cpp          |   8 +-
+ src/plasmacamera/v4l2encoder.cpp   |  22 +-
+ src/plasmacamera/v4l2encoder.h     |   1 +
+ src/plasmacameramanager.cpp        | 106 ++++++--
+ src/plasmacameramanager.h          |  10 +-
+ 10 files changed, 567 insertions(+), 35 deletions(-)
+ create mode 100644 src/plasmacamera/heifwriter.cpp
+ create mode 100644 src/plasmacamera/heifwriter.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 3be9882..305cc7e 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -15,6 +15,7 @@ set(plasma-camera_SRCS
+     plasmacamera/fringes.cpp
+     plasmacamera/fusion.cpp
+     plasmacamera/gyroscope.cpp
++    plasmacamera/heifwriter.cpp
+     plasmacamera/ipe.cpp
+     plasmacamera/image.cpp
+     plasmacamera/opticalstabilizer.cpp
+diff --git a/src/camerasettings.kcfg b/src/camerasettings.kcfg
+index f26f904..0ea8039 100644
+--- a/src/camerasettings.kcfg
++++ b/src/camerasettings.kcfg
+@@ -40,6 +40,9 @@
+         <entry key="highResolution" type="bool">
+             <default>false</default> <!-- photos of the largest size of the sensor -->
+         </entry>
++        <entry key="heifPhotos" type="bool">
++            <default>false</default> <!-- photos: HEIF (HEVC, encoder of the SoC) rather than JPEG -->
++        </entry>
+         <entry key="burstFusion" type="bool">
+             <default>true</default> <!-- photos: fuse a burst (less noise, lifted shadows) -->
+         </entry>
+diff --git a/src/contents/ui/SettingsDialog.qml b/src/contents/ui/SettingsDialog.qml
+index 1a038f3..410be9a 100644
+--- a/src/contents/ui/SettingsDialog.qml
++++ b/src/contents/ui/SettingsDialog.qml
+@@ -46,6 +46,13 @@ Kirigami.MenuDialog {
+             onTriggered: root.cameraManager.burstFusion = !root.cameraManager.burstFusion
+         },
+ 
++        Kirigami.Action {
++            text: root.cameraManager.fileFormat === PlasmaCameraManager.HEIF ? i18n("Photo format: HEIF (smaller files)") : i18n("Photo format: JPEG")
++            icon.name: "image-x-generic-symbolic"
++
++            onTriggered: root.cameraManager.fileFormat = root.cameraManager.fileFormat === PlasmaCameraManager.HEIF ? PlasmaCameraManager.JPEG : PlasmaCameraManager.HEIF
++        },
++
+         Kirigami.Action {
+             text: i18n("Video recording resolution")
+             icon.name: 'view-fullscreen-symbolic'
+diff --git a/src/plasmacamera/heifwriter.cpp b/src/plasmacamera/heifwriter.cpp
+new file mode 100644
+index 0000000..59dbf9f
+--- /dev/null
++++ b/src/plasmacamera/heifwriter.cpp
+@@ -0,0 +1,412 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "heifwriter.h"
++
++#include "v4l2encoder.h"
++
++#include <algorithm>
++#include <cstring>
++
++namespace
++{
++
++using Bytes = std::vector<uint8_t>;
++
++// About: the readers decode the tiles in parallel, 12 MP take 1.2 s in one
++constexpr int kTileWidth = 1024, kTileHeight = 1536;
++
++struct Writer {
++    Bytes out;
++
++    void u8(uint32_t v) { out.push_back(static_cast<uint8_t>(v)); }
++    void u16(uint32_t v) { u8(v >> 8), u8(v); }
++    void u32(uint32_t v) { u16(v >> 16), u16(v); }
++    void text(const char *s) { out.insert(out.end(), s, s + strlen(s)); }
++    void bytes(const Bytes &b) { out.insert(out.end(), b.begin(), b.end()); }
++    size_t box(const char *type)
++    {
++        const size_t start = out.size();
++        u32(0);
++        text(type);
++        return start;
++    }
++    size_t fullBox(const char *type, uint32_t version, uint32_t flags)
++    {
++        const size_t start = box(type);
++        u32(version << 24 | flags);
++        return start;
++    }
++    void set32(size_t at, uint32_t v)
++    {
++        for (int i = 0; i < 4; i++) {
++            out[at + i] = static_cast<uint8_t>(v >> (24 - 8 * i));
++        }
++    }
++    void end(size_t start) { set32(start, static_cast<uint32_t>(out.size() - start)); }
++};
++
++struct Coded {
++    Bytes vps, sps, pps, slices; // slices: each with its length
++};
++
++/* The units between the start codes */
++Coded split(const Bytes &data)
++{
++    Coded coded;
++    const size_t size = data.size();
++    const auto next = [&](size_t from) {
++        for (size_t i = from; i + 3 <= size; i++) {
++            if (!data[i] && !data[i + 1] && data[i + 2] == 1) {
++                return i;
++            }
++        }
++        return size;
++    };
++    for (size_t code = next(0); code < size;) {
++        const size_t start = code + 3;
++        code = next(start);
++        size_t stop = code;
++        while (stop > start && !data[stop - 1]) {
++            stop--; // longer start code, or padding
++        }
++        if (stop - start < 3) {
++            continue;
++        }
++        const int type = data[start] >> 1 & 63;
++        const auto first = data.begin() + static_cast<ptrdiff_t>(start), last = data.begin() + static_cast<ptrdiff_t>(stop);
++        if (type == 32) {
++            coded.vps.assign(first, last);
++        } else if (type == 33) {
++            coded.sps.assign(first, last);
++        } else if (type == 34) {
++            coded.pps.assign(first, last);
++        } else if (type >= 16 && type <= 21) {
++            Writer length;
++            length.u32(static_cast<uint32_t>(stop - start));
++            coded.slices.insert(coded.slices.end(), length.out.begin(), length.out.end());
++            coded.slices.insert(coded.slices.end(), first, last);
++        }
++    }
++    return coded;
++}
++
++Bytes decoderConfiguration(const Coded &coded)
++{
++    // Profile and level: 12 bytes after the header and the first byte
++    Bytes sps;
++    for (size_t i = 0, zeros = 0; i < coded.sps.size() && sps.size() < 15; i++) {
++        if (zeros >= 2 && coded.sps[i] == 3) {
++            zeros = 0;
++            continue;
++        }
++        zeros = coded.sps[i] ? 0 : zeros + 1;
++        sps.push_back(coded.sps[i]);
++    }
++    if (sps.size() < 15 || coded.vps.empty() || coded.pps.empty()) {
++        return {};
++    }
++    Writer w;
++    w.u8(1);
++    w.out.insert(w.out.end(), sps.begin() + 3, sps.begin() + 15);
++    w.u16(0xf000);
++    w.u8(0xfc);
++    w.u8(0xfc | 1); // 4:2:0
++    w.u8(0xf8); // 8 bits
++    w.u8(0xf8);
++    w.u16(0);
++    w.u8(1 << 3 | (sps[2] & 1) << 2 | 3); // one layer, lengths of 4 bytes
++    w.u8(3);
++    for (const Bytes *unit : {&coded.vps, &coded.sps, &coded.pps}) {
++        w.u8(0x80 | ((*unit)[0] >> 1 & 63));
++        w.u16(1);
++        w.u16(static_cast<uint32_t>(unit->size()));
++        w.bytes(*unit);
++    }
++    return w.out;
++}
++
++/* A tile in full range NV12; beyond the image, its last pixels */
++template<int R, int B>
++void lumaLine(const uint8_t *__restrict in, uint8_t *__restrict out, int width)
++{
++    for (int i = 0; i < width; i++) {
++        out[i] = static_cast<uint8_t>((19595u * in[4 * i + R] + 38470u * in[4 * i + 1] + 7471u * in[4 * i + B] + 32768u) >> 16);
++    }
++}
++
++template<int R, int B>
++void chromaLine(const uint8_t *__restrict in, const uint8_t *__restrict next, uint8_t *__restrict out, int pairs)
++{
++    constexpr int kHalf = (128 << 18) + (1 << 17);
++    for (int i = 0; i < pairs; i++) {
++        const int r = in[8 * i + R] + in[8 * i + 4 + R] + next[8 * i + R] + next[8 * i + 4 + R];
++        const int g = in[8 * i + 1] + in[8 * i + 5] + next[8 * i + 1] + next[8 * i + 5];
++        const int b = in[8 * i + B] + in[8 * i + 4 + B] + next[8 * i + B] + next[8 * i + 4 + B];
++        out[2 * i] = static_cast<uint8_t>(std::min((-11058 * r - 21710 * g + 32768 * b + kHalf) >> 18, 255));
++        out[2 * i + 1] = static_cast<uint8_t>(std::min((32768 * r - 27439 * g - 5329 * b + kHalf) >> 18, 255));
++    }
++}
++
++template<int R, int B>
++void tileNV12(const uint8_t *pixels, size_t stride, int width, int height, int x, int y, int tileWidth, int tileHeight, Bytes &nv12)
++{
++    const int seen = std::min(tileWidth, width - x);
++    Bytes a, b;
++    const auto line = [&](int j, Bytes &copy) {
++        const uint8_t *in = pixels + static_cast<size_t>(std::min(y + j, height - 1)) * stride + static_cast<size_t>(x) * 4;
++        if (seen % 2 == 0) {
++            return in;
++        }
++        copy.resize(static_cast<size_t>(seen + 1) * 4);
++        memcpy(copy.data(), in, static_cast<size_t>(seen) * 4);
++        memcpy(&copy[static_cast<size_t>(seen) * 4], in + static_cast<size_t>(seen - 1) * 4, 4);
++        return static_cast<const uint8_t *>(copy.data());
++    };
++    const int even = (seen + 1) & ~1;
++    for (int j = 0; j < tileHeight; j += 2) {
++        const uint8_t *in = line(j, a), *next = line(j + 1, b);
++        uint8_t *luma = &nv12[static_cast<size_t>(j) * tileWidth];
++        lumaLine<R, B>(in, luma, even);
++        lumaLine<R, B>(next, luma + tileWidth, even);
++        std::fill(luma + even, luma + tileWidth, luma[even - 1]);
++        std::fill(luma + tileWidth + even, luma + 2 * tileWidth, luma[tileWidth + even - 1]);
++        uint8_t *chroma = &nv12[static_cast<size_t>(tileHeight + j / 2) * tileWidth];
++        chromaLine<R, B>(in, next, chroma, even / 2);
++        for (int i = even; i < tileWidth; i++) {
++            chroma[i] = chroma[i - 2];
++        }
++    }
++}
++
++}
++
++std::vector<uint8_t> Heif::file(const Tiles &tiles, const std::vector<uint8_t> &exif, std::string &error)
++{
++    const size_t count = tiles.coded.size();
++    std::vector<Coded> coded;
++    for (const Bytes &data : tiles.coded) {
++        coded.push_back(split(data));
++        // The parameters may come with the first one only
++        const Coded &c = coded.back();
++        if (c.slices.empty() || (!c.sps.empty() && c.sps != coded[0].sps) || (!c.pps.empty() && c.pps != coded[0].pps)) {
++            error = "unexpected coded image";
++            return {};
++        }
++    }
++    const Bytes configuration = count && count == static_cast<size_t>(tiles.columns * tiles.rows) ? decoderConfiguration(coded[0]) : Bytes();
++    if (configuration.empty()) {
++        error = "no parameters in the coded image";
++        return {};
++    }
++
++    // Items: the tiles from 1 on, then the image made of them, then EXIF
++    const bool grid = count > 1 || tiles.tileWidth != tiles.width || tiles.tileHeight != tiles.height;
++    const uint32_t primary = grid ? static_cast<uint32_t>(count) + 1 : 1, exifItem = primary + 1;
++    const bool hasExif = !exif.empty();
++
++    Writer w;
++    size_t box = w.box("ftyp");
++    w.text("heic");
++    w.u32(0);
++    w.text("mif1miafheic");
++    w.end(box);
++
++    const size_t meta = w.fullBox("meta", 0, 0);
++    box = w.fullBox("hdlr", 0, 0);
++    w.u32(0);
++    w.text("pict");
++    for (int i = 0; i < 3; i++) {
++        w.u32(0);
++    }
++    w.u8(0);
++    w.end(box);
++    box = w.fullBox("pitm", 0, 0);
++    w.u16(primary);
++    w.end(box);
++
++    std::vector<size_t> places;
++    std::vector<uint32_t> sizes;
++    for (const Coded &c : coded) {
++        sizes.push_back(static_cast<uint32_t>(c.slices.size()));
++    }
++    if (hasExif) {
++        sizes.push_back(static_cast<uint32_t>(exif.size()) + 4);
++    }
++    box = w.fullBox("iloc", 1, 0);
++    w.u16(0x4400);
++    w.u16(static_cast<uint32_t>(sizes.size()) + grid);
++    for (uint32_t item = 1, stored = 0; item <= primary + hasExif; item++) {
++        const bool inside = grid && item == primary; // in this box, not in the data
++        w.u16(item);
++        w.u16(inside ? 1 : 0);
++        w.u16(0);
++        w.u16(1);
++        if (!inside) {
++            places.push_back(w.out.size());
++        }
++        w.u32(0);
++        w.u32(inside ? 8 : sizes[stored++]);
++    }
++    w.end(box);
++
++    const size_t items = w.fullBox("iinf", 0, 0);
++    w.u16(primary + hasExif);
++    for (uint32_t item = 1; item <= primary + hasExif; item++) {
++        box = w.fullBox("infe", 2, item != primary); // hidden, but the image
++        w.u16(item);
++        w.u16(0);
++        w.text(item == exifItem ? "Exif" : grid && item == primary ? "grid" : "hvc1");
++        w.u8(0);
++        w.end(box);
++    }
++    w.end(items);
++
++    if (grid || hasExif) {
++        const size_t references = w.fullBox("iref", 0, 0);
++        if (grid) {
++            box = w.box("dimg");
++            w.u16(primary);
++            w.u16(static_cast<uint32_t>(count));
++            for (uint32_t i = 1; i <= count; i++) {
++                w.u16(i);
++            }
++            w.end(box);
++        }
++        if (hasExif) {
++            box = w.box("cdsc");
++            w.u16(exifItem);
++            w.u16(1);
++            w.u16(primary);
++            w.end(box);
++        }
++        w.end(references);
++    }
++
++    const size_t properties = w.box("iprp"), container = w.box("ipco");
++    box = w.box("hvcC"); // 1
++    w.bytes(configuration);
++    w.end(box);
++    box = w.fullBox("ispe", 0, 0); // 2
++    w.u32(static_cast<uint32_t>(tiles.tileWidth));
++    w.u32(static_cast<uint32_t>(tiles.tileHeight));
++    w.end(box);
++    box = w.box("colr"); // 3: sRGB, BT.601, full range
++    w.text("nclx");
++    w.u16(1);
++    w.u16(13);
++    w.u16(6);
++    w.u8(0x80);
++    w.end(box);
++    box = w.fullBox("pixi", 0, 0); // 4
++    w.u8(3);
++    w.u8(8), w.u8(8), w.u8(8);
++    w.end(box);
++    if (grid) {
++        box = w.fullBox("ispe", 0, 0); // 5
++        w.u32(static_cast<uint32_t>(tiles.width));
++        w.u32(static_cast<uint32_t>(tiles.height));
++        w.end(box);
++    }
++    w.end(container);
++    box = w.fullBox("ipma", 0, 0);
++    w.u32(primary);
++    for (uint32_t item = 1; item <= primary; item++) {
++        w.u16(item);
++        if (grid && item == primary) {
++            w.u8(3);
++            w.u8(5), w.u8(3), w.u8(4);
++        } else {
++            w.u8(4);
++            w.u8(0x81), w.u8(2), w.u8(3), w.u8(4); // essential: how to decode it
++        }
++    }
++    w.end(box);
++    w.end(properties);
++
++    if (grid) {
++        box = w.box("idat");
++        w.u8(0);
++        w.u8(0);
++        w.u8(static_cast<uint32_t>(tiles.rows - 1));
++        w.u8(static_cast<uint32_t>(tiles.columns - 1));
++        w.u16(static_cast<uint32_t>(tiles.width));
++        w.u16(static_cast<uint32_t>(tiles.height));
++        w.end(box);
++    }
++    w.end(meta);
++
++    box = w.box("mdat");
++    size_t place = 0;
++    for (const Coded &c : coded) {
++        w.set32(places[place++], static_cast<uint32_t>(w.out.size()));
++        w.bytes(c.slices);
++    }
++    if (hasExif) {
++        w.set32(places[place++], static_cast<uint32_t>(w.out.size()));
++        w.u32(0);
++        w.bytes(exif);
++    }
++    w.end(box);
++    return w.out;
++}
++
++std::vector<uint8_t> Heif::encode(const uint8_t *pixels, size_t stride, int width, int height, bool rgbx, int qp, const std::vector<uint8_t> &exif, std::string &error)
++{
++    if (width < 1 || height < 1 || width > 65535 || height > 65535) {
++        error = "size";
++        return {};
++    }
++    Tiles tiles;
++    tiles.width = width;
++    tiles.height = height;
++    tiles.columns = (width + kTileWidth - 1) / kTileWidth;
++    tiles.rows = (height + kTileHeight - 1) / kTileHeight;
++    // All of the same size; the encoder does not take small ones
++    tiles.tileWidth = std::max(((width + tiles.columns - 1) / tiles.columns + 127) / 128 * 128, 512);
++    tiles.tileHeight = std::max(((height + tiles.rows - 1) / tiles.rows + 31) / 32 * 32, 512);
++
++    V4l2Encoder::Settings settings;
++    settings.hevc = true;
++    settings.width = tiles.tileWidth;
++    settings.height = tiles.tileHeight;
++    settings.gop = 1;
++    settings.qp = qp;
++    settings.fps = 1;
++    tiles.coded.resize(static_cast<size_t>(tiles.columns * tiles.rows));
++    const V4l2Encoder::Coded take = [&tiles](const uint8_t *data, size_t size, int64_t time, bool) {
++        if (time / 1000000 % 2) {
++            return true;
++        }
++        const size_t tile = static_cast<size_t>(time / 2000000);
++        if (tile >= tiles.coded.size()) {
++            return false;
++        }
++        tiles.coded[tile].insert(tiles.coded[tile].end(), data, data + size);
++        return true;
++    };
++    // A video of the tiles. The encoder puts at least one predicted image after
++    // each key one: every tile twice, for the first one
++    V4l2Encoder encoder;
++    if (!encoder.open(settings)) {
++        error = encoder.error();
++        return {};
++    }
++    const size_t area = static_cast<size_t>(tiles.tileWidth) * tiles.tileHeight;
++    Bytes nv12(area * 3 / 2);
++    for (int tile = 0; tile < tiles.columns * tiles.rows; tile++) {
++        (rgbx ? tileNV12<0, 2> : tileNV12<2, 0>)(pixels, stride, width, height, tile % tiles.columns * tiles.tileWidth, tile / tiles.columns * tiles.tileHeight, tiles.tileWidth,
++                                                 tiles.tileHeight, nv12);
++        for (int64_t time : {2 * tile, 2 * tile + 1}) {
++            if (!encoder.encode(nv12.data(), tiles.tileWidth, &nv12[area], tiles.tileWidth, time * 1000000, take)) {
++                error = encoder.error();
++                return {};
++            }
++        }
++    }
++    if (!encoder.finish(take)) {
++        error = encoder.error();
++        return {};
++    }
++    return file(tiles, exif, error);
++}
+diff --git a/src/plasmacamera/heifwriter.h b/src/plasmacamera/heifwriter.h
+new file mode 100644
+index 0000000..63ad6b7
+--- /dev/null
++++ b/src/plasmacamera/heifwriter.h
+@@ -0,0 +1,32 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++/*
++ * HEIF photos (HEVC, 8 bits, 4:2:0, full range BT.601 as the JPEG ones) with
++ * the encoder of the SoC. It takes widths that are multiples of 128: the image is
++ * made of tiles, together a little larger than it if need be.
++ */
++namespace Heif
++{
++
++/* 32 bits per pixel, B G R x (or R G B x); exif: TIFF structure, may be empty.
++ * The file, or nothing and the reason. */
++std::vector<uint8_t> encode(const uint8_t *pixels, size_t stride, int width, int height, bool rgbx, int qp, const std::vector<uint8_t> &exif, std::string &error);
++
++struct Tiles {
++    int width = 0, height = 0; // image
++    int tileWidth = 0, tileHeight = 0, columns = 0, rows = 0;
++    std::vector<std::vector<uint8_t>> coded; // Annex B, row by row
++};
++
++/* The container only */
++std::vector<uint8_t> file(const Tiles &tiles, const std::vector<uint8_t> &exif, std::string &error);
++
++}
+diff --git a/src/plasmacamera/path.cpp b/src/plasmacamera/path.cpp
+index 7ad325c..fb783d9 100644
+--- a/src/plasmacamera/path.cpp
++++ b/src/plasmacamera/path.cpp
+@@ -31,12 +31,10 @@ QString generateFileName(const QDir &dir, const QString &prefix, const QString &
+     // The extension may be empty if Qt is built without the MIME type feature.
+     int lastMediaIndex = 0;
+     const QStringView maybeDot = !extension.isEmpty() && !extension.startsWith(u'.') ? u"." : u"";
+-    const auto filesList =
+-            dir.entryList({ QStringView(u"%1*%2%3").arg(prefix, maybeDot, extension) });
++    // One sequence, whatever the format: no image_0001.heic next to image_0001.jpg
++    const auto filesList = dir.entryList({ prefix + QStringLiteral("*.*") });
+     for (const QString &fileName : filesList) {
+-        const qsizetype mediaIndexSize =
+-                fileName.size() - prefix.size() - extension.size() - maybeDot.size();
+-        const int mediaIndex = QStringView{ fileName }.mid(prefix.size(), mediaIndexSize).toInt();
++        const int mediaIndex = QStringView{ fileName }.mid(prefix.size(), fileName.lastIndexOf(u'.') - prefix.size()).toInt();
+         lastMediaIndex = qMax(lastMediaIndex, mediaIndex);
+     }
+ 
+diff --git a/src/plasmacamera/v4l2encoder.cpp b/src/plasmacamera/v4l2encoder.cpp
+index 1002f6a..1f96982 100644
+--- a/src/plasmacamera/v4l2encoder.cpp
++++ b/src/plasmacamera/v4l2encoder.cpp
+@@ -105,8 +105,8 @@ bool V4l2Encoder::configure(const Settings &settings)
+     raw.fmt.pix_mp.field = V4L2_FIELD_NONE;
+     raw.fmt.pix_mp.colorspace = V4L2_COLORSPACE_REC709;
+     raw.fmt.pix_mp.ycbcr_enc = V4L2_YCBCR_ENC_601;
+-    raw.fmt.pix_mp.quantization = V4L2_QUANTIZATION_LIM_RANGE;
+-    raw.fmt.pix_mp.xfer_func = V4L2_XFER_FUNC_709;
++    raw.fmt.pix_mp.quantization = settings.qp ? V4L2_QUANTIZATION_FULL_RANGE : V4L2_QUANTIZATION_LIM_RANGE;
++    raw.fmt.pix_mp.xfer_func = settings.qp ? V4L2_XFER_FUNC_SRGB : V4L2_XFER_FUNC_709;
+     if (xioctl(m_fd, VIDIOC_S_FMT, &coded) || xioctl(m_fd, VIDIOC_S_FMT, &raw)) {
+         return fail("format");
+     }
+@@ -117,6 +117,14 @@ bool V4l2Encoder::configure(const Settings &settings)
+         return fail("size of the images");
+     }
+ 
++    // Before the crop: the size of the coded buffers depends on it
++    if (settings.qp) {
++        if (!control(V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 0) || !control(V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP, settings.qp)
++            || !control(V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP, settings.qp)) {
++            return fail("quality");
++        }
++    }
++
+     /* What is seen of the lines and columns added for the encoder */
+     v4l2_selection crop{};
+     crop.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+@@ -130,10 +138,12 @@ bool V4l2Encoder::configure(const Settings &settings)
+     rate.type = kRaw;
+     rate.parm.output.timeperframe = {1000, static_cast<uint32_t>(std::lround(settings.fps * 1000))};
+     xioctl(m_fd, VIDIOC_S_PARM, &rate);
+-    control(V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
+-    control(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
+-    control(V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, std::min(settings.bitrate / 2 * 3, 100000000));
+-    control(V4L2_CID_MPEG_VIDEO_BITRATE, std::min(settings.bitrate, 100000000));
++    if (!settings.qp) {
++        control(V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
++        control(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
++        control(V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, std::min(settings.bitrate / 2 * 3, 100000000));
++        control(V4L2_CID_MPEG_VIDEO_BITRATE, std::min(settings.bitrate, 100000000));
++    }
+     control(V4L2_CID_MPEG_VIDEO_GOP_SIZE, settings.gop);
+     control(V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
+ 
+diff --git a/src/plasmacamera/v4l2encoder.h b/src/plasmacamera/v4l2encoder.h
+index 0daaced..0dbfa85 100644
+--- a/src/plasmacamera/v4l2encoder.h
++++ b/src/plasmacamera/v4l2encoder.h
+@@ -23,6 +23,7 @@ public:
+         float fps = 30;
+         int bitrate = 0; // bit/s
+         int gop = 30;
++        int qp = 0; // photos: this quality whatever the size, and full range
+     };
+     /* A coded image; the first one starts with the parameter sets */
+     using Coded = std::function<bool(const uint8_t *data, size_t size, int64_t time, bool key)>;
+diff --git a/src/plasmacameramanager.cpp b/src/plasmacameramanager.cpp
+index 79cdf16..242d701 100644
+--- a/src/plasmacameramanager.cpp
++++ b/src/plasmacameramanager.cpp
+@@ -2,15 +2,25 @@
+ // SPDX-FileCopyrightText: 2025 Devin Lin <devin@kde.org>
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <QElapsedTimer>
+ #include <QSize>
+ 
+ #include "camerasettings.h"
++#include "plasmacamera/heifwriter.h"
+ #include "plasmacamera/path.h"
+ #include "plasmacameramanager.h"
+ 
+ #include <exiv2/exiv2.hpp>
+ #include <memory>
+ 
++namespace
++{
++
++// Of the HEVC encoder, 1 to 51: 50 MP has less in each pixel
++constexpr int kHeifQp = 14, kHeifQpLarge = 18;
++
++}
++
+ PlasmaCameraManager::PlasmaCameraManager(QObject *parent)
+     : QObject(parent)
+     , m_recorder(new VideoRecorder(this))
+@@ -81,7 +91,7 @@ bool PlasmaCameraManager::isReadyForCapture() const
+ 
+ PlasmaCameraManager::FileFormat PlasmaCameraManager::fileFormat() const
+ {
+-    return m_fileFormat;
++    return CameraSettings::self()->heifPhotos() ? HEIF : JPEG;
+ }
+ 
+ PlasmaCameraManager::FilenamePattern PlasmaCameraManager::filenamePattern() const
+@@ -96,7 +106,7 @@ PlasmaCameraManager::OutputPath PlasmaCameraManager::outputPath() const
+ 
+ QList<PlasmaCameraManager::FileFormat> PlasmaCameraManager::supportedFileFormats() const
+ {
+-    return QList<FileFormat>({JPEG} );
++    return QList<FileFormat>({JPEG, HEIF});
+ }
+ 
+ PlasmaCameraManager::Quality PlasmaCameraManager::quality() const
+@@ -272,8 +282,9 @@ void PlasmaCameraManager::setReadyForCapture(const bool ready)
+ 
+ void PlasmaCameraManager::setFileFormat(const FileFormat fileFormat)
+ {
+-    if (m_fileFormat != fileFormat) {
+-        m_fileFormat = fileFormat;
++    if (this->fileFormat() != fileFormat && supportedFileFormats().contains(fileFormat)) {
++        CameraSettings::self()->setHeifPhotos(fileFormat == HEIF);
++        CameraSettings::self()->save();
+         Q_EMIT fileFormatChanged();
+     }
+ }
+@@ -505,13 +516,17 @@ void PlasmaCameraManager::processCaptureImage(const QQueue<QImage> &frames)
+ 
+     // 12 MP take about half a second: not in the thread of the interface
+     m_savePool.start([this, image = frames.head(), id = photo.id, requested = m_imageCaptureFileName, pattern = m_filenamePattern,
+-                      path = m_outputPath, mirror = photo.mirror, degrees = photo.degrees, time = photo.time]() mutable {
+-        QString fileName = PlasmaLibcameraUtils::generateFileName(requested, QLatin1String("jpg"), pattern, path);
+-        // Two photos in the same second
+-        const QString base = fileName.chopped(4);
+-        for (int n = 2; !requested.isEmpty() && QFile::exists(fileName); n++) {
+-            fileName = QStringLiteral("%1_%2.jpg").arg(base).arg(n);
+-        }
++                      path = m_outputPath, mirror = photo.mirror, degrees = photo.degrees, time = photo.time, heif = fileFormat() == HEIF]() mutable {
++        const auto newFile = [&](const QString &extension) {
++            QString name = PlasmaLibcameraUtils::generateFileName(requested, extension, pattern, path);
++            // Two photos in the same second
++            const QString base = name.chopped(extension.size() + 1);
++            for (int n = 2; !requested.isEmpty() && QFile::exists(name); n++) {
++                name = QStringLiteral("%1_%2.%3").arg(base).arg(n).arg(extension);
++            }
++            return name;
++        };
++        QString fileName = newFile(heif ? QStringLiteral("heic") : QStringLiteral("jpg"));
+ 
+         // Flip image if requested
+         if (mirror) {
+@@ -528,9 +543,18 @@ void PlasmaCameraManager::processCaptureImage(const QQueue<QImage> &frames)
+         // diting: full quality, the default of 50 smeared the details of 12 MP photos
+         qDebug() << "saving image to " << fileName;
+         QFile file(fileName);
+-        const bool saved = image.save(&file, "JPEG", image.width() * image.height() > 20000000 ? 95 : 100); // 50 MP: 48 MB with 100
++        bool saved = heif && saveHeif(file, image, time);
++        if (heif && !saved) {
++            // No encoder: the photo matters more than its format
++            file.close();
++            file.remove();
++            heif = false;
++            fileName = newFile(QStringLiteral("jpg"));
++            file.setFileName(fileName);
++        }
++        saved = saved || image.save(&file, "JPEG", image.width() * image.height() > 20000000 ? 95 : 100); // 50 MP: 48 MB with 100
+         file.close();
+-        if (saved) {
++        if (saved && !heif) {
+             writeExifData(fileName, time);
+         }
+ 
+@@ -554,6 +578,51 @@ QString getExifOffsetFormat(int offsetSeconds)
+     return QStringLiteral("%1%2:%3").arg(sign).arg(hours, 2, 10, QLatin1Char('0')).arg(minutes, 2, 10, QLatin1Char('0'));
+ }
+ 
++bool PlasmaCameraManager::saveHeif(QFile &file, const QImage &image, const QDateTime &time)
++{
++    std::vector<uint8_t> exif;
++    try {
++        Exiv2::ExifData exifData;
++        setExifData(exifData, time);
++        Exiv2::Blob blob;
++        Exiv2::ExifParser::encode(blob, Exiv2::littleEndian, exifData);
++        exif.assign(blob.begin(), blob.end());
++    } catch (const std::exception &e) {
++        qWarning() << "Error writing EXIF data: " << e.what();
++    }
++
++    QImage pixels = image;
++    const bool rgbx = image.format() == QImage::Format_RGBX8888 || image.format() == QImage::Format_RGBA8888;
++    if (!rgbx && image.format() != QImage::Format_RGB32 && image.format() != QImage::Format_ARGB32) {
++        pixels = image.convertToFormat(QImage::Format_RGB32);
++    }
++    QElapsedTimer timer;
++    timer.start();
++    std::string error;
++    const std::vector<uint8_t> data =
++        Heif::encode(pixels.constBits(), pixels.bytesPerLine(), pixels.width(), pixels.height(), rgbx, image.width() * image.height() > 20000000 ? kHeifQpLarge : kHeifQp, exif, error);
++    if (data.empty()) {
++        qWarning() << "HEIF, encoder of the SoC:" << error.c_str() << "- the photo is saved as JPEG";
++        return false;
++    }
++    qDebug() << "HEIF:" << data.size() << "bytes," << timer.elapsed() << "ms";
++    return file.open(QIODevice::WriteOnly) && file.write(reinterpret_cast<const char *>(data.data()), static_cast<qint64>(data.size())) == static_cast<qint64>(data.size())
++        && file.flush();
++}
++
++void PlasmaCameraManager::setExifData(Exiv2::ExifData &exifData, const QDateTime &time)
++{
++    const std::string exifDateTime = time.toString(QStringLiteral("yyyy:MM:dd HH:mm:ss")).toStdString();
++    exifData["Exif.Image.DateTime"] = exifDateTime;
++    exifData["Exif.Photo.DateTimeOriginal"] = exifDateTime;
++    exifData["Exif.Photo.DateTimeDigitized"] = exifDateTime;
++
++    const std::string exifOffset = getExifOffsetFormat(time.offsetFromUtc()).toStdString();
++    exifData["Exif.Photo.OffsetTime"] = exifOffset;
++    exifData["Exif.Photo.OffsetTimeOriginal"] = exifOffset;
++    exifData["Exif.Photo.OffsetTimeDigitized"] = exifOffset;
++}
++
+ void PlasmaCameraManager::writeExifData(const QString &fileName, const QDateTime &time)
+ {
+     try {
+@@ -566,16 +635,7 @@ void PlasmaCameraManager::writeExifData(const QString &fileName, const QDateTime
+ 
+         Exiv2::ExifData &exifData = image->exifData();
+ 
+-        // Write time and date related information
+-        std::string exifDateTime = time.toString(QStringLiteral("yyyy:MM:dd HH:mm:ss")).toStdString();
+-        exifData["Exif.Image.DateTime"] = exifDateTime;
+-        exifData["Exif.Photo.DateTimeOriginal"] = exifDateTime;
+-        exifData["Exif.Photo.DateTimeDigitized"] = exifDateTime;
+-
+-        std::string exifOffset = getExifOffsetFormat(time.offsetFromUtc()).toStdString();
+-        exifData["Exif.Photo.OffsetTime"] = exifOffset;
+-        exifData["Exif.Photo.OffsetTimeOriginal"] = exifOffset;
+-        exifData["Exif.Photo.OffsetTimeDigitized"] = exifOffset;
++        setExifData(exifData, time);
+ 
+         image->setExifData(exifData);
+         image->writeMetadata();
+diff --git a/src/plasmacameramanager.h b/src/plasmacameramanager.h
+index a0ccfb8..66ff0c8 100644
+--- a/src/plasmacameramanager.h
++++ b/src/plasmacameramanager.h
+@@ -6,6 +6,7 @@
+ 
+ #include <KAboutData>
+ #include <QDateTime>
++#include <QFile>
+ #include <QPointer>
+ #include <QQueue>
+ #include <QThreadPool>
+@@ -16,6 +17,11 @@
+ #include <libcamera/libcamera.h>
+ #include <libcamera/camera_manager.h>
+ 
++namespace Exiv2
++{
++class ExifData;
++}
++
+ #include "plasmacamera.h"
+ #include "videorecorder.h"
+ 
+@@ -85,6 +91,7 @@ public:
+         PNG,
+         WebP,
+         Tiff,
++        HEIF,
+     };
+     Q_ENUM(FileFormat)
+ 
+@@ -241,7 +248,9 @@ private:
+     /*!
+      * Writes EXIF data based on the current camera state to the given fileName.
+      */
++    static void setExifData(Exiv2::ExifData &exifData, const QDateTime &time);
+     static void writeExifData(const QString &fileName, const QDateTime &time);
++    static bool saveHeif(QFile &file, const QImage &image, const QDateTime &time);
+ 
+     void setAudioRecordingEnabledInternal(bool enabled);
+ 
+@@ -261,7 +270,6 @@ private:
+     bool m_readyForCapture = false;
+ 
+     // saving to file
+-    FileFormat m_fileFormat;
+     FilenamePattern m_filenamePattern;
+     OutputPath m_outputPath;
+     Quality m_quality = Quality::NormalQuality;
+-- 
+2.43.0
+

@@ -5,13 +5,13 @@
 pkgname=plasma-camera-diting
 _tag=v26.08.2
 pkgver=26.08.2
-pkgrel=9
+pkgrel=54
 pkgdesc="Appareil photo de Plasma Mobile, aperçu réduit et photos en pleine résolution (Xiaomi diting)"
 arch=(aarch64)
 url="https://invent.kde.org/plasma-mobile/plasma-camera"
 license=(GPL-2.0-or-later LGPL-2.1-or-later)
 depends=(gcc-libs glibc qt6-base qt6-declarative qt6-multimedia qt6-svg qt6-sensors
-         kirigami kcoreaddons ki18n kconfig exiv2 libcamera)
+         kirigami kcoreaddons ki18n kconfig exiv2 libcamera ffmpeg libpulse opencv)
 makedepends=(git extra-cmake-modules qt6-tools)
 provides=(plasma-camera=${pkgver})
 conflicts=(plasma-camera)
@@ -21,8 +21,42 @@ source=("plasma-camera::git+https://github.com/KDE/plasma-camera.git#tag=${_tag}
         0003-Manual-focus-slider-diting.patch
         0004-JPEG-quality-100-diting.patch
         0005-Burst-fusion-for-photos-full-range-colours-diting.patch
-        0006-HDR-darker-images-after-the-burst-when-part-of-the-p.patch)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+        0006-HDR-darker-images-after-the-burst-when-part-of-the-p.patch
+        0007-2x-zoom-of-the-sensor-diting.patch
+        0008-Viewfinder-faster-conversion-late-images-dropped-dit.patch
+        0009-Controls-exposure-slider-larger-buttons-zoom-kept-du.patch
+        0010-Review-saving-out-of-the-interface-photo-that-cannot.patch
+        0011-Photos-from-a-second-stream-without-stopping-the-vie.patch
+        0012-Flash-for-the-whole-photo-next-photo-during-the-fusi.patch
+        0013-HDR-for-the-cameras-of-the-software-ISP-diting.patch
+        0014-Viewfinder-at-60-images-per-second-again-exact-frami.patch
+        0015-Sharpen-the-photos-with-the-IPE-of-the-hardware-ISP-.patch
+        0016-Continuous-zoom-diting.patch
+        0017-Photos-of-the-largest-size-of-the-sensor-50-MP-ditin.patch
+        0018-HDR-without-block-edges-no-black-dots-from-the-IPE-d.patch
+        0019-Sharpen-the-edges-only-not-the-noise-of-the-shadows-.patch
+        0020-Fusion-no-pink-rim-around-the-glints-diting.patch
+        0021-Viewfinder-and-50-MP-no-pink-rim-around-the-glints-d.patch
+        0022-Night-photos-long-exposures-when-the-phone-is-still-.patch
+        0023-Stabilisation-of-the-zoomed-viewfinder-diting.patch
+        0024-Optical-stabilisation-of-the-main-camera-diting.patch
+        0025-No-pink-nor-blue-on-the-finest-details-fusion-after-.patch
+        0026-Video-with-the-encoder-of-the-SoC-from-the-images-of.patch
+        0027-Zoom-during-the-videos-diting.patch
+        0028-Videos-in-16-9-at-a-steady-rate-with-every-camera-di.patch
+        0029-HEIF-photos-with-the-encoder-of-the-SoC-diting.patch
+        0030-Slow-motion-120-and-240-images-per-second-diting.patch
+        0031-Manual-exposure-time-sensitivity-and-white-balance-r.patch
+        0032-Portraits-with-a-blurred-background-diting.patch
+        0033-Lamps-without-bands-videos-at-the-rate-of-the-sensor.patch
+        0034-Steady-videos-with-the-wide-camera-shorter-exposures.patch
+        0035-Camera-stopped-while-the-window-is-hidden-faster-sta.patch
+        0036-Portraits-blurred-background-in-the-viewfinder-ditin.patch
+        72-lampe-camera.rules
+        # réseau du mode portrait, depuis la page de ses auteurs (code en GPL-3.0)
+        "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp16.onnx")
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP'
+            '6a0d5ce6cc17702613be548559879b4521ed424cfe14ddc48d1acaa44d616f64')
 
 prepare() {
   cd plasma-camera
@@ -39,6 +73,38 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0005-Burst-fusion-for-photos-full-range-colours-diting.patch"
   # HDR : trois images plus sombres quand une partie de la photo est brûlée
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0006-HDR-darker-images-after-the-burst-when-part-of-the-p.patch"
+  # bouton 1x / 2x
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0007-2x-zoom-of-the-sensor-diting.patch"
+  # aperçu : conversion rapide, images en retard sautées
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0008-Viewfinder-faster-conversion-late-images-dropped-dit.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0009-Controls-exposure-slider-larger-buttons-zoom-kept-du.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0010-Review-saving-out-of-the-interface-photo-that-cannot.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0011-Photos-from-a-second-stream-without-stopping-the-vie.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0012-Flash-for-the-whole-photo-next-photo-during-the-fusi.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0013-HDR-for-the-cameras-of-the-software-ISP-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0014-Viewfinder-at-60-images-per-second-again-exact-frami.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0015-Sharpen-the-photos-with-the-IPE-of-the-hardware-ISP-.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0016-Continuous-zoom-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0017-Photos-of-the-largest-size-of-the-sensor-50-MP-ditin.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0018-HDR-without-block-edges-no-black-dots-from-the-IPE-d.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0019-Sharpen-the-edges-only-not-the-noise-of-the-shadows-.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0020-Fusion-no-pink-rim-around-the-glints-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0021-Viewfinder-and-50-MP-no-pink-rim-around-the-glints-d.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0022-Night-photos-long-exposures-when-the-phone-is-still-.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0023-Stabilisation-of-the-zoomed-viewfinder-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0024-Optical-stabilisation-of-the-main-camera-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0025-No-pink-nor-blue-on-the-finest-details-fusion-after-.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0026-Video-with-the-encoder-of-the-SoC-from-the-images-of.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0027-Zoom-during-the-videos-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0028-Videos-in-16-9-at-a-steady-rate-with-every-camera-di.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0029-HEIF-photos-with-the-encoder-of-the-SoC-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0030-Slow-motion-120-and-240-images-per-second-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0031-Manual-exposure-time-sensitivity-and-white-balance-r.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0032-Portraits-with-a-blurred-background-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0033-Lamps-without-bands-videos-at-the-rate-of-the-sensor.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0034-Steady-videos-with-the-wide-camera-shorter-exposures.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0035-Camera-stopped-while-the-window-is-hidden-faster-sta.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0036-Portraits-blurred-background-in-the-viewfinder-ditin.patch"
 }
 
 build() {
@@ -51,4 +117,6 @@ build() {
 
 package() {
   DESTDIR="$pkgdir" cmake --install build
+  install -Dm644 "$srcdir/72-lampe-camera.rules" "$pkgdir/usr/lib/udev/rules.d/72-lampe-camera.rules"
+  install -Dm644 "$srcdir/rvm_mobilenetv3_fp16.onnx" "$pkgdir/usr/share/plasma-camera/rvm_mobilenetv3_fp16.onnx"
 }

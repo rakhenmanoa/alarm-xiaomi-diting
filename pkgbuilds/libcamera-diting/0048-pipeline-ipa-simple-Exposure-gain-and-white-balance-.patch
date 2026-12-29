@@ -1,0 +1,334 @@
+From a4672a0a842586484cdc2c29b92f1bf92f5c5df0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 20:31:26 +0300
+Subject: [PATCH] pipeline, ipa: simple: Exposure, gain and white balance of
+ the user (diting)
+
+ExposureTime and AnalogueGain with the exposure loop on: it finds the one that
+is not given. AwbEnable and ColourTemperature for the BPS: the gains come from
+the line of the lights in the table of the colour matrices.
+---
+ src/ipa/simple/algorithms/agc.cpp        |  37 ++++++-
+ src/ipa/simple/algorithms/agc.h          |   3 +
+ src/libcamera/pipeline/simple/simple.cpp | 124 ++++++++++++++++++++++-
+ 3 files changed, 157 insertions(+), 7 deletions(-)
+
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index ad97e49..6723bec 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -84,6 +84,8 @@ int Agc::init(IPAContext &context, const YamlObject &tuningData)
+ {
+ 	context.ctrlMap[&controls::AeEnable] = ControlInfo(false, true, true);
+ 	context.ctrlMap[&controls::ExposureValue] = ControlInfo(-6.0f, 4.0f, 0.0f);
++	context.ctrlMap[&controls::ExposureTime] = ControlInfo(20, 200000, 10000);
++	context.ctrlMap[&controls::AnalogueGain] = ControlInfo(1.0f, 16.0f, 1.0f);
+ 	context.ctrlMap[&controls::FrameDurationLimits] =
+ 		ControlInfo(INT64_C(16000), INT64_C(500000), INT64_C(33333));
+ 
+@@ -156,6 +158,20 @@ void Agc::splitExposure(IPAContext &context, double total,
+ 	const double gainThreshold = std::clamp(gainThreshold_, gainMin, gainMax);
+ 	const double shortMax = agc.exposureMax;
+ 	const double longMax = exposureLongest(context);
++
++	if (!frozen_ && (fixedTime_ > 0us || fixedGain_ > 0.0) && agc.lineDuration > 0us) {
++		/* As long as the sensor can, unless the frame rate matters */
++		const int32_t longest = frameMax_ > 0us || !agc.hasVblank ? exposureLongest(context) :
++					agc.exposureMax + std::max<int32_t>(0, agc.vblankMax - agc.vblankDefault);
++		const double g = fixedGain_ > 0.0 ? std::clamp(fixedGain_, agc.againMin, agc.againMax) : agc.againMin;
++		exposure = fixedTime_ > 0us ? std::clamp(static_cast<int32_t>(std::lround(fixedTime_ / agc.lineDuration)),
++							 agc.exposureMin, longest) :
++			   std::clamp(static_cast<int32_t>(std::min(total / g, 1e8)), agc.exposureMin,
++				      exposureLongest(context));
++		gain = fixedGain_ > 0.0 ? g : std::clamp(total / exposure, agc.againMin, agc.againMax);
++		vblank = vblankFor(context, exposure);
++		return;
++	}
+ 	double exp;
+ 
+ 	total = std::clamp(total, agc.exposureMin * gainMin, longMax * gainMax);
+@@ -189,6 +205,11 @@ void Agc::queueRequest([[maybe_unused]] IPAContext &context,
+ 				 -6.0, 4.0);
+ 	frozen_ = !controls.get(controls::AeEnable).value_or(true);
+ 
++	if (!frozen_) {
++		fixedTime_ = std::max(controls.get(controls::ExposureTime).value_or(0), 0) * 1us;
++		fixedGain_ = std::max(controls.get(controls::AnalogueGain).value_or(0.0f), 0.0f);
++	}
++
+ 	const auto limits = controls.get(controls::FrameDurationLimits);
+ 	frameMin_ = limits ? (*limits)[0] * 1us : utils::Duration{ 0 };
+ 	frameMax_ = limits ? (*limits)[1] * 1us : utils::Duration{ 0 };
+@@ -203,12 +224,23 @@ void Agc::applyTotal(IPAContext &context)
+ {
+ 	auto &agc = context.activeState.agc;
+ 	const auto &limits = context.configuration.agc;
+-	const double longest = limits.exposureMaxLong * limits.againMax;
++	double longest = limits.exposureMaxLong * limits.againMax;
++	if (!frozen_ && fixedTime_ > 0us && limits.lineDuration > 0us)
++		longest = std::max(longest, fixedTime_ / limits.lineDuration * limits.againMax);
+ 	total_ = std::clamp(total_, limits.exposureMin * limits.againMin, longest);
+ 	const double total = total_ * std::pow(2.0, evLoop_);
+ 	splitExposure(context, total, agc.exposure, agc.again, agc.vblank);
+ 	const double sensor = exposureLongest(context) * limits.againMax;
+ 	agc.digital = std::clamp(total / sensor, 1.0, kDigitalMax);
++	if (fixedTime_ > 0us && fixedGain_ > 0.0) {
++		agc.digital = 1.0;
++	} else if (fixedTime_ > 0us || fixedGain_ > 0.0) {
++		/* What the other one can do, and not more: the loop has to come back */
++		const double reach = agc.exposure * agc.again;
++		agc.digital = std::clamp(total / reach, 1.0, kDigitalMax);
++		total_ = std::clamp(total_, 0.25 * reach * std::pow(2.0, -evLoop_),
++				    kDigitalMax * reach * std::pow(2.0, -evLoop_));
++	}
+ }
+ 
+ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+@@ -261,7 +293,8 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+ 	}
+ 
+ 	/* Always: the correction may have to be applied */
+-	total_ *= ratio;
++	if (fixedTime_ <= 0us || fixedGain_ <= 0.0)
++		total_ *= ratio;
+ 	applyTotal(context);
+ 
+ 	auto &agc = context.activeState.agc;
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index a65b240..13a80ee 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -53,6 +53,9 @@ private:
+ 	utils::Duration maxFrameDuration_;
+ 	/* Asked for by the application, 0: as it comes */
+ 	utils::Duration frameMin_{ 0 }, frameMax_{ 0 };
++	/* Chosen by the user, 0: left to the loop */
++	utils::Duration fixedTime_{ 0 };
++	double fixedGain_ = 0.0;
+ 	int32_t exposureLongest(const IPAContext &context) const;
+ 	int32_t vblankFor(const IPAContext &context, int32_t exposure) const;
+ 	/* Gain used before the frame is lengthened */
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 8f354ee..d36fd06 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -321,6 +321,12 @@ public:
+ 	void bpsAeControls(const ControlList &controls);
+ 	void bpsAeSend(double total);
+ 	void bpsFrameLimits();
++	/* Exposure (lines) and gain chosen by the user, 0: left to the loop */
++	std::pair<int32_t, int32_t> bpsFixed_ = { 0, 0 };
++	/* Same for the colour temperature, in K; -1: the gains stay as they are */
++	int32_t bpsWbFixed_ = 0;
++	std::pair<double, double> bpsAeRange() const;
++	void bpsWbControls(const ControlList &controls);
+ 	bool bpsAeFrozen_ = false;
+ 	double bpsEv_ = 0.0;
+ 	double bpsEvSent_ = 0.0;
+@@ -951,6 +957,11 @@ int SimpleCameraData::init()
+ 					map[&controls::AnalogueGain] = ControlInfo(
+ 						1.0f, static_cast<float>(gains->second.max().get<int32_t>()) / least, 1.0f);
+ 				}
++				/* With the line of the lights of the sensor */
++				if (std::ifstream(bpsFile("bps-ccm", nullptr))) {
++					map[&controls::AwbEnable] = ControlInfo(false, true, true);
++					map[&controls::ColourTemperature] = ControlInfo(2000, 10000, 5000);
++				}
+ 				if (sensor_->focusLens()) {
+ 					map[&controls::LensPosition] = ControlInfo(0.0f, 100.0f, 20.0f);
+ 					map[&controls::AfMode] = ControlInfo(
+@@ -1490,7 +1501,9 @@ void SimpleCameraData::bpsAeStart()
+ 	bpsVblank_ = -1;
+ 	bpsExposureLong_ = bpsExposureMax_;
+ 	bpsExposureLimit_ = bpsExposureMax_;
++	const bool chosen = bpsFixed_.first || bpsFixed_.second || bpsManual_.first;
+ 	bpsManual_ = { 0, 0 };
++	bpsFixed_ = { 0, 0 }; /* in lines of another mode, given again */
+ 	bpsLineTime_ = 0.0;
+ 	auto vb = infos.find(V4L2_CID_VBLANK);
+ 	auto hb = infos.find(V4L2_CID_HBLANK);
+@@ -1535,6 +1548,7 @@ void SimpleCameraData::bpsAeStart()
+ 		const double total = bpsLastExposureTime_ / bpsLineTime_ * bpsLastGain_;
+ 		int32_t exposure = std::clamp<int32_t>(std::lround(bpsLastExposureTime_ / bpsLineTime_),
+ 						       bpsExposureMin_,
++						       chosen ? bpsExposureLimit_ :
+ 						       bpsEvLoop_ > 0 ? bpsExposureLong_ : bpsExposureMax_);
+ 		int32_t g = std::clamp<int32_t>(std::lround(total / exposure),
+ 						bpsGainMin_, bpsGainMax_);
+@@ -1571,7 +1585,7 @@ void SimpleCameraData::bpsAeStart()
+ 	bpsAeTotal_ = std::clamp<double>(static_cast<double>(bpsExposure_) * bpsGain_ *
+ 					 std::pow(2.0, -bpsEvLoop_),
+ 					 static_cast<double>(bpsExposureMin_) * bpsGainMin_,
+-					 static_cast<double>(bpsExposureMax_) * bpsGainMax_);
++					 static_cast<double>(chosen ? bpsExposureLimit_ : bpsExposureMax_) * bpsGainMax_);
+ 
+ 	LOG(SimplePipeline, Info)
+ 		<< "BPS exposure loop: exposure " << bpsExposureMin_ << "-"
+@@ -2087,8 +2101,44 @@ namespace {
+ constexpr unsigned int kBpsAfEvWait = 12;
+ } /* namespace */
+ 
++/* White balance of the user: gains on the line of the lights of the sensor */
++void SimpleCameraData::bpsWbControls(const ControlList &controls)
++{
++	if (!bpsAwb_)
++		return;
++
++	int32_t kelvin = 0;
++	if (!controls.get(controls::AwbEnable).value_or(true)) {
++		kelvin = controls.get(controls::ColourTemperature).value_or(-1);
++		if (kelvin >= 0)
++			kelvin = std::clamp(kelvin, 1500, 15000);
++	}
++	if (kelvin == bpsWbFixed_)
++		return;
++	bpsWbFixed_ = kelvin;
++	if (kelvin <= 0 || !bpsCcm_)
++		return;
++
++	const double mired = 1e6 / kelvin;
++	size_t i = 0;
++	const bool rising = bpsCcmLocus_.back()[2] > bpsCcmLocus_.front()[2];
++	while (i + 2 < bpsCcmLocus_.size() &&
++	       (rising ? mired > bpsCcmLocus_[i + 1][2] : mired < bpsCcmLocus_[i + 1][2]))
++		i++;
++	const auto &a = bpsCcmLocus_[i], &b = bpsCcmLocus_[i + 1];
++	const double u = b[2] != a[2] ? std::clamp((mired - a[2]) / (b[2] - a[2]), -1.0, 2.0) : 0.0;
++	bpsWbGains_[2] = std::clamp(bpsWbGains_[0] / std::exp(a[0] + u * (b[0] - a[0])), 0.5, 8.0);
++	bpsWbGains_[1] = std::clamp(bpsWbGains_[0] / std::exp(a[1] + u * (b[1] - a[1])), 0.5, 8.0);
++	LOG(SimplePipeline, Debug)
++		<< "BPS white balance: " << kelvin << " K, gains B "
++		<< bpsWbGains_[1] << " R " << bpsWbGains_[2];
++	bpsAwbApply();
++}
++
+ void SimpleCameraData::bpsAeControls(const ControlList &controls)
+ {
++	bpsWbControls(controls);
++
+ 	if (!bpsAe_)
+ 		return;
+ 
+@@ -2110,6 +2160,34 @@ void SimpleCameraData::bpsAeControls(const ControlList &controls)
+ 		}
+ 	}
+ 
++	/*
++	 * Exposure time or gain of the user with the loop on: it finds the
++	 * other one. With both, nothing is left to it.
++	 */
++	if (!frozen && bpsLineTime_ > 0) {
++		std::pair<int32_t, int32_t> fixed{ 0, 0 };
++		if (const auto t = controls.get(controls::ExposureTime))
++			fixed.first = static_cast<int32_t>(std::clamp<double>(std::round(*t * 1e-6 / bpsLineTime_),
++									      bpsExposureMin_, bpsExposureLimit_));
++		if (const auto g = controls.get(controls::AnalogueGain))
++			fixed.second = static_cast<int32_t>(std::clamp<double>(std::round(*g * bpsGainMin_),
++									       bpsGainMin_, bpsGainMax_));
++		if (fixed != bpsFixed_) {
++			bpsFixed_ = fixed;
++			std::tie(bpsExposure_, bpsGain_) = bpsAeSplit(bpsAeCorrected());
++			bpsAeSend(bpsAeCorrected());
++			bpsLastExposureTime_ = bpsExposure_ * bpsLineTime_;
++			bpsLastGain_ = bpsGain_;
++			bpsAeFrame_ = 1;
++			if (bpsAfState_ == BpsAfState::Locked) {
++				bpsAfNeedRef_ = true;
++				bpsAfWait_ = std::max(bpsAfWait_, kBpsAfEvWait);
++				bpsAfChanged_ = 0;
++				bpsAfSteady_ = 0;
++			}
++		}
++	}
++
+ 	/*
+ 	 * A correction asked by the user: at once, the loop only refines. The
+ 	 * scene did not change, so take a new focus reference instead of a
+@@ -2176,12 +2254,32 @@ double SimpleCameraData::bpsAeCorrected() const
+ 	return bpsAeTotal_ * std::pow(2.0, bpsEvLoop_);
+ }
+ 
++/* What the loop can reach, as exposure x gain */
++std::pair<double, double> SimpleCameraData::bpsAeRange() const
++{
++	const auto [low, lowGain] = bpsAeSplit(0);
++	const auto [high, highGain] = bpsAeSplit(1e12);
++	return { static_cast<double>(low) * lowGain, static_cast<double>(high) * highGain };
++}
++
+ /*
+  * Exposure and gain for a product of the two: the longest exposure first,
+  * then the gain, then slower images if more light was asked for.
+  */
+ std::pair<int32_t, int32_t> SimpleCameraData::bpsAeSplit(double total) const
+ {
++	if (bpsFixed_.first) {
++		/* Not longer than the frames of a video of a given rate */
++		const int32_t exposure = std::clamp(bpsFixed_.first, bpsExposureMin_,
++						    bpsLimits_[1] > 0 ? bpsExposureMax_ : bpsExposureLimit_);
++		return { exposure, bpsFixed_.second ? bpsFixed_.second :
++				   static_cast<int32_t>(std::clamp<double>(total / exposure, bpsGainMin_, bpsGainMax_)) };
++	}
++	if (bpsFixed_.second)
++		return { static_cast<int32_t>(std::clamp<double>(total / bpsFixed_.second,
++								 bpsExposureMin_, bpsExposureLong_)),
++			 bpsFixed_.second };
++
+ 	int32_t exposure = static_cast<int32_t>(std::clamp<double>(total / bpsGainMin_,
+ 								   bpsExposureMin_, bpsExposureMax_));
+ 	if (bpsEvLoop_ > 0 && total > static_cast<double>(exposure) * bpsGainMax_)
+@@ -3304,7 +3402,7 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 	 * B of the mid tones (BT.601 full range NV12, black at 0), then half steps of the gains towards a neutral mean.
+ 	 * The colour matrix keeps grey grey, so this converges on the gains.
+ 	 */
+-	if (bpsAwb_ && map.planes().size() >= 2 &&
++	if (bpsAwb_ && !bpsWbFixed_ && map.planes().size() >= 2 &&
+ 	    map.planes()[1].size() >= static_cast<size_t>(stride) * height / 2) {
+ 		const uint8_t *uv = map.planes()[1].data();
+ 		auto lin = [this](double v) {
+@@ -3349,6 +3447,9 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 		}
+ 	}
+ 
++	if (bpsFixed_.first && bpsFixed_.second)
++		return;
++
+ 	/*
+ 	 * Target in the gamma-encoded output, black at 0. Half steps in the
+ 	 * linear domain keep the loop steady.
+@@ -3384,9 +3485,8 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 	if (std::abs(factor - 1.0) < 0.04)
+ 		return;
+ 
+-	bpsAeTotal_ = std::clamp<double>(bpsAeTotal_ * factor,
+-					 static_cast<double>(bpsExposureMin_) * bpsGainMin_,
+-					 static_cast<double>(bpsExposureMax_) * bpsGainMax_);
++	const auto [least, most] = bpsAeRange();
++	bpsAeTotal_ = std::clamp(bpsAeTotal_ * factor, least, most);
+ 	const auto [exposure, gain] = bpsAeSplit(bpsAeCorrected());
+ 	if (exposure == bpsExposure_ && gain == bpsGain_)
+ 		return;
+@@ -3428,6 +3528,20 @@ void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
+ 					      static_cast<int32_t>(std::lround(exposure * bpsLineTime_ * 1e6)));
+ 		request->_d()->metadata().set(controls::AnalogueGain,
+ 					      static_cast<float>(gain) / bpsGainMin_);
++		if (bpsAwb_ && bpsWbGains_[0] > 0) {
++			const std::array<float, 2> gains = {
++				static_cast<float>(bpsWbGains_[2] / bpsWbGains_[0]),
++				static_cast<float>(bpsWbGains_[1] / bpsWbGains_[0]) };
++			request->_d()->metadata().set(controls::ColourGains, gains);
++		}
++		if (bpsCcm_ && bpsCct_ > 0) {
++			std::array<float, 9> ccm;
++			std::copy(bpsCcmCurrent_.begin(), bpsCcmCurrent_.end(), ccm.begin());
++			request->_d()->metadata().set(controls::ColourCorrectionMatrix, ccm);
++		}
++		if (bpsCcm_ && bpsCct_ > 0)
++			request->_d()->metadata().set(controls::ColourTemperature,
++						      static_cast<int32_t>(std::lround(bpsCct_)));
+ 	}
+ 	/* So that the application can wait for the focus before a photo */
+ 	if (bpsAfState_ != BpsAfState::Off)
+-- 
+2.43.0
+

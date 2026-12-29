@@ -1,0 +1,136 @@
+From 038633ff664184c8068582760f512b096ce5e6b3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 07:01:38 +0300
+Subject: [PATCH] libcamera: simple: BPS exposure time and gain of the
+ application (diting)
+
+ExposureTime and AnalogueGain with AeEnable off, up to what the sensor can
+do whatever the frame rate, for long exposures at night. Both are also in
+the metadata of the images.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 58 +++++++++++++++++++++++-
+ 1 file changed, 57 insertions(+), 1 deletion(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 24afc96..26161e5 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -334,6 +334,9 @@ public:
+ 	int32_t bpsExposureLong_ = 1;
+ 	std::pair<int32_t, int32_t> bpsAeSplit(double total) const;
+ 	double bpsAeCorrected() const;
++	void bpsSensorSend(int32_t exposure, int32_t gain);
++	int32_t bpsExposureLimit_ = 1; /* of the sensor, whatever the frame rate */
++	std::pair<int32_t, int32_t> bpsManual_{ 0, 0 }; /* exposure, gain of the application */
+ 	double bpsAeBase_ = 100.0; /* mean the scene settles at without correction */
+ 	bool bpsAe_ = false;
+ 	unsigned int bpsAeFrame_ = 0;
+@@ -922,7 +925,17 @@ int SimpleCameraData::init()
+ 				ControlInfoMap::Map map{
+ 					{ &controls::AeEnable, ControlInfo(false, true, true) },
+ 					{ &controls::ExposureValue, ControlInfo(-6.0f, 4.0f, 0.0f) },
++					/* Both, with AeEnable off; cut to what the sensor can do */
++					{ &controls::ExposureTime, ControlInfo(20, 500000, 10000) },
++					{ &controls::AnalogueGain, ControlInfo(1.0f, 64.0f, 1.0f) },
+ 				};
++				/* The gain in units of its minimum, as in the loop */
++				const auto gains = sensor_->controls().find(V4L2_CID_ANALOGUE_GAIN);
++				if (gains != sensor_->controls().end()) {
++					const int32_t least = std::max(gains->second.min().get<int32_t>(), 1);
++					map[&controls::AnalogueGain] = ControlInfo(
++						1.0f, static_cast<float>(gains->second.max().get<int32_t>()) / least, 1.0f);
++				}
+ 				if (sensor_->focusLens()) {
+ 					map[&controls::LensPosition] = ControlInfo(0.0f, 100.0f, 20.0f);
+ 					map[&controls::AfMode] = ControlInfo(
+@@ -1420,6 +1433,8 @@ void SimpleCameraData::bpsAeStart()
+ 	 */
+ 	bpsVblank_ = -1;
+ 	bpsExposureLong_ = bpsExposureMax_;
++	bpsExposureLimit_ = bpsExposureMax_;
++	bpsManual_ = { 0, 0 };
+ 	bpsLineTime_ = 0.0;
+ 	auto vb = infos.find(V4L2_CID_VBLANK);
+ 	auto hb = infos.find(V4L2_CID_HBLANK);
+@@ -1447,6 +1462,8 @@ void SimpleCameraData::bpsAeStart()
+ 		if (bpsVblank_ >= 0 && vbMax > vblank) {
+ 			bpsExposureMax_ = height + vbMax - bpsExposureMargin_;
+ 		}
++		if (bpsVblank_ >= 0)
++			bpsExposureLimit_ = height + vb->second.max().get<int32_t>() - bpsExposureMargin_;
+ 		if (bpsVblank_ >= 0 && line > 0) {
+ 			const int64_t slow = rate / (line * kBpsSlowFps);
+ 			const int32_t vbLong = std::min<int64_t>(vb->second.max().get<int32_t>(),
+@@ -1997,7 +2014,7 @@ void SimpleCameraData::bpsAbfUpdate()
+ 		return;
+ 
+ 	/* Sensor gain: the minimum of the analogue gain control is 1x */
+-	const double gain = static_cast<double>(bpsGain_) / bpsGainMin_;
++	const double gain = static_cast<double>(bpsManual_.first ? bpsManual_.second : bpsGain_) / bpsGainMin_;
+ 	int best = 0;
+ 	double bestDist = 1e9;
+ 	for (size_t i = 0; i < bpsAbfEntries_.size(); i++) {
+@@ -2059,6 +2076,32 @@ void SimpleCameraData::bpsAeControls(const ControlList &controls)
+ 		}
+ 	}
+ 
++	/*
++	 * Exposure time and gain of the application, for long exposures at
++	 * night: as given, longer than the images of the loop if need be. The
++	 * loop finds its own values again afterwards.
++	 */
++	const auto time = controls.get(controls::ExposureTime);
++	const auto analogue = controls.get(controls::AnalogueGain);
++	std::pair<int32_t, int32_t> manual{ 0, 0 };
++	if (frozen && time && analogue && bpsLineTime_ > 0 && bpsVblank_ >= 0) {
++		manual.first = static_cast<int32_t>(std::clamp<double>(*time * 1e-6 / bpsLineTime_,
++								       bpsExposureMin_, bpsExposureLimit_));
++		manual.second = static_cast<int32_t>(std::clamp<double>(*analogue * bpsGainMin_,
++									bpsGainMin_, bpsGainMax_));
++	}
++	if (manual != bpsManual_) {
++		bpsManual_ = manual;
++		if (manual.first)
++			bpsSensorSend(manual.first, manual.second);
++		else
++			bpsAeSend(static_cast<double>(bpsExposure_) * bpsGain_ * std::pow(2.0, sent));
++		bpsEvSent_ = sent;
++		bpsAbfUpdate();
++		if (bpsParamsDirty_)
++			bpsParamsSend();
++	}
++
+ 	/* A change of the frozen exposure, or back to the one of the loop */
+ 	if (sent != bpsEvSent_) {
+ 		bpsEvSent_ = sent;
+@@ -2096,7 +2139,12 @@ std::pair<int32_t, int32_t> SimpleCameraData::bpsAeSplit(double total) const
+ void SimpleCameraData::bpsAeSend(double total)
+ {
+ 	const auto [exposure, gain] = bpsAeSplit(total);
++	bpsSensorSend(exposure, gain);
++}
+ 
++/* With the frame length it needs */
++void SimpleCameraData::bpsSensorSend(int32_t exposure, int32_t gain)
++{
+ 	ControlList ctrls(sensor_->controls());
+ 	if (bpsVblank_ >= 0) {
+ 		const int32_t vblank = std::max(bpsVblankMin_,
+@@ -3312,6 +3360,14 @@ void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
+ 		bpsAeProcess(buffer);
+ 
+ 	/* Complete the buffer and the request. */
++	/* What the loop asks of the sensor, a few images ahead of this one */
++	if (bpsAe_ && bpsLineTime_ > 0) {
++		const auto [exposure, gain] = bpsManual_.first ? bpsManual_ : std::pair(bpsExposure_, bpsGain_);
++		request->_d()->metadata().set(controls::ExposureTime,
++					      static_cast<int32_t>(std::lround(exposure * bpsLineTime_ * 1e6)));
++		request->_d()->metadata().set(controls::AnalogueGain,
++					      static_cast<float>(gain) / bpsGainMin_);
++	}
+ 	/* So that the application can wait for the focus before a photo */
+ 	if (bpsAfState_ != BpsAfState::Off)
+ 		request->_d()->metadata().set(controls::AfState,
+-- 
+2.43.0
+

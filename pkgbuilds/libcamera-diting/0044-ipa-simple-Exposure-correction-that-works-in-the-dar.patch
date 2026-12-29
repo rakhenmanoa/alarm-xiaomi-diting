@@ -1,0 +1,230 @@
+From fcdc7c1245ddb84d41ee729ee2eb21e4cf5c6c5d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 11:11:21 +0300
+Subject: [PATCH] ipa: simple: Exposure correction that works in the dark
+ (diting)
+
+The loop looked for the exposure with the correction: where the sensor was
+already at its limits, the correction did nothing, and a positive one ran to
+white where the statistics clip. Keep the exposure without it, add it
+afterwards, and give digitally what the sensor cannot.
+---
+ src/ipa/simple/algorithms/agc.cpp | 86 ++++++++++++++++++++-----------
+ src/ipa/simple/algorithms/agc.h   |  3 +-
+ src/ipa/simple/algorithms/awb.cpp | 10 ++--
+ src/ipa/simple/ipa_context.h      |  1 +
+ 4 files changed, 65 insertions(+), 35 deletions(-)
+
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index 3a24332..23b7b1a 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -58,6 +58,11 @@ static constexpr float kHighlightMax = 0.02;
+ static constexpr float kHighlightMinMsv = 1.6;
+ static constexpr float kHighlightHoldMsv = 1.4;
+ 
++/* Level that a positive correction does not exceed: 5 is all white */
++static constexpr double kHighestMsv = 4.2;
++/* Most that is added after the sensor for one, when it can give no more */
++static constexpr double kDigitalMax = 4.0;
++
+ Agc::Agc()
+ 	: maxFrameDuration_(100ms), gainThreshold_(4.0),
+ 	  exposureTarget_(kExposureOptimal)
+@@ -160,40 +165,52 @@ void Agc::queueRequest([[maybe_unused]] IPAContext &context,
+ 	frozen_ = !controls.get(controls::AeEnable).value_or(true);
+ }
+ 
+-/* Exposure of the loop */
+-void Agc::setTotal(IPAContext &context, double total)
++/*
++ * What the loop found, with the correction: beyond the longest exposure at the
++ * highest gain, the rest is digital.
++ */
++void Agc::applyTotal(IPAContext &context)
+ {
+ 	auto &agc = context.activeState.agc;
++	const auto &limits = context.configuration.agc;
++	const double longest = limits.exposureMaxLong * limits.againMax;
++	total_ = std::clamp(total_, limits.exposureMin * limits.againMin, longest);
++	const double total = total_ * std::pow(2.0, evLoop_);
+ 	splitExposure(context, total, agc.exposure, agc.again, agc.vblank);
++	agc.digital = std::clamp(total / longest, 1.0, kDigitalMax);
+ }
+ 
+ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+ 			 double exposureMSV, double highlights)
+ {
+-	int32_t &exposure = frameContext.sensor.exposure;
+-	double &again = frameContext.sensor.gain;
+-	int32_t &vblank = frameContext.sensor.vblank;
+-
+ 	/*
+ 	 * Proportional correction of the total exposure: the mean sample
+ 	 * value is roughly proportional to it when far from the target,
+ 	 * smaller steps close to it avoid oscillations. At most 2x per step
+ 	 * (the statistics are not linear when clipped).
+-	 */
+-	/*
+-	 * Exposure value: the image without the correction (the sample values
+-	 * start at 1) decides, or the highlight protection would undo a
+-	 * negative one. A positive one starts from the protected level.
++	 *
++	 * Exposure value: the loop looks for the exposure without it, and it
++	 * is added afterwards. So it works as well where the scene is too dark
++	 * for the sensor. A negative one leaves the image as it would have been
++	 * (the sample values start at 1), or the highlight protection would
++	 * undo it. A positive one starts from the protected level, and clips:
++	 * the level that it should give decides.
+ 	 */
+ 	const bool protect = evLoop_ <= 0.0;
+-	exposureMSV = 1.0 + (exposureMSV - 1.0) / std::pow(2.0, evLoop_);
+-	if (protect)
++	const double value = std::pow(2.0, evLoop_);
++	/* What the image would be with the present exposure, all of it */
++	const double sent = std::max(frameContext.sensor.exposure * frameContext.sensor.gain, 1.0);
++	exposureMSV = 1.0 + (exposureMSV - 1.0) * total_ * std::max(value, 1.0) / sent;
++	double target;
++	if (protect) {
+ 		base_ = highlights > kHighlightMax / 2 ?
+ 			std::clamp<double>(exposureMSV, kHighlightHoldMsv, exposureTarget_) :
+ 			exposureTarget_;
+-	else
++		target = exposureTarget_;
++	} else {
+ 		highlights = 0.0;
+-	const double target = protect ? exposureTarget_ : base_;
++		target = std::min(1.0 + (base_ - 1.0) * value, kHighestMsv);
++	}
+ 
+ 	double ratio = 1.0;
+ 	if (std::abs(exposureMSV - target) > kExposureSatisfactory) {
+@@ -212,21 +229,21 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+ 		ratio = std::min(ratio, 1.0);
+ 	}
+ 
+-	if (ratio == 1.0)
+-		return;
+-
+-	double total = static_cast<double>(exposure) * again * ratio;
+-	splitExposure(context, total, exposure, again, vblank);
++	/* Always: the correction may have to be applied */
++	total_ *= ratio;
++	applyTotal(context);
+ 
+-	context.activeState.agc.exposure = exposure;
+-	context.activeState.agc.again = again;
+-	context.activeState.agc.vblank = vblank;
++	auto &agc = context.activeState.agc;
++	frameContext.sensor.exposure = agc.exposure;
++	frameContext.sensor.gain = agc.again;
++	frameContext.sensor.vblank = agc.vblank;
+ 
+ 	LOG(IPASoftExposure, Debug)
+ 		<< "exposureMSV " << exposureMSV << " highlights " << highlights
+ 		<< " ratio " << ratio
+-		<< " exp " << exposure << " again " << again
+-		<< " vblank " << vblank;
++		<< " exp " << agc.exposure << " again " << agc.again
++		<< " vblank " << agc.vblank << " digital " << agc.digital
++		<< " value " << evLoop_;
+ }
+ 
+ void Agc::process(IPAContext &context,
+@@ -250,10 +267,19 @@ void Agc::process(IPAContext &context,
+ 		context.activeState.agc.vblank = frameContext.sensor.vblank;
+ 		context.activeState.agc.valid = true;
+ 
+-		/* Stopped with the darker exposure of an HDR photo */
+-		if (evSent_ != 0.0)
+-			setTotal(context, frameContext.sensor.exposure *
+-					  frameContext.sensor.gain * std::pow(2.0, -evSent_));
++		/*
++		 * Without the correction, and the darker exposure of an HDR
++		 * photo that was the last one. It may be known better, when
++		 * the sensor was at its limits.
++		 */
++		const double sent = frameContext.sensor.exposure * frameContext.sensor.gain *
++				    std::pow(2.0, -evSent_ - evLoop_);
++		const auto &limits = context.configuration.agc;
++		const bool limited = frameContext.sensor.gain > 0.98 * limits.againMax ||
++				     frameContext.sensor.exposure <= limits.exposureMin;
++		if (total_ <= 0.0 || !limited)
++			total_ = sent;
++		applyTotal(context);
+ 	}
+ 
+ 	auto &agc = context.activeState.agc;
+@@ -270,8 +296,8 @@ void Agc::process(IPAContext &context,
+ 	}
+ 	if (ev_ != evLoop_) {
+ 		/* At once, the loop only refines */
+-		setTotal(context, agc.exposure * agc.again * std::pow(2.0, ev_ - evLoop_));
+ 		evLoop_ = ev_;
++		applyTotal(context);
+ 		skip_ = 4;
+ 	}
+ 	if (skip_) {
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 0e06d55..6aaba10 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -34,7 +34,7 @@ private:
+ 			    double exposureMSV, double highlights);
+ 	void splitExposure(IPAContext &context, double total,
+ 			   int32_t &exposure, double &gain, int32_t &vblank);
+-	void setTotal(IPAContext &context, double total);
++	void applyTotal(IPAContext &context);
+ 
+ 	/*
+ 	 * AeEnable and ExposureValue. With the loop on, the value moves its
+@@ -47,6 +47,7 @@ private:
+ 	double evSent_ = 0.0;	/* what was added to it for the sensor */
+ 	unsigned int skip_ = 0;	/* images from before a change */
+ 	double base_ = 0.0;	/* level of the scene without correction */
++	double total_ = 0.0;	/* exposure of the loop without correction */
+ 
+ 	/* Longest frame for long exposures in low light */
+ 	utils::Duration maxFrameDuration_;
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index faee65a..d482685 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -46,16 +46,18 @@ void Awb::prepare(IPAContext &context,
+ 		  DebayerParams *params)
+ {
+ 	auto &gains = context.activeState.awb.gains;
+-	Matrix<float, 3, 3> gainMatrix = { { gains.r(), 0, 0,
+-					     0, gains.g(), 0,
+-					     0, 0, gains.b() } };
++	/* The digital part of the exposure (diting) */
++	const float digital = std::max<float>(context.activeState.agc.digital, 1.0f);
++	Matrix<float, 3, 3> gainMatrix = { { gains.r() * digital, 0, 0,
++					     0, gains.g() * digital, 0,
++					     0, 0, gains.b() * digital } };
+ 	context.activeState.combinedMatrix =
+ 		context.activeState.combinedMatrix * gainMatrix;
+ 
+ 	frameContext.gains.red = gains.r();
+ 	frameContext.gains.blue = gains.b();
+ 
+-	params->gains = gains;
++	params->gains = gains * digital;
+ }
+ 
+ void Awb::process(IPAContext &context,
+diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+index 419c2a9..c5ea1aa 100644
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -55,6 +55,7 @@ struct IPAActiveState {
+ 		double again;
+ 		int32_t vblank;
+ 		bool valid;
++		double digital; /* what the sensor cannot give of a correction */
+ 	} agc;
+ 
+ 	struct {
+-- 
+2.43.0
+

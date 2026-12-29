@@ -1,0 +1,101 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] media: i2c: s5khp1: Write the init table once per power-up
+
+It takes most of the 0.85 s between the start and the first image, and the
+sensor keeps it as long as it is powered (autosuspend, 1 s): changing the mode
+for a photo or the zoom only needs the mode table. The 12 KB of code that the
+4096x3072 mode tables load (0.3 s) are kept in the same way.
+
+---
+--- a/drivers/media/i2c/s5khp1.c
++++ b/drivers/media/i2c/s5khp1.c
+@@ -172,6 +172,10 @@
+ 	struct s5khp1_table mode_tables[S5KHP1_NUM_MODES];
+ 
+ 	const struct s5khp1_mode *mode;
++
++	/* Written since the power-up, kept by the sensor until the next one */
++	bool initialized;
++	const struct s5khp1_reg *patch;
+ };
+ 
+ /* Mode table names are the module data's resolution indices */
+@@ -253,6 +257,21 @@
+ 	},
+ };
+ 
++/*
++ * The tables of the 4096x3072 modes load the same 12 KB of code into the
++ * sensor, 0.3 s over I2C: once per power-up is enough.
++ */
++#define S5KHP1_PATCH_MIN_LEN		1024
++
++static bool s5khp1_patch_loaded(const struct s5khp1 *s5khp1,
++				const struct s5khp1_reg *r)
++{
++	const struct s5khp1_reg *p = s5khp1->patch;
++
++	return p && p->addr == r->addr && p->value == r->value &&
++	       !memcmp(p->data, r->data, r->value);
++}
++
+ static int s5khp1_write_table(struct s5khp1 *s5khp1,
+ 			      const struct s5khp1_table *table)
+ {
+@@ -263,8 +282,15 @@
+ 		const struct s5khp1_reg *r = &table->regs[i];
+ 
+ 		if (r->width == 0) {
++			bool patch = r->value >= S5KHP1_PATCH_MIN_LEN;
++
++			if (patch && s5khp1_patch_loaded(s5khp1, r))
++				continue;
++
+ 			ret = regmap_bulk_write(s5khp1->regmap, r->addr,
+ 						r->data, r->value);
++			if (patch)
++				s5khp1->patch = ret ? NULL : r;
+ 		} else {
+ 			u32 reg = r->width == 2 ? CCI_REG16(r->addr) :
+ 						  CCI_REG8(r->addr);
+@@ -482,9 +508,18 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = s5khp1_write_table(s5khp1, &s5khp1->init_table);
+-	if (!ret)
+-		ret = s5khp1_write_table(s5khp1, &s5khp1->mode_tables[idx]);
++	/*
++	 * The init table takes most of the start (0.6 s). The sensor keeps it
++	 * while it is powered: a change of mode only needs the mode table.
++	 */
++	if (!s5khp1->initialized) {
++		ret = s5khp1_write_table(s5khp1, &s5khp1->init_table);
++		if (ret)
++			goto error;
++		s5khp1->initialized = true;
++	}
++
++	ret = s5khp1_write_table(s5khp1, &s5khp1->mode_tables[idx]);
+ 	if (ret)
+ 		goto error;
+ 
+@@ -504,6 +539,8 @@
+ 
+ error:
+ 	dev_err(s5khp1->dev, "failed to start streaming: %d\n", ret);
++	s5khp1->initialized = false;
++	s5khp1->patch = NULL;
+ 	pm_runtime_put_autosuspend(s5khp1->dev);
+ 
+ 	return ret;
+@@ -964,6 +1001,9 @@
+ 	struct s5khp1 *s5khp1 = to_s5khp1(sd);
+ 	unsigned int i;
+ 
++	s5khp1->initialized = false;
++	s5khp1->patch = NULL;
++
+ 	clk_disable_unprepare(s5khp1->mclk);
+ 	gpiod_set_value_cansleep(s5khp1->reset_gpio, 1);
+ 	usleep_range(5 * USEC_PER_MSEC, 6 * USEC_PER_MSEC);

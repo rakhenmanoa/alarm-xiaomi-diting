@@ -1,0 +1,329 @@
+From 8d9dfce359505556e35ce524d686dd07bf11a399 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 07:49:22 +0300
+Subject: [PATCH] Viewfinder: faster conversion, late images dropped (diting)
+
+The conversion to RGB took 70 % of a core at 60 fps, more than a small
+core can give with the low-power profile: the images then queued up and
+the viewfinder lagged. Vectorized conversion, only the latest image is
+shown, and requests go back to the camera at once.
+---
+ src/plasmacamera.h             |   4 +-
+ src/plasmacamera/converter.cpp |  30 ++++++++++
+ src/plasmacamera/converter.h   |   6 ++
+ src/plasmacamera/worker.cpp    | 100 ++++++++++++++++++++++++++++++++-
+ src/plasmacamera/worker.h      |   7 ++-
+ src/plasmacameramanager.cpp    |   7 +--
+ src/plasmacameramanager.h      |   3 +-
+ 7 files changed, 147 insertions(+), 10 deletions(-)
+
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index 6635f14..e675ecb 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -7,6 +7,8 @@
+ 
+ #include "plasmacamera/worker.h"
+ 
++#include <QVideoFrame>
++
+ 
+ /*
+  * Camera interfaces with a libcamera camera
+@@ -231,7 +233,7 @@ Q_SIGNALS:
+      * While it would make the most sense to switch the libcamera config to StillCapture
+      * for higher quality capture it requires restarting the camera which is simply too slow
+      */
+-    void viewFinderFrame(const QImage &frame); // connect to this to get new frames
++    void viewFinderFrame(const QVideoFrame &frame); // connect to this to get new frames
+     void stillCaptureFrames(const QQueue<QImage> &frames); // connect to this to get captures
+ 
+     // Focus
+diff --git a/src/plasmacamera/converter.cpp b/src/plasmacamera/converter.cpp
+index 56c0361..15120db 100644
+--- a/src/plasmacamera/converter.cpp
++++ b/src/plasmacamera/converter.cpp
+@@ -5,6 +5,8 @@
+  * Convert buffer to RGB
+  */
+ 
++#include <algorithm>
++#include <vector>
+ #include "image.h"
+ #include "converter.h"
+ 
+@@ -409,3 +411,31 @@ void Converter::convertYUVSemiPlanar(const Image *srcImage, unsigned char *dst)
+ 		}
+ 	}
+ }
++
++void fullRangeNV12ToBGRX(const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, uint8_t *dst, size_t dstStride)
++{
++    const int half = width / 2;
++    std::vector<int16_t> red(2 * half), green(2 * half), blue(2 * half);
++    int16_t *__restrict r = red.data(), *__restrict g = green.data(), *__restrict b = blue.data();
++
++    for (int j = 0; j < height; j++) {
++        if (j % 2 == 0) {
++            /* What the chroma adds to the luma, 1/128 */
++            const uint8_t *__restrict c = uv + j / 2 * stride;
++            for (int i = 0; i < half; i++) {
++                const int16_t u = static_cast<int16_t>(c[2 * i] - 128), v = static_cast<int16_t>(c[2 * i + 1] - 128);
++                r[2 * i] = r[2 * i + 1] = static_cast<int16_t>((179 * v + 64) >> 7);
++                g[2 * i] = g[2 * i + 1] = static_cast<int16_t>((-44 * u - 91 * v + 64) >> 7);
++                b[2 * i] = b[2 * i + 1] = static_cast<int16_t>((227 * u + 64) >> 7);
++            }
++        }
++        const uint8_t *__restrict l = y + j * stride;
++        uint8_t *__restrict d = dst + j * dstStride;
++        for (int i = 0; i < 2 * half; i++) {
++            d[4 * i] = static_cast<uint8_t>(std::clamp<int16_t>(static_cast<int16_t>(l[i] + b[i]), 0, 255));
++            d[4 * i + 1] = static_cast<uint8_t>(std::clamp<int16_t>(static_cast<int16_t>(l[i] + g[i]), 0, 255));
++            d[4 * i + 2] = static_cast<uint8_t>(std::clamp<int16_t>(static_cast<int16_t>(l[i] + r[i]), 0, 255));
++            d[4 * i + 3] = 255;
++        }
++    }
++}
+diff --git a/src/plasmacamera/converter.h b/src/plasmacamera/converter.h
+index 1dd1224..0bb0ec9 100644
+--- a/src/plasmacamera/converter.h
++++ b/src/plasmacamera/converter.h
+@@ -15,6 +15,12 @@ class Image;
+ class QImage;
+ 
+ 
++/*
++ * NV12, 0-255, BT.601 to B G R X, in loops that the compiler vectorizes: about
++ * ten times faster than Converter, for the viewfinder.
++ */
++void fullRangeNV12ToBGRX(const uint8_t *y, const uint8_t *uv, size_t stride, int width, int height, uint8_t *dst, size_t dstStride);
++
+ class Converter
+ {
+ public:
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 89817a7..4f47d9e 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -5,8 +5,12 @@
+ 
+ #include "camerasettings.h"
+ 
++#include <QFile>
++
+ #include <algorithm>
++#include <climits>
+ #include <cmath>
++#include <sched.h>
+ 
+ static const QMap<libcamera::PixelFormat, QImage::Format> NATIVE_FORMATS{
+     {libcamera::formats::ABGR8888, QImage::Format_RGBX8888},
+@@ -45,6 +49,41 @@ static constexpr int kDarkFrames = 3;
+ static constexpr float kDarkStops = 3;
+ static constexpr int kDarkWait = 16;
+ 
++/*
++ * The scheduler puts the conversion of the viewfinder on the smallest cores,
++ * where it takes most of the time between two images at 60 fps (10 ms instead
++ * of 2 on the others of the SM8475). Without them, or with all of them again.
++ */
++static void setSmallCores(bool allowed)
++{
++#ifdef Q_OS_LINUX
++    std::vector<int> capacity;
++    int least = INT_MAX, most = 0;
++    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
++        QFile file(QStringLiteral("/sys/devices/system/cpu/cpu%1/cpu_capacity").arg(cpu));
++        if (!file.open(QIODevice::ReadOnly)) {
++            break;
++        }
++        capacity.push_back(file.readAll().trimmed().toInt());
++        least = std::min(least, capacity.back());
++        most = std::max(most, capacity.back());
++    }
++    if (least >= most) {
++        return;
++    }
++    cpu_set_t set;
++    CPU_ZERO(&set);
++    for (size_t cpu = 0; cpu < capacity.size(); cpu++) {
++        if (allowed || capacity[cpu] > least) {
++            CPU_SET(cpu, &set);
++        }
++    }
++    sched_setaffinity(0, sizeof(set), &set);
++#else
++    Q_UNUSED(allowed)
++#endif
++}
++
+ static int burstLength(float mean)
+ {
+     return mean < 45 ? 15 : mean < 90 ? 8 : 4;
+@@ -62,6 +101,7 @@ Worker::~Worker()
+ 
+ void Worker::init()
+ {
++    setSmallCores(false);
+     // start init after we have moved to the other thread
+     m_framePollTimer = new QTimer(this);
+     m_framePollTimer->setInterval(1000 / 60); // manually set 60 fps
+@@ -281,6 +321,37 @@ void Worker::processRequestDataAndEmit()
+         return;
+     }
+ 
++    // Viewfinder of the hardware ISP: the latest image only, so that a slow
++    // moment does not leave the display late
++    if (m_mode == CaptureMode::ViewFinder && !getNativeFormats().contains(m_format) && m_converter.isFullRangeNV12()) {
++        libcamera::Request *request = nullptr;
++        QList<libcamera::Request *> late;
++        {
++            const QMutexLocker lock(&m_doneMutex);
++            while (!m_doneQueue.isEmpty()) {
++                if (request) {
++                    late.append(request);
++                }
++                request = m_doneQueue.dequeue();
++            }
++        }
++        for (libcamera::Request *r : std::as_const(late)) {
++            recycleRequest(r);
++        }
++        if (!request) {
++            return;
++        }
++        QVideoFrame frame;
++        if (request->buffers().count(m_stream)) {
++            frame = nativeFrame(m_mappedBuffers[request->buffers().at(m_stream)].get());
++        }
++        recycleRequest(request);
++        if (frame.isValid()) {
++            Q_EMIT viewFinderFrame(frame);
++        }
++        return;
++    }
++
+     // Populates m_image
+     processRequestData();
+ 
+@@ -315,8 +386,32 @@ void Worker::processRequestDataAndEmit()
+         return;
+     }
+ 
+-    // Emit view finder frame, m_image is moved for performance
+-    Q_EMIT viewFinderFrame(std::move(m_image));
++    if (!m_image.isNull()) {
++        Q_EMIT viewFinderFrame(QVideoFrame(m_image));
++    }
++}
++
++void Worker::recycleRequest(libcamera::Request *request)
++{
++    {
++        const QMutexLocker lock(&m_freeMutex);
++        m_freeQueue.enqueue(request);
++    }
++    // At once: with the timer alone, the camera could run out of buffers
++    requestNextFrame();
++}
++
++QVideoFrame Worker::nativeFrame(const Image *image) const
++{
++    // Not NV12 for the GPU: the shader of Qt (6.12) swaps the red and blue
++    // coefficients of BT.601 full range
++    QVideoFrame frame(QVideoFrameFormat(m_size, QVideoFrameFormat::Format_BGRX8888));
++    if (!frame.map(QVideoFrame::WriteOnly)) {
++        return {};
++    }
++    fullRangeNV12ToBGRX(image->data(0).data(), image->data(1).data(), m_converter.stride(), m_size.width(), m_size.height(), frame.bits(0), frame.bytesPerLine(0));
++    frame.unmap();
++    return frame;
+ }
+ 
+ bool Worker::collectBurst()
+@@ -409,6 +504,7 @@ void Worker::fuseBurst()
+     options.darkFrames = m_darkFrames;
+     options.darkStops = kDarkStops;
+     m_fusionThread = QThread::create([this, options, frames = std::move(m_burstFrames)]() {
++        setSmallCores(true); // a new thread has the affinity of its parent
+         QImage image(frames[0].width, frames[0].height, QImage::Format_RGB32);
+         const Fusion::Stats s = Fusion::merge(frames, image.bits(), image.bytesPerLine(), options);
+         qInfo().nospace() << "Burst fusion: " << s.frames << " images, " << s.used << " used per pixel, mean " << s.mean << ", noise " << s.noise
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index ef9e49e..ddebae9 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -17,6 +17,9 @@
+ #include <libcamera/framebuffer.h>
+ 
+ #include "converter.h"
++
++#include <QVideoFrame>
++#include <QVideoFrameFormat>
+ #include "fusion.h"
+ #include "image.h"
+ #include "settings.h"
+@@ -50,7 +53,7 @@ Q_SIGNALS:
+     // TODO: https://stackoverflow.com/questions/8455887/stack-object-qt-signal-and-parameter-as-reference
+     //		- might not work properly for QQueue unless copy constructor is done recursively
+     //		- it looks like slots with queued connection might work really nicely?
+-    void viewFinderFrame(const QImage &frame); // connect to this to get new frames
++    void viewFinderFrame(const QVideoFrame &frame); // connect to this to get new frames
+     void stillCaptureFrames(const QQueue<QImage> &frames); // connect to this to get captures
+ 
+ public Q_SLOTS:
+@@ -122,6 +125,8 @@ private:
+     int createRequests();
+ 
+     void requestComplete(libcamera::Request *request);
++    QVideoFrame nativeFrame(const Image *image) const; // from the NV12 of the hardware ISP
++    void recycleRequest(libcamera::Request *request);
+     bool collectBurst(); // true when the frame was for the burst of a photo
+     void fuseBurst();
+     void processRequestData(); // convert buffers to QImage stored at m_image
+diff --git a/src/plasmacameramanager.cpp b/src/plasmacameramanager.cpp
+index 425bade..e3af881 100644
+--- a/src/plasmacameramanager.cpp
++++ b/src/plasmacameramanager.cpp
+@@ -511,14 +511,13 @@ void PlasmaCameraManager::setIsSavingVideo(bool isSavingVideo)
+     Q_EMIT isRecordingVideoChanged();
+ }
+ 
+-void PlasmaCameraManager::processViewfinderFrame(const QImage &image)
++void PlasmaCameraManager::processViewfinderFrame(const QVideoFrame &image)
+ {
+-    if (image.isNull()) {
++    if (!image.isValid()) {
+         return;
+     }
+ 
+-    m_currentFrame = image;
+-    QVideoFrame frame = QVideoFrame(image);
++    QVideoFrame frame = image;
+ 
+     // Do software rotation
+     // From testing, most drivers don't seem to implement hardware orientation correctly (CameraConfiguration::orientation),
+diff --git a/src/plasmacameramanager.h b/src/plasmacameramanager.h
+index 90497d3..2a32a02 100644
+--- a/src/plasmacameramanager.h
++++ b/src/plasmacameramanager.h
+@@ -216,7 +216,7 @@ private Q_SLOTS:
+     void setSettings(const Settings &settings);
+ 
+     // image processing
+-    void processViewfinderFrame(const QImage &image);
++    void processViewfinderFrame(const QVideoFrame &image);
+     void processCaptureImage(const QQueue<QImage> &frames);
+     void processVideoFrame();
+     void updateFromOrientationSensor();
+@@ -264,7 +264,6 @@ private:
+     // preview and video recording
+     PlasmaCamera *m_plasmaCamera = nullptr;
+ 
+-    QImage m_currentFrame;
+     QVideoFrame m_videoFrame;
+     QVideoSink *m_videoSink = nullptr;
+     int m_frameRecordingCount = 0;
+-- 
+2.43.0
+

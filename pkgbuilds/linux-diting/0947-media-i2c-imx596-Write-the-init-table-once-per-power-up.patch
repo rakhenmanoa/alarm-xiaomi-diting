@@ -1,0 +1,54 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] media: i2c: imx596: Write the init table once per power-up
+
+The sensor keeps it as long as it is powered (autosuspend, 1 s): the restart
+for a photo only needs the mode table.
+
+---
+--- a/drivers/media/i2c/imx596.c
++++ b/drivers/media/i2c/imx596.c
+@@ -186,6 +186,8 @@
+ 	struct imx596_table mode_tables[ARRAY_SIZE(imx596_supported_modes)];
+ 
+ 	const struct imx596_mode *mode;
++
++	bool initialized;	/* init table written since the power-up */
+ };
+ 
+ static int imx596_write_table(struct imx596 *imx596,
+@@ -370,9 +372,15 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = imx596_write_table(imx596, &imx596->init_table);
+-	if (!ret)
+-		ret = imx596_write_table(imx596, &imx596->mode_tables[idx]);
++	/* The sensor keeps the init table while it is powered */
++	if (!imx596->initialized) {
++		ret = imx596_write_table(imx596, &imx596->init_table);
++		if (ret)
++			goto error;
++		imx596->initialized = true;
++	}
++
++	ret = imx596_write_table(imx596, &imx596->mode_tables[idx]);
+ 	if (ret)
+ 		goto error;
+ 
+@@ -387,6 +395,7 @@
+ 
+ error:
+ 	dev_err(imx596->dev, "failed to start streaming: %d\n", ret);
++	imx596->initialized = false;
+ 	pm_runtime_put_autosuspend(imx596->dev);
+ 
+ 	return ret;
+@@ -807,6 +816,8 @@
+ 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+ 	struct imx596 *imx596 = to_imx596(sd);
+ 
++	imx596->initialized = false;
++
+ 	gpiod_set_value_cansleep(imx596->reset_gpio, 1);
+ 
+ 	clk_disable_unprepare(imx596->mclk);

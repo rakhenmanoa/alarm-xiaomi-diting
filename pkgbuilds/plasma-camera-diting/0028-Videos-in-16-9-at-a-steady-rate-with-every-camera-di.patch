@@ -1,0 +1,206 @@
+From d159367343743de12a181de4c32b3b0d97452097 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 18:25:03 +0300
+Subject: [PATCH] Videos in 16:9 at a steady rate with every camera (diting)
+
+The front, wide and macro cameras recorded the 4:3 images of their viewfinder.
+Take 16:9 ones, from the whole width of the sensor, and ask the software ISP
+for the frame rate of the video, also in the dark.
+---
+ src/plasmacamera.cpp        |  4 ++--
+ src/plasmacamera.h          |  2 +-
+ src/plasmacamera/worker.cpp | 42 ++++++++++++++++++++++++++++++-------
+ src/plasmacamera/worker.h   |  4 ++--
+ src/plasmacameramanager.cpp |  4 +++-
+ 5 files changed, 42 insertions(+), 14 deletions(-)
+
+diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
+index 45e33f5..f36928a 100644
+--- a/src/plasmacamera.cpp
++++ b/src/plasmacamera.cpp
+@@ -441,10 +441,10 @@ void PlasmaCamera::setRecorder(VideoRecorder *recorder)
+     m_cameraWorker->setRecorder(recorder);
+ }
+ 
+-void PlasmaCamera::setVideoHeight(int height)
++void PlasmaCamera::setVideoHeight(int height, int rate)
+ {
+     m_videoMode = height > 0;
+-    m_cameraWorker->setVideoHeight(height);
++    m_cameraWorker->setVideoHeight(height, rate);
+ }
+ 
+ bool PlasmaCamera::mirrorOutput() const
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index d824d17..2c38291 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -239,7 +239,7 @@ public:
+     bool mirrorOutput() const;
+ 
+     void setRecorder(VideoRecorder *recorder); // see Worker
+-    void setVideoHeight(int height);
++    void setVideoHeight(int height, int rate);
+     void lockZoom(bool locked); // see Settings
+ 
+ Q_SIGNALS:
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index cc1d18d..06d22fa 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -14,6 +14,7 @@
+ #include <QFile>
+ 
+ #include <algorithm>
++#include <array>
+ #include <climits>
+ #include <cmath>
+ #include <sched.h>
+@@ -465,6 +466,13 @@ void Worker::setControls(libcamera::Request *request)
+ {
+     m_settings.set(request->controls());
+ 
++    // Videos of the software ISP: a steady rate, also in the dark
++    if (m_videoHeight && !m_stillConfig && m_camera->controls().count(&libcamera::controls::FrameDurationLimits)) {
++        const int64_t frame = 1000000 / std::max<int>(m_videoRate, 1);
++        const std::array<int64_t, 2> limits{frame, frame};
++        request->controls().set(libcamera::controls::FrameDurationLimits, limits);
++    }
++
+     // With the loop off, the value is relative to its exposure. The hardware
+     // ISP keeps it from the viewfinder to the still configuration: nothing to
+     // wait for before the images of the photo
+@@ -552,9 +560,10 @@ bool Worker::recording(const libcamera::Request *request)
+     return m_recorder && m_recorder->wantsImage(request->metadata().get(libcamera::controls::SensorTimestamp).value_or(0));
+ }
+ 
+-void Worker::setVideoHeight(int height)
++void Worker::setVideoHeight(int height, int rate)
+ {
+     m_videoHeight = height;
++    m_videoRate = rate;
+     QMetaObject::invokeMethod(this, [this]() {
+         if (m_mode == CaptureMode::ViewFinder && m_camera && videoSize() != m_videoSize) {
+             switchConfiguration(false);
+@@ -583,11 +592,14 @@ void Worker::followZoom(int64_t time)
+ 
+ QRect Worker::viewPart(float zoom) const
+ {
+-    if (m_videoSize.isNull() || m_size.width() * 3 != m_size.height() * 4) {
++    // 2x zoom of the sensor, 4:3: a 16:9 part for the videos. And the encoder
++    // only knows widths that are multiples of 128: a little less of the wide camera
++    const bool tall = m_size.width() * 3 == m_size.height() * 4;
++    if (m_videoSize.isNull() || (!tall && m_size.width() % 128 == 0)) {
+         return zoomRect(m_size, zoom);
+     }
+-    // 2x zoom of the sensor, 4:3: a 16:9 part for the videos
+-    const QSize video(3840, 2160);
++    const int width = m_size.width() / 128 * 128;
++    const QSize video = tall ? QSize(3840, 2160) : QSize(width, width * 9 / 16 / 2 * 2);
+     return zoomRect(video, zoom).translated((m_size.width() - video.width()) / 4 * 2, (m_size.height() - video.height()) / 4 * 2);
+ }
+ 
+@@ -612,6 +624,17 @@ libcamera::Size Worker::videoSize() const
+                 best = size;
+             }
+         }
++        // The cameras of the software ISP: 16:9 as well, from the whole width of the sensor
++        const libcamera::StreamConfiguration &usual = config->at(0);
++        const auto formats = usual.formats().pixelformats();
++        if (std::find(formats.begin(), formats.end(), libcamera::formats::NV12) == formats.end()) {
++            const int most = std::max<int>(m_videoHeight, 1080);
++            for (const libcamera::Size &size : usual.formats().sizes(usual.pixelFormat)) {
++                if (size.height > best.height && static_cast<int>(size.height) <= most && size.width % 64 == 0 && size.width * 9 == size.height * 16) {
++                    best = size;
++                }
++            }
++        }
+     }
+     return best;
+ }
+@@ -929,7 +952,7 @@ Stabilizer::Shift Worker::stabilize(const QRect &part, const libcamera::Request
+ {
+     // Only with a margin around what is shown, for the lenses that are known
+     // The lens does it already, for the photos too
+-    if (m_optical.active() || !Stabilizer::wanted() || m_focal <= 0 || part.size() == m_size) {
++    if (m_optical.active() || !Stabilizer::wanted() || m_focal <= 0 || part.width() * 20 > m_size.width() * 19) {
+         m_stabilizer.stop();
+         return {};
+     }
+@@ -954,7 +977,7 @@ QVideoFrame Worker::nativeFrame(const Image *image, const libcamera::Request *re
+     // The viewfinder does not need all of the images of a 4K video
+     const bool large = part.width() > static_cast<int>(kViewfinderMaxWidth) && m_videoSize.width;
+     // The video too; with some zoom, the threads that clean the images scale them
+-    const bool halved = large && m_videoHeight <= 1080 && part == whole;
++    const bool halved = large && m_videoHeight <= 1080 && part == whole && whole.height() / 2 >= 1080;
+     const int reduced = !large ? 1 : part.width() > 2 * static_cast<int>(kViewfinderMaxWidth) ? 4 : 2;
+     const QSize view(part.width() / reduced / 2 * 2, part.height() / reduced / 2 * 2);
+     QVideoFrame frame;
+@@ -1001,7 +1024,7 @@ QVideoFrame Worker::nativeFrame(const Image *image, const libcamera::Request *re
+         const int64_t time = request->metadata().get(libcamera::controls::SensorTimestamp).value_or(0);
+         const QMutexLocker lock(&m_recorderMutex);
+         if (m_recorder && raw) {
+-            m_recorder->addImage(y, stride, uv, stride, part.width(), part.height(), time, m_rotation, true, m_videoHeight <= 1080 ? whole.size() / 2 : whole.size());
++            m_recorder->addImage(y, stride, uv, stride, part.width(), part.height(), time, m_rotation, true, m_videoHeight <= 1080 && whole.height() / 2 >= 1080 ? whole.size() / 2 : whole.size());
+         } else if (m_recorder) {
+             m_recorder->addImage(seen, seenStride, m_chroma.data(), view.width(), view.width(), view.height(), time, m_rotation, false, large ? whole.size() / 2 : whole.size());
+         }
+@@ -1504,7 +1527,10 @@ bool Worker::configure()
+     }
+ 
+     if (!m_videoSize.isNull() && !two) {
+-        streamConfig.pixelFormat = libcamera::formats::NV12;
++        const std::vector<libcamera::PixelFormat> formats = streamConfig.formats().pixelformats();
++        if (std::find(formats.begin(), formats.end(), libcamera::formats::NV12) != formats.end()) {
++            streamConfig.pixelFormat = libcamera::formats::NV12;
++        }
+         streamConfig.size = m_videoSize;
+     }
+ 
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index 21fa7ce..1c638c2 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -75,7 +75,7 @@ public:
+     void setRecorder(VideoRecorder *recorder);
+ 
+     // Lines of the video that may be taken; 0: photos (any thread)
+-    void setVideoHeight(int height);
++    void setVideoHeight(int height, int rate);
+ 
+ public Q_SLOTS:
+     // Camera
+@@ -159,7 +159,7 @@ private:
+     float m_zoom = 1; // of the image that is shown
+     int64_t m_zoomTime = 0;
+     libcamera::Size videoSize() const; // of the images for the video, null: as the viewfinder
+-    std::atomic<int> m_videoHeight = 0;
++    std::atomic<int> m_videoHeight = 0, m_videoRate = 30;
+     libcamera::Size m_videoSize; // as configured
+     std::vector<uint8_t> m_half, m_larger; // viewfinder of the large images
+     QMutex m_recorderMutex;
+diff --git a/src/plasmacameramanager.cpp b/src/plasmacameramanager.cpp
+index ecccc8e..79cdf16 100644
+--- a/src/plasmacameramanager.cpp
++++ b/src/plasmacameramanager.cpp
+@@ -184,7 +184,8 @@ void PlasmaCameraManager::setVideoMode(bool enabled)
+ void PlasmaCameraManager::updateVideoHeight()
+ {
+     if (m_plasmaCamera) {
+-        m_plasmaCamera->setVideoHeight(!m_videoMode ? 0 : m_videoResolution == Resolution4320p ? 4320 : m_videoResolution == Resolution2160p ? 2160 : m_videoResolution == Resolution1440p ? 1440 : 1080);
++        m_plasmaCamera->setVideoHeight(!m_videoMode ? 0 : m_videoResolution == Resolution4320p ? 4320 : m_videoResolution == Resolution2160p ? 2160 : m_videoResolution == Resolution1440p ? 1440 : 1080,
++                                       m_videoRecordingFps >= 60 ? 60 : 30);
+     }
+ }
+ 
+@@ -394,6 +395,7 @@ void PlasmaCameraManager::setVideoRecordingFps(const float fps)
+ 
+     m_videoRecordingFps = fps;
+     CameraSettings::self()->setVideoRecordingFps(fps);
++    updateVideoHeight();
+     Q_EMIT videoRecordingFpsChanged(fps);
+ }
+ 
+-- 
+2.43.0
+

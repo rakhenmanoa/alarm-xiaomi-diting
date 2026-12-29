@@ -1,0 +1,410 @@
+From 95b095c30eb3bfd9f2b37306cdd7996548cebcaa Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 22:37:08 +0300
+Subject: [PATCH] Camera stopped while the window is hidden, faster start
+ (diting)
+
+It starts while the interface is built, and OpenCV is only loaded with the first
+portrait. Out of sight for 1.5 s, the camera stops, except during a video, a
+photo or the self-timer; the same settings when it comes back.
+---
+ src/CMakeLists.txt                    | 10 +++-
+ src/contents/ui/camera/Viewfinder.qml |  4 +-
+ src/contents/ui/main.qml              | 12 ++--
+ src/plasmacamera.cpp                  | 84 +++++++++++++++++++++++++--
+ src/plasmacamera.h                    | 24 ++++++++
+ src/plasmacamera/portrait.cpp         |  5 ++
+ src/plasmacamera/portrait.h           |  5 ++
+ src/plasmacameramanager.cpp           | 10 +++-
+ 8 files changed, 138 insertions(+), 16 deletions(-)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index a80246c..589a8a2 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -21,7 +21,6 @@ set(plasma-camera_SRCS
+     plasmacamera/image.cpp
+     plasmacamera/opticalstabilizer.cpp
+     plasmacamera/path.cpp
+-    plasmacamera/portrait.cpp
+     plasmacamera/sensorhub.cpp
+     plasmacamera/settings.cpp
+     plasmacamera/stabilizer.cpp
+@@ -38,7 +37,15 @@ set_source_files_properties(plasmacamera/fringes.cpp plasmacamera/fusion.cpp pla
+ find_package(OpenCV REQUIRED COMPONENTS core imgproc dnn)
+ set_source_files_properties(plasmacamera/portrait.cpp PROPERTIES INCLUDE_DIRECTORIES "${OpenCV_INCLUDE_DIRS}")
+ 
++# Its hundred libraries only when a portrait needs them: a fifth of the start
++add_library(plasma-camera-portrait MODULE plasmacamera/portrait.cpp)
++set_target_properties(plasma-camera-portrait PROPERTIES PREFIX "")
++target_compile_options(plasma-camera-portrait PRIVATE -fexceptions)
++target_link_libraries(plasma-camera-portrait ${OpenCV_LIBS})
++install(TARGETS plasma-camera-portrait LIBRARY DESTINATION ${KDE_INSTALL_LIBDIR}/plasma-camera)
++
+ add_executable(plasma-camera ${plasma-camera_SRCS})
++target_compile_definitions(plasma-camera PRIVATE PORTRAIT_MODULE="${KDE_INSTALL_FULL_LIBDIR}/plasma-camera/plasma-camera-portrait.so")
+ target_compile_options(plasma-camera PUBLIC -fexceptions)
+ target_link_libraries(
+         plasma-camera
+@@ -52,7 +59,6 @@ target_link_libraries(
+         KF6::I18n
+         KF6::ConfigGui
+         LibExiv2::LibExiv2
+-        ${OpenCV_LIBS}
+ )
+ 
+ find_package(PkgConfig)
+diff --git a/src/contents/ui/camera/Viewfinder.qml b/src/contents/ui/camera/Viewfinder.qml
+index eed9b76..f797e66 100644
+--- a/src/contents/ui/camera/Viewfinder.qml
++++ b/src/contents/ui/camera/Viewfinder.qml
+@@ -26,13 +26,13 @@ Rectangle {
+     Kirigami.Heading {
+         anchors.centerIn: parent
+         wrapMode: Text.WordWrap
+-        text: root.camera.available ? "" : i18n("Camera not available")
++        text: root.camera.available || root.camera.waiting ? "" : i18n("Camera not available")
+     }
+ 
+     VideoOutput {
+         id: viewfinder
+ 
+-        visible: root.camera.available
++        visible: root.camera.available || root.camera.waiting // the last image meanwhile
+         width: parent.width
+         height: parent.height
+ 
+diff --git a/src/contents/ui/main.qml b/src/contents/ui/main.qml
+index fb73640..e2060fa 100644
+--- a/src/contents/ui/main.qml
++++ b/src/contents/ui/main.qml
+@@ -42,6 +42,8 @@ Kirigami.ApplicationWindow {
+     PlasmaCamera {
+         id: mainCamera
+ 
++        awaited: cameraPage.captureController.captureTimerRunning
++
+         onPhotosInProgressChanged: {
+             if (photosInProgress === 0 && root.closing) {
+                 root.close();
+@@ -49,13 +51,9 @@ Kirigami.ApplicationWindow {
+         }
+ 
+         Component.onCompleted: {
+-            // Restore selected camera from settings
+-            const cameraId = findSettingsCameraDevice();
+-            if (cameraId.length > 0) {
+-                cameraDevice = cameraId;
+-            }
+-            // Start camera
+-            mainCamera.startCamera();
++            // It started by itself, with the camera of the settings
++            CameraSettings.cameraDeviceId = mainCamera.cameraDevice;
++            mainCamera.followWindow(root);
+         }
+ 
+         // Returns which camera to select from settings, and nothing if the camera can't be found.
+diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
+index 021f20e..a5b738f 100644
+--- a/src/plasmacamera.cpp
++++ b/src/plasmacamera.cpp
+@@ -7,10 +7,13 @@
+ #include <map>
+ #include <unistd.h>
+ #include <QFileInfo>
++#include <QWindow>
+ #include <sys/mman.h>
+ #include <plasmacameramanager.h>
+ 
++#include "camerasettings.h"
+ #include "plasmacamera.h"
++#include "videorecorder.h"
+ 
+ PlasmaCamera::PlasmaCamera(QObject *parent) : QObject(parent)
+ {
+@@ -74,6 +77,10 @@ PlasmaCamera::PlasmaCamera(QObject *parent) : QObject(parent)
+     // resend frames that we received from the camera worker
+     connect(m_cameraWorker, &Worker::viewFinderFrame, this, [this](const QVideoFrame &frame) {
+         m_cameraWorker->frameShown();
++        if (m_startClock.isValid()) {
++            qInfo() << "First image" << m_startClock.elapsed() << "ms after the start of the camera";
++            m_startClock.invalidate();
++        }
+         Q_EMIT viewFinderFrame(frame);
+     });
+     connect(m_cameraWorker, &Worker::rawImage, this, &PlasmaCamera::rawImage);
+@@ -112,6 +119,18 @@ PlasmaCamera::PlasmaCamera(QObject *parent) : QObject(parent)
+     connect(this, &PlasmaCamera::settingsChanged, m_cameraWorker, &Worker::setSettings);
+ 
+     m_cameraThread->start();
++
++    m_hiddenTimer.setSingleShot(true);
++    m_hiddenTimer.setInterval(1500);
++    connect(&m_hiddenTimer, &QTimer::timeout, this, &PlasmaCamera::windowHidden);
++
++    // Without waiting for the interface, that takes longer than the camera
++    m_active = true;
++    const QString chosen = CameraSettings::self()->cameraDeviceId();
++    if (cameraDeviceIds().contains(chosen)) {
++        m_cameraId = chosen;
++    }
++    startCameraInternal();
+ }
+ 
+ PlasmaCamera::~PlasmaCamera()
+@@ -149,6 +168,55 @@ void PlasmaCamera::stopCamera()
+     setActive(false);
+ }
+ 
++bool PlasmaCamera::waiting() const
++{
++    return m_state != State::Running && (m_hidden || (m_active && m_camera));
++}
++
++void PlasmaCamera::followWindow(QObject *window)
++{
++    if (m_window) {
++        m_window->removeEventFilter(this);
++    }
++    m_window = window;
++    if (m_window) {
++        m_window->installEventFilter(this);
++    }
++}
++
++bool PlasmaCamera::eventFilter(QObject *object, QEvent *event)
++{
++    if (object == m_window && (event->type() == QEvent::Expose || event->type() == QEvent::Show || event->type() == QEvent::Hide)) {
++        const auto window = qobject_cast<QWindow *>(object);
++        if (window && !window->isExposed()) {
++            if (!m_hidden && !m_hiddenTimer.isActive()) {
++                m_hiddenTimer.start();
++            }
++        } else {
++            m_hiddenTimer.stop();
++            if (m_hidden) {
++                qInfo() << "Window shown again: the camera starts";
++                m_hidden = false;
++                startCamera();
++                Q_EMIT waitingChanged();
++            }
++        }
++    }
++    return QObject::eventFilter(object, event);
++}
++
++void PlasmaCamera::windowHidden()
++{
++    // Those go on, and it stops after them
++    if (m_awaited || m_busy || m_photosInProgress > 0 || m_state != State::Running || (m_recorder && m_recorder->recording())) {
++        m_hiddenTimer.start();
++        return;
++    }
++    qInfo() << "Window hidden: the camera stops";
++    m_hidden = true;
++    stopCamera();
++}
++
+ bool PlasmaCamera::switchToNextCamera()
+ {
+     if (m_state != State::Running) {
+@@ -482,6 +550,7 @@ int PlasmaCamera::softwareRotationDegrees() const
+ 
+ void PlasmaCamera::setRecorder(VideoRecorder *recorder)
+ {
++    m_recorder = recorder;
+     m_cameraWorker->setRecorder(recorder);
+ }
+ 
+@@ -555,7 +624,7 @@ void PlasmaCamera::setActive(const bool active)
+             return;
+         }
+ 
+-        startCamera();
++        startCameraInternal();
+ 
+     } else {
+         // If we are currently not in Running, then wait until we setState to Running to stop the camera.
+@@ -744,6 +813,7 @@ void PlasmaCamera::handleCameraRemoved(std::shared_ptr<libcamera::Camera> camera
+     // If this is our current camera, disable it
+     if (m_camera == camera) {
+         stopCameraInternal();
++        m_cameraId.clear();
+ 
+         // Start the next camera (if it exists)
+         if (m_active) {
+@@ -790,6 +860,7 @@ void PlasmaCamera::startCameraInternal()
+     }
+ 
+     qDebug() << "Setting camera to" << m_cameraId;
++    m_startClock.start();
+     QMetaObject::invokeMethod(m_cameraWorker, "setCamera", Qt::QueuedConnection, Q_ARG(const std::shared_ptr<libcamera::Camera>, m_camera));
+ }
+ 
+@@ -797,8 +868,7 @@ void PlasmaCamera::stopCameraInternal()
+ {
+     setState(State::Stopping);
+ 
+-    // Clear the current camera
+-    m_cameraId.clear();
++    // The same one next time
+     m_camera.reset();
+ 
+     // After the camera is stopped, the worker will set this state to Ready
+@@ -856,6 +926,7 @@ void PlasmaCamera::setState(const State state)
+     if (previousAvailable != isAvailable()) {
+         Q_EMIT availableChanged(isAvailable());
+     }
++    Q_EMIT waitingChanged();
+ }
+ 
+ bool PlasmaCamera::acquire()
+@@ -869,6 +940,7 @@ bool PlasmaCamera::acquire()
+     if (ret < 0) {
+         setError(QString::fromStdString("Failed to acquire camera"));
+         m_camera.reset();
++        Q_EMIT waitingChanged();
+         return false;
+     }
+ 
+@@ -885,7 +957,11 @@ bool PlasmaCamera::acquire()
+ 
+     // Load camera controls into settings
+     // m_camera->controls() is constant through the lifetime of m_camera, so we don't need to reload.
+-    m_settings.load(m_camera->controls());
++    // After a pause of the same camera, the choices of the user are still valid
++    if (m_loadedCamera != m_camera->id()) {
++        m_settings.load(m_camera->controls());
++        m_loadedCamera = m_camera->id();
++    }
+     m_maximumFrameRate = 60;
+     if (const auto frame = m_camera->controls().find(&libcamera::controls::FrameDurationLimits); frame != m_camera->controls().end()) {
+         const int64_t shortest = frame->second.min().get<int64_t>();
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index 0ec2bd9..ac6af0f 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -8,6 +8,7 @@
+ #include "plasmacamera/worker.h"
+ 
+ #include <QElapsedTimer>
++#include <QPointer>
+ #include <QTimer>
+ #include <QVideoFrame>
+ 
+@@ -55,6 +56,10 @@ class PlasmaCamera : public QObject
+ 
+     // Camera state
+     Q_PROPERTY(bool available READ isAvailable NOTIFY availableChanged)
++    // Not available for a moment only: starting, or stopped while the window is hidden
++    Q_PROPERTY(bool waiting READ waiting NOTIFY waitingChanged)
++    // A photo is about to be taken (self-timer): not to be stopped, even hidden
++    Q_PROPERTY(bool awaited MEMBER m_awaited NOTIFY awaitedChanged)
+     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+     Q_PROPERTY(int photosInProgress READ photosInProgress NOTIFY photosInProgressChanged)
+     Q_PROPERTY(bool flashAvailable READ flashAvailable NOTIFY settingsChanged)
+@@ -137,6 +142,14 @@ public:
+      */
+     Q_INVOKABLE void stopCamera();
+ 
++    /*!
++     * Stops the camera while this window is not shown (screen off or locked,
++     * another application), except during a video or a photo.
++     */
++    Q_INVOKABLE void followWindow(QObject *window);
++
++    bool waiting() const;
++
+     /*!
+      * Returns all camera devices as a list of ids.
+      */
+@@ -278,6 +291,8 @@ Q_SIGNALS:
+     void cameraDeviceListChanged();
+ 
+     void availableChanged(bool available);
++    void waitingChanged();
++    void awaitedChanged();
+     void cameraDeviceChanged(const QString &cameraDevice);
+     void limitsChanged(); // another camera: maximumVideoHeight, maximumFrameRate
+     void cameraFormatChanged();
+@@ -416,6 +431,15 @@ private:
+     // Whether the camera has been requested to be active (see state for the actual camera state).
+     bool m_active = false;
+ 
++    bool eventFilter(QObject *object, QEvent *event) override;
++    void windowHidden();
++    QPointer<QObject> m_window;
++    QTimer m_hiddenTimer;
++    bool m_awaited = false, m_hidden = false;
++    VideoRecorder *m_recorder = nullptr;
++    std::string m_loadedCamera; // whose settings are in m_settings
++    QElapsedTimer m_startClock; // until the first image
++
+     // Whether the camera is in a task (ex. taking photo) and controls should be blocked
+     bool m_busy = false;
+     int m_photosInProgress = 0;
+diff --git a/src/plasmacamera/portrait.cpp b/src/plasmacamera/portrait.cpp
+index 8357fab..42335cb 100644
+--- a/src/plasmacamera/portrait.cpp
++++ b/src/plasmacamera/portrait.cpp
+@@ -270,3 +270,8 @@ bool Portrait::blur(uint8_t *pixels, size_t stride, int width, int height, float
+         return false;
+     }
+ }
++
++bool plasmaCameraPortrait(uint8_t *pixels, size_t stride, int width, int height, float strength, const std::string &model, Portrait::Stats &stats, std::string &error)
++{
++    return Portrait::blur(pixels, stride, width, height, strength, model, stats, error);
++}
+diff --git a/src/plasmacamera/portrait.h b/src/plasmacamera/portrait.h
+index d0e9fd0..3e44a8d 100644
+--- a/src/plasmacamera/portrait.h
++++ b/src/plasmacamera/portrait.h
+@@ -27,4 +27,9 @@ struct Stats {
+  */
+ bool blur(uint8_t *pixels, size_t stride, int width, int height, float strength, const std::string &model, Stats &stats, std::string &error);
+ 
++using Blur = bool (*)(uint8_t *, size_t, int, int, float, const std::string &, Stats &, std::string &);
++
+ }
++
++/* In a module of its own, see CMakeLists.txt: loaded with the first portrait */
++extern "C" __attribute__((visibility("default"))) bool plasmaCameraPortrait(uint8_t *pixels, size_t stride, int width, int height, float strength, const std::string &model, Portrait::Stats &stats, std::string &error);
+diff --git a/src/plasmacameramanager.cpp b/src/plasmacameramanager.cpp
+index aa70902..6be4731 100644
+--- a/src/plasmacameramanager.cpp
++++ b/src/plasmacameramanager.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-FileCopyrightText: 2025 Devin Lin <devin@kde.org>
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <QLibrary>
+ #include <QElapsedTimer>
+ #include <QSize>
+ #include <QStandardPaths>
+@@ -393,6 +394,9 @@ void PlasmaCameraManager::setPlasmaCamera(PlasmaCamera *plasmaCamera)
+                     m_photos.removeLast();
+                 }
+             });
++            // It may have started before
++            setSettings(plasmaCamera->settings());
++            setReadyForCapture(plasmaCamera->isAvailable());
+         }
+ 
+         updateVideoHeight();
+@@ -621,7 +625,11 @@ void PlasmaCameraManager::processCaptureImage(const QQueue<QImage> &frames)
+             }
+             Portrait::Stats stats;
+             std::string error;
+-            const bool found = Portrait::blur(image.bits(), image.bytesPerLine(), image.width(), image.height(), static_cast<float>(portrait) / 100, portraitModel().toStdString(), stats, error);
++            static const auto blur = reinterpret_cast<Portrait::Blur>(QLibrary::resolve(QStringLiteral(PORTRAIT_MODULE), "plasmaCameraPortrait"));
++            if (!blur) {
++                error = "no module " PORTRAIT_MODULE;
++            }
++            const bool found = blur && blur(image.bits(), image.bytesPerLine(), image.width(), image.height(), static_cast<float>(portrait) / 100, portraitModel().toStdString(), stats, error);
+             qInfo() << "Portrait: people" << 100 * stats.share << "% of the image, sure" << stats.sure << ", network" << stats.msModel << "ms, blur of" << portrait << "in" << stats.msRender << "ms" << error.c_str();
+             nobody = !found;
+             if (found) {
+-- 
+2.43.0
+

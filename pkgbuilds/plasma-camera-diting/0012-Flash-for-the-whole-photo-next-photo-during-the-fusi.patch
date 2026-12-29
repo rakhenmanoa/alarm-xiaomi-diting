@@ -1,0 +1,591 @@
+From 82e35ff5d52479bd6fa7eaf09d81f8fc87472835 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 13:21:14 +0300
+Subject: [PATCH] Flash for the whole photo, next photo during the fusion
+ (diting)
+
+Off, automatic (dark scene) or on: the lamp is lit until the exposure and the
+white balance have settled on it, then during the images of the photo. The
+shutter is free again once these images are taken, up to 3 photos.
+---
+ src/camerasettings.kcfg                       |  3 +
+ .../ui/camera/CameraExtraControls.qml         | 25 +++++++
+ src/contents/ui/camera/CameraPage.qml         |  4 +-
+ src/contents/ui/main.qml                      |  6 +-
+ src/plasmacamera.cpp                          | 35 +++++++++-
+ src/plasmacamera.h                            | 14 ++++
+ src/plasmacamera/settings.h                   |  7 ++
+ src/plasmacamera/worker.cpp                   | 70 +++++++++++++++----
+ src/plasmacamera/worker.h                     | 15 +++-
+ src/plasmacameramanager.cpp                   | 22 ++++--
+ src/plasmacameramanager.h                     | 12 +++-
+ 11 files changed, 181 insertions(+), 32 deletions(-)
+
+diff --git a/src/camerasettings.kcfg b/src/camerasettings.kcfg
+index 5b68269..ccff612 100644
+--- a/src/camerasettings.kcfg
++++ b/src/camerasettings.kcfg
+@@ -31,6 +31,9 @@
+         <entry key="outputPath" type="int">
+             <default>0</default> <!-- PlasmaCameraManager::outputPathDefault -->
+         </entry>
++        <entry key="flashMode" type="int">
++            <default>0</default> <!-- 0 off, 1 auto, 2 on -->
++        </entry>
+         <entry key="burstFusion" type="bool">
+             <default>true</default> <!-- photos: fuse a burst (less noise, lifted shadows) -->
+         </entry>
+diff --git a/src/contents/ui/camera/CameraExtraControls.qml b/src/contents/ui/camera/CameraExtraControls.qml
+index 78c1201..09071f0 100644
+--- a/src/contents/ui/camera/CameraExtraControls.qml
++++ b/src/contents/ui/camera/CameraExtraControls.qml
+@@ -17,6 +17,7 @@ Rectangle {
+     required property bool audioRecordingEnabledShown
+     required property bool exposureValueEnabled
+     required property real exposureValue
++    required property bool flashEnabled
+     required property bool manualFocusEnabled
+     required property bool zoomEnabled
+     required property bool zoomActive
+@@ -72,6 +73,30 @@ Rectangle {
+                 onClicked: root.audioEnabledChangeRequested(!root.audioRecordingEnabled)
+             }
+ 
++            QQC2.ToolButton {
++                id: flashButton
++                Layout.preferredWidth: root.buttonSize
++                Layout.preferredHeight: root.buttonSize
++                visible: root.flashEnabled
++                icon.name: CameraSettings.flashMode === 0 ? "flashlight-off-symbolic" : "flashlight-on-symbolic"
++                icon.color: "white"
++                display: QQC2.ToolButton.IconOnly
++                opacity: CameraSettings.flashMode === 0 ? 0.4 : 1
++                text: [i18n("Flash: off"), i18n("Flash: automatic"), i18n("Flash: on")][CameraSettings.flashMode]
++                onClicked: CameraSettings.flashMode = (CameraSettings.flashMode + 1) % 3
++
++                QQC2.Label {
++                    visible: CameraSettings.flashMode === 1
++                    anchors.right: parent.right
++                    anchors.bottom: parent.bottom
++                    anchors.margins: Kirigami.Units.smallSpacing
++                    text: "A"
++                    color: "white"
++                    font.weight: Font.Bold
++                    font.pointSize: Kirigami.Theme.smallFont.pointSize
++                }
++            }
++
+             QQC2.ToolButton {
+                 id: zoomButton
+                 Layout.preferredWidth: root.buttonSize
+diff --git a/src/contents/ui/camera/CameraPage.qml b/src/contents/ui/camera/CameraPage.qml
+index 89970ed..3fa909e 100644
+--- a/src/contents/ui/camera/CameraPage.qml
++++ b/src/contents/ui/camera/CameraPage.qml
+@@ -87,7 +87,8 @@ Kirigami.Page {
+             icon.name: root.captureController.intendedIcon
+             onTriggered: root.captureController.requestCapture()
+ 
+-            enabled: !camera.busy
++            // The next photo while the previous ones are computed (150 MB each)
++            enabled: !camera.busy && camera.photosInProgress < 3
+                 && !root.captureController.captureTimerRunning
+                 && !root.captureSession.isSavingVideo
+         },
+@@ -123,6 +124,7 @@ Kirigami.Page {
+             exposureValueEnabled: root.camera.exposureValueAvailable
+             exposureValue: root.camera.exposureValue
+             zoomEnabled: root.camera.zoomAvailable
++            flashEnabled: root.camera.flashAvailable && root.captureMode === CameraPage.CaptureMode.Photo
+             zoomActive: root.camera.zoom
+             manualFocusEnabled: root.camera.manualFocusAvailable
+             manualFocusActive: root.camera.manualFocusSet
+diff --git a/src/contents/ui/main.qml b/src/contents/ui/main.qml
+index ea87cfd..fb73640 100644
+--- a/src/contents/ui/main.qml
++++ b/src/contents/ui/main.qml
+@@ -22,7 +22,7 @@ Kirigami.ApplicationWindow {
+     // The photo in progress first, or it would be lost
+     property bool closing: false
+     onClosing: (close) => {
+-        if (mainCamera.busy) {
++        if (mainCamera.photosInProgress > 0) {
+             close.accepted = false;
+             root.closing = true;
+         }
+@@ -42,8 +42,8 @@ Kirigami.ApplicationWindow {
+     PlasmaCamera {
+         id: mainCamera
+ 
+-        onBusyChanged: {
+-            if (!busy && root.closing) {
++        onPhotosInProgressChanged: {
++            if (photosInProgress === 0 && root.closing) {
+                 root.close();
+             }
+         }
+diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
+index cb47d88..abfd304 100644
+--- a/src/plasmacamera.cpp
++++ b/src/plasmacamera.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include <map>
+ #include <unistd.h>
++#include <QFileInfo>
+ #include <sys/mman.h>
+ #include <plasmacameramanager.h>
+ 
+@@ -57,13 +58,21 @@ PlasmaCamera::PlasmaCamera(QObject *parent) : QObject(parent)
+         m_cameraWorker->frameShown();
+         Q_EMIT viewFinderFrame(frame);
+     });
++    connect(m_cameraWorker, &Worker::imagesTaken, this, [this]() {
++        setBusy(false);
++    });
+     connect(m_cameraWorker, &Worker::captureFailed, this, [this]() {
++        Q_EMIT captureFailed();
+         setBusy(false);
++        photoEnded();
+     });
+     connect(m_cameraWorker, &Worker::stillCaptureFrames, this, &PlasmaCamera::stillCaptureFrames);
+     connect(m_cameraWorker, &Worker::stillCaptureFrames, this, [this]() {
+-        // Finished taking image
+-        setBusy(false);
++        // Finished taking image. Another one may be in progress
++        if (m_photosInProgress <= 1) {
++            setBusy(false);
++        }
++        photoEnded();
+     });
+ 
+     // get errors from the camera worker
+@@ -188,6 +197,8 @@ bool PlasmaCamera::captureImage()
+     }
+ 
+     setBusy(true);
++    m_photosInProgress++;
++    Q_EMIT photosInProgressChanged();
+     QMetaObject::invokeMethod(m_cameraWorker, "capture", Qt::QueuedConnection);
+ 
+     return true;
+@@ -368,6 +379,24 @@ bool PlasmaCamera::mirrorOutput() const
+     return m_mirrorOutput;
+ }
+ 
++int PlasmaCamera::photosInProgress() const
++{
++    return m_photosInProgress;
++}
++
++void PlasmaCamera::photoEnded()
++{
++    if (m_photosInProgress > 0) {
++        m_photosInProgress--;
++        Q_EMIT photosInProgressChanged();
++    }
++}
++
++bool PlasmaCamera::flashAvailable() const
++{
++    return m_settings.flashAvailable();
++}
++
+ bool PlasmaCamera::busy() const
+ {
+     return m_busy;
+@@ -726,6 +755,8 @@ bool PlasmaCamera::acquire()
+     // Load camera controls into settings
+     // m_camera->controls() is constant through the lifetime of m_camera, so we don't need to reload.
+     m_settings.load(m_camera->controls());
++    const auto side = m_camera->properties().get(libcamera::properties::Location);
++    m_settings.setFlashAvailable(side && *side == libcamera::properties::CameraLocationBack && QFileInfo(Settings::lampFile()).isWritable());
+     Q_EMIT settingsChanged(m_settings);
+     Q_EMIT focusPointChanged();
+ 
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index 44f1031..8a2af52 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -54,6 +54,8 @@ class PlasmaCamera : public QObject
+     // Camera state
+     Q_PROPERTY(bool available READ isAvailable NOTIFY availableChanged)
+     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
++    Q_PROPERTY(int photosInProgress READ photosInProgress NOTIFY photosInProgressChanged)
++    Q_PROPERTY(bool flashAvailable READ flashAvailable NOTIFY settingsChanged)
+     Q_PROPERTY(QString cameraDevice READ cameraDevice WRITE setCameraDevice NOTIFY cameraDeviceChanged)
+     Q_PROPERTY(QCameraFormat cameraFormat READ cameraFormat WRITE setCameraFormat NOTIFY cameraFormatChanged)
+ 
+@@ -137,6 +139,14 @@ public:
+      */
+     bool busy() const;
+ 
++    /*!
++     * Photos asked for and not received yet: the next one can be taken while
++     * the previous ones are computed.
++     */
++    int photosInProgress() const;
++
++    bool flashAvailable() const;
++
+     /*!
+      * Returns the id of the current camera device.
+      */
+@@ -227,6 +237,8 @@ Q_SIGNALS:
+     void cameraDeviceChanged(const QString &cameraDevice);
+     void cameraFormatChanged();
+     void busyChanged();
++    void photosInProgressChanged();
++    void captureFailed(); // the last photo asked for will not come
+ 
+     // Photos
+     /*
+@@ -310,6 +322,7 @@ private:
+      * Set the busy state of the camera.
+      */
+     void setBusy(bool busy);
++    void photoEnded();
+ 
+     /*!
+      * Set the internal state of the camera object.
+@@ -345,6 +358,7 @@ private:
+ 
+     // Whether the camera is in a task (ex. taking photo) and controls should be blocked
+     bool m_busy = false;
++    int m_photosInProgress = 0;
+ 
+     // The current state of the camera.
+     State m_state = State::None;
+diff --git a/src/plasmacamera/settings.h b/src/plasmacamera/settings.h
+index a9d2965..3fa160e 100644
+--- a/src/plasmacamera/settings.h
++++ b/src/plasmacamera/settings.h
+@@ -80,6 +80,11 @@ public:
+     bool canSetManualFocus() const;
+ 
+     /* 2x zoom of the sensor: reads a smaller part of the array, same size */
++    // Lamp of the phone, for the rear cameras
++    static QString lampFile() { return QStringLiteral("/sys/class/leds/white:flash/brightness"); }
++    bool flashAvailable() const { return m_flashAvailable; }
++    void setFlashAvailable(bool available) { m_flashAvailable = available; }
++
+     bool canZoom() const { return m_zoomAvailable; }
+     bool zoom() const { return m_zoomAvailable && m_zoom; }
+     void setZoom(bool zoom) { m_zoom = zoom; }
+@@ -212,6 +217,8 @@ private:
+     QPointF m_afPoint;
+     bool m_afPointAgain = false;
+ 
++    bool m_flashAvailable = false;
++
+     bool m_zoomAvailable = false;
+     bool m_zoom = false;
+     libcamera::Rectangle m_zoomCrop; // lower limit of ScalerCrop
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 1d94119..67325a4 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -45,6 +45,14 @@ static constexpr int kSettleFrames = 14;
+  */
+ static constexpr int kFocusWaitMs = 1500;
+ 
++/*
++ * Flash: images for the exposure and the white balance to follow the lamp, at
++ * the latest after kLampWaitMs. In automatic mode, under this mean level.
++ */
++static constexpr int kLampFrames = 12;
++static constexpr int kLampWaitMs = 2500;
++static constexpr float kFlashMean = 45;
++
+ /* A photo is given up when no image comes for that long */
+ static constexpr int kCaptureTimeoutMs = 5000;
+ 
+@@ -110,14 +118,13 @@ Worker::Worker() = default;
+ 
+ Worker::~Worker()
+ {
+-    if (m_fusionThread) {
+-        m_fusionThread->wait();
+-        delete m_fusionThread;
+-    }
++    m_fusionPool.waitForDone();
++    setLamp(false);
+ }
+ 
+ void Worker::init()
+ {
++    m_fusionPool.setMaxThreadCount(1);
+     setSmallCores(false);
+     // start init after we have moved to the other thread
+     m_framePollTimer = new QTimer(this);
+@@ -186,6 +193,9 @@ void Worker::unsetCamera()
+         setState(State::Stopping);
+ 
+         stopViewFinder();
++        if (m_mode == CaptureMode::StillImage) {
++            Q_EMIT captureFailed();
++        }
+         setMode(CaptureMode::None);
+         endCapture();
+ 
+@@ -212,6 +222,12 @@ void Worker::capture()
+         return;
+     }
+ 
++    // In the dark, the exposure loop cannot reach its target (100)
++    const int flash = CameraSettings::self()->flashMode();
++    if (m_settings.flashAvailable() && (flash == 2 || (flash == 1 && m_viewMean < kFlashMean))) {
++        setLamp(true);
++    }
++
+     // From the second stream: the viewfinder already has the exposure and the
+     // focus (a search in progress is waited for)
+     if (m_stillStream) {
+@@ -220,7 +236,7 @@ void Worker::capture()
+         m_stillQueued = 0;
+         setMode(CaptureMode::StillImage);
+         m_captureWatch->start();
+-        if (!m_focusing) {
++        if (!m_focusing && !m_lamp) {
+             askStillImages();
+         }
+         return;
+@@ -260,6 +276,7 @@ bool Worker::switchConfiguration(bool still)
+ void Worker::endCapture()
+ {
+     m_captureWatch->stop();
++    setLamp(false);
+     m_stillConfig = false;
+     m_direct = false;
+     m_burst = false;
+@@ -425,8 +442,30 @@ void Worker::askStillImages()
+     }
+ }
+ 
++void Worker::setLamp(bool on)
++{
++    if (m_lamp == on) {
++        return;
++    }
++    QFile file(Settings::lampFile());
++    if (!file.open(QIODevice::WriteOnly) || file.write(on ? "255" : "0") < 0) {
++        qWarning() << "Cannot switch the lamp:" << file.errorString();
++        return;
++    }
++    m_lamp = on;
++    m_lampFrames = 0;
++    m_lampStable = 0;
++}
++
++bool Worker::settled(float mean)
++{
++    m_lampStable = std::abs(mean - m_viewMean) <= 0.5f + 0.02f * mean ? m_lampStable + 1 : 0;
++    return ++m_lampFrames >= kLampFrames && m_lampStable >= 4;
++}
++
+ void Worker::endDirect()
+ {
++    Q_EMIT imagesTaken();
+     setMode(CaptureMode::ViewFinder);
+     endCapture();
+     for (int i = 0; i < 4; i++) {
+@@ -453,8 +492,12 @@ void Worker::collectDirect()
+     // Viewfinder images queued before the photo, or during a focus search
+     if (request->buffers().count(m_stream)) {
+         m_focusing = searching(request);
++        const Image *view = m_mappedBuffers[request->buffers().at(m_stream)].get();
++        const float mean = Fusion::meanLuma(view->data(0).data(), m_converter.stride(), m_size.width(), m_size.height(), 32);
++        const bool light = !m_lamp || settled(mean) || m_captureTime.elapsed() >= kLampWaitMs;
++        m_viewMean = mean;
+         if (m_framesInFlight < kMaxFramesInFlight) {
+-            const QVideoFrame frame = nativeFrame(m_mappedBuffers[request->buffers().at(m_stream)].get());
++            const QVideoFrame frame = nativeFrame(view);
+             if (frame.isValid()) {
+                 showFrame(frame);
+             }
+@@ -463,7 +506,7 @@ void Worker::collectDirect()
+             const QMutexLocker lock(&m_freeMutex);
+             m_freeQueue.enqueue(request);
+         }
+-        if (!m_stillAsked && (!m_focusing || m_captureTime.elapsed() >= kFocusWaitMs)) {
++        if (!m_stillAsked && light && (!m_focusing || m_captureTime.elapsed() >= (m_lamp ? kLampWaitMs : kFocusWaitMs))) {
+             askStillImages();
+         } else {
+             requestNextFrame();
+@@ -542,7 +585,9 @@ void Worker::processRequestDataAndEmit()
+         m_focusing = searching(request);
+         QVideoFrame frame;
+         if (m_framesInFlight < kMaxFramesInFlight && request->buffers().count(m_stream)) {
+-            frame = nativeFrame(m_mappedBuffers[request->buffers().at(m_stream)].get());
++            const Image *view = m_mappedBuffers[request->buffers().at(m_stream)].get();
++            m_viewMean = Fusion::meanLuma(view->data(0).data(), m_converter.stride(), m_size.width(), m_size.height(), 32);
++            frame = nativeFrame(view);
+         }
+         recycleRequest(request);
+         if (frame.isValid()) {
+@@ -716,15 +761,11 @@ bool Worker::collectBurst()
+ 
+ void Worker::fuseBurst()
+ {
+-    if (m_fusionThread) {
+-        m_fusionThread->wait();
+-        delete m_fusionThread;
+-    }
+     Fusion::Options options;
+     options.darkFrames = m_darkFrames;
+     options.darkStops = kDarkStops;
+-    qInfo() << "Burst captured in" << m_captureTime.elapsed() << "ms";
+-    m_fusionThread = QThread::create([this, options, frames = std::move(m_burstFrames)]() {
++    qInfo() << "Burst captured in" << m_captureTime.elapsed() << "ms, lamp" << m_lamp;
++    m_fusionPool.start([this, options, frames = std::move(m_burstFrames)]() {
+         setSmallCores(true); // a new thread has the affinity of its parent
+         QImage image(frames[0].width, frames[0].height, QImage::Format_RGB32);
+         const Fusion::Stats s = Fusion::merge(frames, image.bits(), image.bytesPerLine(), options);
+@@ -735,7 +776,6 @@ void Worker::fuseBurst()
+         Q_EMIT stillCaptureFrames(result);
+     });
+     m_burstFrames.clear();
+-    m_fusionThread->start();
+ }
+ 
+ bool Worker::processRequestData()
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index 14eb381..bfc0c5d 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <QElapsedTimer>
++#include <QThreadPool>
+ #include <QTimer>
+ #include <QDebug>
+ #include <QImage>
+@@ -58,6 +59,7 @@ Q_SIGNALS:
+     //		- it looks like slots with queued connection might work really nicely?
+     void viewFinderFrame(const QVideoFrame &frame); // connect to this to get new frames
+     void stillCaptureFrames(const QQueue<QImage> &frames); // connect to this to get captures
++    void imagesTaken(); // the camera is free again, the photo comes later
+     void captureFailed(); // no image will come for the capture
+ 
+ public:
+@@ -180,7 +182,7 @@ private:
+     // Frames sent to the display and not received yet
+     std::atomic<int> m_framesInFlight{0};
+ 
+-    // Burst of a photo, fused in m_fusionThread
++    // Burst of a photo, fused in m_fusionPool, one at a time
+     bool m_burst = false;
+     int m_burstLength = 0; // 0 until the exposure has settled
+     float m_burstMean = -1;
+@@ -189,7 +191,7 @@ private:
+     int m_darkWait = 0;
+     float m_darkMean = -1;
+     std::vector<Fusion::Frame> m_burstFrames;
+-    QThread *m_fusionThread = nullptr;
++    QThreadPool m_fusionPool;
+ 
+     /*
+      * Full size stream next to the viewfinder one, when the camera has it: a
+@@ -200,6 +202,15 @@ private:
+     QSize m_stillSize;
+     unsigned int m_stillStride = 0;
+     QQueue<libcamera::Request *> m_stillFree;
++    // Flash: the lamp is on during the whole photo, once the exposure and the
++    // white balance have settled on its light
++    void setLamp(bool on);
++    bool settled(float mean);
++    bool m_lamp = false;
++    float m_viewMean = 100; // of the last viewfinder image
++    int m_lampFrames = 0;
++    int m_lampStable = 0;
++
+     bool m_direct = false; // photo in progress on that stream
+     bool m_stillAsked = false; // its images are being asked for
+     int m_stillQueued = 0;
+diff --git a/src/plasmacameramanager.cpp b/src/plasmacameramanager.cpp
+index 3eb7385..6ec2d6a 100644
+--- a/src/plasmacameramanager.cpp
++++ b/src/plasmacameramanager.cpp
+@@ -288,6 +288,11 @@ void PlasmaCameraManager::setPlasmaCamera(PlasmaCamera *plasmaCamera)
+             connect(plasmaCamera, &PlasmaCamera::settingsChanged, this, &PlasmaCameraManager::setSettings);
+             connect(plasmaCamera, &PlasmaCamera::viewFinderFrame, this, &PlasmaCameraManager::processViewfinderFrame);
+             connect(plasmaCamera, &PlasmaCamera::stillCaptureFrames, this, &PlasmaCameraManager::processCaptureImage);
++            connect(plasmaCamera, &PlasmaCamera::captureFailed, this, [this]() {
++                if (!m_photos.isEmpty()) {
++                    m_photos.removeLast();
++                }
++            });
+         }
+ 
+         Q_EMIT plasmaCameraChanged();
+@@ -553,15 +558,20 @@ void PlasmaCameraManager::processViewfinderFrame(const QVideoFrame &image)
+ 
+ void PlasmaCameraManager::processCaptureImage(const QQueue<QImage> &frames)
+ {
++    if (m_photos.isEmpty()) {
++        return;
++    }
++    const Photo photo = m_photos.dequeue();
++
+     if ( (m_filenamePattern==1) || (m_filenamePattern==2) ) {
+-        m_imageCaptureFileName = m_captureTime.toString(QStringLiteral("yyyyMMddHHmmss"));
++        m_imageCaptureFileName = photo.time.toString(QStringLiteral("yyyyMMddHHmmss"));
+     } else {
+         m_imageCaptureFileName.clear();
+     }
+ 
+     // 12 MP take about half a second: not in the thread of the interface
+-    m_savePool.start([this, image = frames.head(), id = m_imageCaptureNum, requested = m_imageCaptureFileName, pattern = m_filenamePattern,
+-                      path = m_outputPath, mirror = m_plasmaCamera->mirrorOutput(), degrees = m_captureDegrees, time = m_captureTime]() mutable {
++    m_savePool.start([this, image = frames.head(), id = photo.id, requested = m_imageCaptureFileName, pattern = m_filenamePattern,
++                      path = m_outputPath, mirror = photo.mirror, degrees = photo.degrees, time = photo.time]() mutable {
+         QString fileName = PlasmaLibcameraUtils::generateFileName(requested, QLatin1String("jpg"), pattern, path);
+         // Two photos in the same second
+         const QString base = fileName.chopped(4);
+@@ -710,9 +720,9 @@ int PlasmaCameraManager::captureImageInternal()
+     }
+ 
+     m_imageCaptureNum = newImageCaptureId;
+-    m_captureTime = QDateTime::currentDateTime();
+-    m_captureDegrees = outputOrientationDegrees();
+-    m_plasmaCamera->captureImage();
++    if (m_plasmaCamera->captureImage()) {
++        m_photos.enqueue({newImageCaptureId, QDateTime::currentDateTime(), outputOrientationDegrees(), m_plasmaCamera->mirrorOutput()});
++    }
+ 
+     return newImageCaptureId;
+ }
+diff --git a/src/plasmacameramanager.h b/src/plasmacameramanager.h
+index 92faf19..dc01206 100644
+--- a/src/plasmacameramanager.h
++++ b/src/plasmacameramanager.h
+@@ -6,6 +6,7 @@
+ 
+ #include <KAboutData>
+ #include <QDateTime>
++#include <QQueue>
+ #include <QThreadPool>
+ #include <QOrientationSensor>
+ #include <QQmlEngine>
+@@ -292,9 +293,14 @@ private:
+     int m_imageCaptureNum = 0;
+     QString m_imageCaptureFileName;
+ 
+-    // At the time of the capture: the photo comes seconds later
+-    QDateTime m_captureTime;
+-    float m_captureDegrees = 0;
++    // At the time of the capture: the photos come later, in the same order
++    struct Photo {
++        int id;
++        QDateTime time;
++        float degrees;
++        bool mirror;
++    };
++    QQueue<Photo> m_photos;
+ 
+     // Rotation and compression of the photos, one at a time
+     QThreadPool m_savePool;
+-- 
+2.43.0
+

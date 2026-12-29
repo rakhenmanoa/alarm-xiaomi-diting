@@ -6,7 +6,7 @@ pkgname=libcamera-diting
 _tag=v0.7.0
 _ditingcommit=c68ff47db94792fb5fd608e98d1ae489c2e592b1
 pkgver=0.7.0
-pkgrel=46
+pkgrel=62
 pkgdesc="libcamera avec la prise en charge des caméras du Xiaomi diting"
 arch=(aarch64)
 url="https://libcamera.org"
@@ -49,8 +49,23 @@ source=("libcamera::git+https://github.com/libcamera-org/libcamera.git#tag=${_ta
         0031-pipeline-simple-Keep-the-exposure-of-the-software-IS.patch
         0032-pipeline-simple-Set-VBLANK-before-the-exposure-when-.patch
         0033-pipeline-simple-AeEnable-and-ExposureValue-for-the-B.patch
-        0034-pipeline-simple-BPS-exposure-loop-with-the-black-at-.patch)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+        0034-pipeline-simple-BPS-exposure-loop-with-the-black-at-.patch
+        0035-pipeline-simple-Focus-controls-and-sensor-zoom-for-t.patch
+        0036-libcamera-simple-BPS-exposure-correction-at-once-dit.patch
+        0037-libcamera-simple-BPS-focus-state-search-resumed-afte.patch
+        0038-libcamera-simple-BPS-second-stream-for-the-photos-di.patch
+        0039-ipa-simple-AeEnable-and-ExposureValue-for-the-softwa.patch
+        0040-libcamera-simple-50-MP-mode-only-with-its-BPS-parame.patch
+        0041-libcamera-simple-Phase-detection-autofocus-of-the-S5.patch
+        0042-libcamera-simple-BPS-exposure-correction-that-works-.patch
+        0043-libcamera-simple-BPS-exposure-time-and-gain-of-the-a.patch
+        0044-ipa-simple-Exposure-correction-that-works-in-the-dar.patch
+        0045-libcamera-simple-Phase-detection-autofocus-in-the-8K.patch
+        0046-ipa-simple-FrameDurationLimits-diting.patch
+        0047-pipeline-simple-Fast-modes-of-the-sensor-frame-rate-.patch
+        0048-pipeline-ipa-simple-Exposure-gain-and-white-balance-.patch
+        0049-pipeline-ipa-simple-Exposures-without-the-flicker-of.patch)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd libcamera
@@ -112,6 +127,22 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0033-pipeline-simple-AeEnable-and-ExposureValue-for-the-B.patch"
   # boucle d'exposition du BPS avec un noir à 0 (blocs corrigés, tools/camera/bps-retouche.py)
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0034-pipeline-simple-BPS-exposure-loop-with-the-black-at-.patch"
+  # mise au point tactile et manuelle avec le BPS, zoom 2x dans le capteur
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0035-pipeline-simple-Focus-controls-and-sensor-zoom-for-t.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0036-libcamera-simple-BPS-exposure-correction-at-once-dit.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0037-libcamera-simple-BPS-focus-state-search-resumed-afte.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0038-libcamera-simple-BPS-second-stream-for-the-photos-di.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0039-ipa-simple-AeEnable-and-ExposureValue-for-the-softwa.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0040-libcamera-simple-50-MP-mode-only-with-its-BPS-parame.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0041-libcamera-simple-Phase-detection-autofocus-of-the-S5.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0042-libcamera-simple-BPS-exposure-correction-that-works-.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0043-libcamera-simple-BPS-exposure-time-and-gain-of-the-a.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0044-ipa-simple-Exposure-correction-that-works-in-the-dar.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0045-libcamera-simple-Phase-detection-autofocus-in-the-8K.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0046-ipa-simple-FrameDurationLimits-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0047-pipeline-simple-Fast-modes-of-the-sensor-frame-rate-.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0048-pipeline-ipa-simple-Exposure-gain-and-white-balance-.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0049-pipeline-ipa-simple-Exposures-without-the-flicker-of.patch"
 }
 build() {
   arch-meson libcamera build \

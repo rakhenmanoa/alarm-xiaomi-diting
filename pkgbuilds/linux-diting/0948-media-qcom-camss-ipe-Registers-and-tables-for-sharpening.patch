@@ -1,0 +1,483 @@
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 17:00:00 +0300
+Subject: [PATCH] media: qcom: camss: ipe: Registers and tables of the tuning
+
+Sharpening (ASF) and noise reduction (HNR) need registers and DMI tables,
+sent as CDM programs before and after the LTM module. They come from the
+parameters file (version 2) or from a control, "IPE Tuning", which follows
+the sensor gain without stopping the stream.
+
+---
+--- a/drivers/media/platform/qcom/camss/camss-ipe.c	2026-12-27 16:42:12.125532379 +0300
++++ b/drivers/media/platform/qcom/camss/camss-ipe.c	2026-12-27 16:42:12.131491279 +0300
+@@ -8,15 +8,22 @@
+  * user space for a given pair of sizes and read from a firmware file:
+  * ipe-params-<in width>x<in height>-<out width>x<out height>.bin
+  * (tools/camera/ipe-striping.py --params). The driver only forwards them.
++ *
++ * Sharpening, noise reduction... need registers and tables too: the "tuning"
++ * entries, from the same file or, to follow the sensor gain, from the
++ * "IPE Tuning" control, which replaces those of the file.
+  */
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware.h>
+ #include <linux/module.h>
+ #include <linux/slab.h>
++#include <linux/unaligned.h>
+ #include <linux/workqueue.h>
+ 
+ #include <media/media-device.h>
++#include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
+ #include <media/v4l2-ioctl.h>
+ #include <media/v4l2-mem2mem.h>
+ #include <media/videobuf2-dma-contig.h>
+@@ -41,6 +48,25 @@
+ #define IPE_SHM_SL		0xb0000
+ #define IPE_SHM_SL_SIZE		0x40000
+ 
++/* CDM commands and tables of the tuning entries */
++#define IPE_SHM_CDM		0xf0000
++#define IPE_CDM_REGS_PRE	0x0000
++#define IPE_CDM_REGS_POST	0x0800
++#define IPE_CDM_REGS_SIZE	0x0800
++#define IPE_CDM_DMI		0x1000
++#define IPE_CDM_DMI_MAX		32
++#define IPE_CDM_LUTS		0x1200
++#define IPE_CDM_SIZE		0x8000
++
++/*
++ * CDMProgramArrays, as CamX places them from cdm_program_array_base: the
++ * other arrays are left at 0, where there is one with no program.
++ */
++#define IPE_PROGS_PRE_LTM	0x100
++#define IPE_PROGS_POST_LTM	0x198
++#define IPE_MAX_PROGS		6
++#define IPE_PROG_GENERIC	72
++
+ /* IpeStripingLibOutMultiFrame: size of the header */
+ #define IPE_SL_HEADER		11400
+ #define IPE_SCRATCH_MAX		SZ_16M
+@@ -48,7 +74,8 @@
+ 
+ /* Parameters blob, little endian; offsets from the start of the blob */
+ #define IPE_PARAMS_MAGIC	0x50455049	/* "IPEP" */
+-#define IPE_PARAMS_VERSION	1
++#define IPE_PARAMS_VERSION	2	/* 1: no tuning section */
++#define IPE_PARAMS_V1_HEADER	40
+ 
+ struct ipe_params_section {
+ 	__le32 offset;
+@@ -64,8 +91,23 @@
+ 	__le32 out_height;
+ 	struct ipe_params_section iq;	/* IpeIQSettings, 6180 bytes */
+ 	struct ipe_params_section sl;	/* IpeStripingLibOutMultiFrame */
++	struct ipe_params_section tuning; /* version 2, may be empty */
+ } __packed;
+ 
++/*
++ * Tuning entries: {u32 type; u32 addr; u32 bytes; data}, a whole number of u32.
++ * type: IPE_TUNING_IQ, the data go to the offset addr of the IpeIQSettings;
++ * IPE_PROG_GENERIC, to the registers from addr on; or the type of a table
++ * program, to the table addr (selector << 24 | DMI register). The last two
++ * go to the programs run before the LTM module or, with IPE_TUNING_POST_LTM,
++ * after it.
++ */
++#define IPE_TUNING_IQ		0xffff
++#define IPE_TUNING_POST_LTM	BIT(8)
++#define IPE_TUNING_MAX		SZ_32K
++
++#define V4L2_CID_CAMSS_IPE_TUNING	(V4L2_CID_USER_BASE + 0x10f1)
++
+ struct camss_ipe {
+ 	struct device *dev;
+ 	struct icp_hfi *hfi;
+@@ -92,6 +134,12 @@
+ 	bool configured;
+ 	u32 fw_handle;
+ 	const struct firmware *params;
++
++	struct v4l2_ctrl_handler hdl;
++	struct mutex tuning_lock;	/* tuning, against the frame work */
++	u8 *tuning;			/* from the control, NULL: those of params */
++	u32 tuning_len;
++
+ 	void *cdm, *scratch;
+ 	dma_addr_t cdm_dma, scratch_dma;
+ 	size_t cdm_size, scratch_size;
+@@ -112,10 +160,242 @@
+ 	return off <= size && len <= size - off && len >= min && len <= max;
+ }
+ 
++/* Room taken in the shared memory by tuning entries, in the order of the data */
++struct ipe_tuning_fill {
++	void *iq, *base, *progs;	/* NULL iq: only check */
++	u32 iova;
++	u32 regs[2];			/* bytes of commands, before and after LTM */
++	u32 lut, dmi;
++	u32 nprogs[2];
++	int last_type;
++};
++
++static void ipe_add_prog(struct ipe_tuning_fill *f, bool post, u32 off, u32 len, u32 type)
++{
++	u32 *array = f->progs + (post ? IPE_PROGS_POST_LTM : IPE_PROGS_PRE_LTM);
++	u8 *p = (u8 *)array + 8 + array[1] * 24;
++	u64 base_len = (f->iova + off) | ((u64)(len - 1) << 44);
++
++	memcpy(p, &base_len, 8);
++	memcpy(p + 8, &type, 4);
++	array[1]++;
++}
++
++/* One table program per run of tables of the same type */
++static void ipe_extend_prog(struct ipe_tuning_fill *f, bool post)
++{
++	u32 *array = f->progs + (post ? IPE_PROGS_POST_LTM : IPE_PROGS_PRE_LTM);
++	u8 *p = (u8 *)array + 8 + (array[1] - 1) * 24;
++	u64 base_len;
++
++	memcpy(&base_len, p, 8);
++	base_len += 12ULL << 44;
++	memcpy(p, &base_len, 8);
++}
++
++static int ipe_tuning_entry(struct ipe_tuning_fill *f, u32 type, u32 addr,
++			    const u8 *data, u32 bytes)
++{
++	bool post = type & IPE_TUNING_POST_LTM;
++	u32 *cmd, off;
++
++	if (type == IPE_TUNING_IQ) {
++		if (addr % 4 || addr > HFI_IPE_IQ_SETTINGS_SIZE ||
++		    bytes > HFI_IPE_IQ_SETTINGS_SIZE - addr)
++			return -EINVAL;
++		if (f->iq)
++			memcpy(f->iq + addr, data, bytes);
++		return 0;
++	}
++
++	type &= ~IPE_TUNING_POST_LTM;
++	if (type == IPE_PROG_GENERIC) {
++		/* the program itself is added once all its commands are known */
++		if (addr >> 24 || addr % 4 ||
++		    f->regs[post] + 8 + bytes > IPE_CDM_REGS_SIZE)
++			return -EINVAL;
++		if (f->iq) {
++			off = post ? IPE_CDM_REGS_POST : IPE_CDM_REGS_PRE;
++			cmd = f->base + off + f->regs[post];
++			/* CDM REG_CONT: count and opcode, first register, values */
++			cmd[0] = (3 << 24) | (bytes / 4);
++			cmd[1] = addr;
++			memcpy(cmd + 2, data, bytes);
++		}
++		f->regs[post] += 8 + bytes;
++		return 0;
++	}
++
++	if (type >= IPE_PROG_GENERIC || f->dmi >= IPE_CDM_DMI_MAX ||
++	    IPE_CDM_LUTS + f->lut + bytes > IPE_CDM_SIZE)
++		return -EINVAL;
++	off = IPE_CDM_DMI + 12 * f->dmi;
++	if (f->last_type != (type | post << 8)) {
++		/* one program is kept for the registers */
++		if (++f->nprogs[post] >= IPE_MAX_PROGS)
++			return -EINVAL;
++		if (f->iq)
++			ipe_add_prog(f, post, off, 12, type);
++	} else if (f->iq) {
++		ipe_extend_prog(f, post);
++	}
++	f->last_type = type | post << 8;
++	if (f->iq) {
++		memcpy(f->base + IPE_CDM_LUTS + f->lut, data, bytes);
++		/* CDM DMI: length - 1 and opcode, data address, selector and register */
++		cmd = f->base + off;
++		cmd[0] = (1 << 24) | (bytes - 1);
++		cmd[1] = f->iova + IPE_CDM_LUTS + f->lut;
++		cmd[2] = addr;
++	}
++	f->lut += ALIGN(bytes, 64);
++	f->dmi++;
++	return 0;
++}
++
++/* Registers first, then the tables, as CamX does: hence two walks to fill */
++static int ipe_tuning_walk(struct ipe_tuning_fill *f, const u8 *data, u32 len, bool regs)
++{
++	u32 off = 0;
++
++	while (off < len) {
++		u32 type, addr, bytes;
++		int ret;
++
++		if (len - off < 12)
++			return -EINVAL;
++		type = get_unaligned_le32(data + off);
++		addr = get_unaligned_le32(data + off + 4);
++		bytes = get_unaligned_le32(data + off + 8);
++		off += 12;
++		if (!bytes || bytes % 4 || bytes > len - off || bytes > SZ_4K)
++			return -EINVAL;
++		if (!f->iq ||
++		    regs == ((type & ~IPE_TUNING_POST_LTM) == IPE_PROG_GENERIC)) {
++			ret = ipe_tuning_entry(f, type, addr, data + off, bytes);
++			if (ret)
++				return ret;
++		}
++		off += bytes;
++	}
++	return 0;
++}
++
++static int ipe_tuning_check(const u8 *data, u32 len)
++{
++	struct ipe_tuning_fill f = { .last_type = -1 };
++
++	return ipe_tuning_walk(&f, data, len, false);
++}
++
++static int ipe_tuning_apply(struct ipe_ctx *ctx, void *iq, void *progs,
++			    const u8 *data, u32 len)
++{
++	struct ipe_tuning_fill f = { .iq = iq, .progs = progs, .last_type = -1 };
++
++	if (!len)
++		return 0;
++
++	f.base = icp_hfi_shmem(ctx->ipe->hfi, IPE_SHM_CDM, IPE_CDM_SIZE, &f.iova);
++	if (!f.base)
++		return -ENOMEM;
++
++	/* already checked: cannot fail */
++	ipe_tuning_walk(&f, data, len, true);
++	if (f.regs[0])
++		ipe_add_prog(&f, false, IPE_CDM_REGS_PRE, f.regs[0], IPE_PROG_GENERIC);
++	if (f.regs[1])
++		ipe_add_prog(&f, true, IPE_CDM_REGS_POST, f.regs[1], IPE_PROG_GENERIC);
++	ipe_tuning_walk(&f, data, len, false);
++	return 0;
++}
++
++static int ipe_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct ipe_ctx *ctx = container_of(ctrl->handler, struct ipe_ctx, hdl);
++	u8 *new = NULL;
++	u32 len = 0;
++
++	if (ctrl->id != V4L2_CID_CAMSS_IPE_TUNING)
++		return -EINVAL;
++
++	/* a short array (the initial value) means the tuning of the file */
++	if (ctrl->new_elems >= 12) {
++		len = ctrl->new_elems;
++		if (ipe_tuning_check(ctrl->p_new.p_u8, len))
++			return -EINVAL;
++		new = kvmemdup(ctrl->p_new.p_u8, len, GFP_KERNEL);
++		if (!new)
++			return -ENOMEM;
++	}
++
++	mutex_lock(&ctx->tuning_lock);
++	swap(ctx->tuning, new);
++	ctx->tuning_len = len;
++	if (READ_ONCE(ctx->ipe->shm_owner) == ctx)
++		WRITE_ONCE(ctx->ipe->shm_owner, NULL);
++	mutex_unlock(&ctx->tuning_lock);
++	kvfree(new);
++	return 0;
++}
++
++static const struct v4l2_ctrl_ops ipe_ctrl_ops = {
++	.s_ctrl = ipe_s_ctrl,
++};
++
++static const struct v4l2_ctrl_config ipe_ctrl_tuning = {
++	.ops = &ipe_ctrl_ops,
++	.id = V4L2_CID_CAMSS_IPE_TUNING,
++	.name = "IPE Tuning",
++	.type = V4L2_CTRL_TYPE_U8,
++	.flags = V4L2_CTRL_FLAG_DYNAMIC_ARRAY,
++	.min = 0,
++	.max = 0xff,
++	.step = 1,
++	.def = 0,
++	.dims = { IPE_TUNING_MAX },
++};
++
++static u32 ipe_params_tuning(const struct firmware *fw, const u8 **data)
++{
++	const struct ipe_params_header *h = (const void *)fw->data;
++
++	if (le32_to_cpu(h->version) < 2)
++		return 0;
++	*data = fw->data + le32_to_cpu(h->tuning.offset);
++	return le32_to_cpu(h->tuning.length);
++}
++
++static bool ipe_params_ok(const struct ipe_ctx *ctx, const struct firmware *fw)
++{
++	const struct ipe_params_header *h = (const void *)fw->data;
++	const u8 *tuning = NULL;
++	u32 version, len;
++
++	if (fw->size < IPE_PARAMS_V1_HEADER ||
++	    le32_to_cpu(h->magic) != IPE_PARAMS_MAGIC)
++		return false;
++	version = le32_to_cpu(h->version);
++	if (!version || version > IPE_PARAMS_VERSION ||
++	    (version > 1 && fw->size < sizeof(*h)))
++		return false;
++	if (le32_to_cpu(h->in_width) != ctx->out.width ||
++	    le32_to_cpu(h->in_height) != ctx->out.height ||
++	    le32_to_cpu(h->out_width) != ctx->cap.width ||
++	    le32_to_cpu(h->out_height) != ctx->cap.height ||
++	    !ipe_section_ok(&h->iq, fw->size, HFI_IPE_IQ_SETTINGS_SIZE,
++			    HFI_IPE_IQ_SETTINGS_SIZE) ||
++	    !ipe_section_ok(&h->sl, fw->size, IPE_SL_HEADER, IPE_SHM_SL_SIZE))
++		return false;
++	if (version > 1 && !ipe_section_ok(&h->tuning, fw->size, 0, IPE_TUNING_MAX))
++		return false;
++	len = ipe_params_tuning(fw, &tuning);
++	return !ipe_tuning_check(tuning, len);
++}
++
+ static int ipe_params_load(struct ipe_ctx *ctx)
+ {
+ 	struct device *dev = ctx->ipe->dev;
+-	const struct ipe_params_header *h;
+ 	const struct firmware *fw;
+ 	char name[56];
+ 	int ret;
+@@ -126,17 +406,7 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	h = (const void *)fw->data;
+-	if (fw->size < sizeof(*h) ||
+-	    le32_to_cpu(h->magic) != IPE_PARAMS_MAGIC ||
+-	    le32_to_cpu(h->version) != IPE_PARAMS_VERSION ||
+-	    le32_to_cpu(h->in_width) != ctx->out.width ||
+-	    le32_to_cpu(h->in_height) != ctx->out.height ||
+-	    le32_to_cpu(h->out_width) != ctx->cap.width ||
+-	    le32_to_cpu(h->out_height) != ctx->cap.height ||
+-	    !ipe_section_ok(&h->iq, fw->size, HFI_IPE_IQ_SETTINGS_SIZE,
+-			    HFI_IPE_IQ_SETTINGS_SIZE) ||
+-	    !ipe_section_ok(&h->sl, fw->size, IPE_SL_HEADER, IPE_SHM_SL_SIZE)) {
++	if (!ipe_params_ok(ctx, fw)) {
+ 		dev_err(dev, "%s: invalid IPE parameters\n", name);
+ 		release_firmware(fw);
+ 		return -EINVAL;
+@@ -256,7 +526,10 @@
+ {
+ 	struct camss_ipe *ipe = ctx->ipe;
+ 	const struct ipe_params_header *h = (const void *)ctx->params->data;
++	const u8 *tuning = NULL;
+ 	void *iq, *prog, *sl;
++	u32 len;
++	int ret;
+ 
+ 	iq = icp_hfi_shmem(ipe->hfi, IPE_SHM_IQ, HFI_IPE_IQ_SETTINGS_SIZE, iq_iova);
+ 	prog = icp_hfi_shmem(ipe->hfi, IPE_SHM_PROG, SZ_4K, prog_iova);
+@@ -264,13 +537,29 @@
+ 	if (!iq || !prog || !sl)
+ 		return -ENOMEM;
+ 
++	guard(mutex)(&ctx->tuning_lock);
++
+ 	if (READ_ONCE(ipe->shm_owner) == ctx)
+ 		return 0;
+ 
++	/* they may be half replaced if this fails */
++	WRITE_ONCE(ipe->shm_owner, NULL);
++
+ 	memcpy(iq, ctx->params->data + le32_to_cpu(h->iq.offset), HFI_IPE_IQ_SETTINGS_SIZE);
+-	memset(prog, 0, SZ_4K);		/* CDMProgramArray with no program */
++	memset(prog, 0, SZ_4K);		/* CDMProgramArrays with no program */
+ 	memcpy(sl, ctx->params->data + le32_to_cpu(h->sl.offset),
+ 	       le32_to_cpu(h->sl.length));
++
++	if (ctx->tuning) {
++		tuning = ctx->tuning;
++		len = ctx->tuning_len;
++	} else {
++		len = ipe_params_tuning(ctx->params, &tuning);
++	}
++	ret = ipe_tuning_apply(ctx, iq, prog, tuning, len);
++	if (ret)
++		return ret;
++
+ 	WRITE_ONCE(ipe->shm_owner, ctx);
+ 	return 0;
+ }
+@@ -305,6 +594,8 @@
+ 	frame->cdm_buffer_size = ctx->cdm_size;
+ 	frame->max_num_cores = 1;
+ 	frame->cdm_program_array_base = prog_iova;
++	frame->cdm_program_arrays[0] = IPE_PROGS_PRE_LTM;
++	frame->cdm_program_arrays[1] = IPE_PROGS_POST_LTM;
+ 	frame->request_id = ctx->cap_seq;
+ 	frame->op_mode = HFI_IPE_OP_NON_REAL_TIME;
+ 	frame->num_frame_sets = 1;
+@@ -672,6 +963,9 @@
+ 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
+ 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
+ 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
++
++	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
++	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
+ };
+ 
+ /* --- file operations -------------------------------------------------- */
+@@ -688,6 +982,7 @@
+ 
+ 	ctx->ipe = ipe;
+ 	INIT_WORK(&ctx->work, ipe_work);
++	mutex_init(&ctx->tuning_lock);
+ 
+ 	ctx->out.width = IPE_DEF_W;
+ 	ctx->out.height = IPE_DEF_H;
+@@ -699,19 +994,30 @@
+ 	ctx->cap = ctx->out;
+ 
+ 	v4l2_fh_init(&ctx->fh, video_devdata(file));
++	v4l2_ctrl_handler_init(&ctx->hdl, 1);
++	v4l2_ctrl_new_custom(&ctx->hdl, &ipe_ctrl_tuning, NULL);
++	if (ctx->hdl.error) {
++		ret = ctx->hdl.error;
++		goto err_ctrl;
++	}
++	ctx->fh.ctrl_handler = &ctx->hdl;
+ 
+ 	mutex_lock(&ipe->lock);
+ 	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(ipe->m2m_dev, ctx, ipe_queue_init);
+ 	mutex_unlock(&ipe->lock);
+ 	if (IS_ERR(ctx->fh.m2m_ctx)) {
+ 		ret = PTR_ERR(ctx->fh.m2m_ctx);
+-		v4l2_fh_exit(&ctx->fh);
+-		kfree(ctx);
+-		return ret;
++		goto err_ctrl;
+ 	}
+ 
+ 	v4l2_fh_add(&ctx->fh, file);
+ 	return 0;
++
++err_ctrl:
++	v4l2_ctrl_handler_free(&ctx->hdl);
++	v4l2_fh_exit(&ctx->fh);
++	kfree(ctx);
++	return ret;
+ }
+ 
+ static int ipe_release(struct file *file)
+@@ -727,6 +1033,8 @@
+ 	flush_work(&ctx->work);
+ 	ipe_fw_close(ctx);
+ 	ipe_drop_params(ctx);
++	v4l2_ctrl_handler_free(&ctx->hdl);
++	kvfree(ctx->tuning);
+ 	kfree(ctx);
+ 	return 0;
+ }

@@ -1,0 +1,348 @@
+From 8de0195b465bec629f9fc4ea24c0cbf162e81f9f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 17:07:58 +0300
+Subject: [PATCH] Photos of the largest size of the sensor, 50 MP (diting)
+
+A button of the header chooses between the two sizes. The camera is
+reconfigured for these photos (12 MP from the second stream otherwise), 5
+images at most are fused, and the normal size is taken when the memory is
+short, or with the 2x mode of the sensor, which has the same pixels.
+---
+ src/camerasettings.kcfg                       |  3 ++
+ .../ui/camera/CameraExtraControls.qml         | 22 ++++++++
+ src/contents/ui/camera/CameraPage.qml         |  2 +
+ src/plasmacamera.cpp                          | 30 +++++++++++
+ src/plasmacamera.h                            |  5 ++
+ src/plasmacamera/fusion.cpp                   |  4 +-
+ src/plasmacamera/settings.cpp                 |  1 +
+ src/plasmacamera/settings.h                   |  5 ++
+ src/plasmacamera/worker.cpp                   | 54 +++++++++++++++++--
+ src/plasmacamera/worker.h                     |  2 +
+ 10 files changed, 123 insertions(+), 5 deletions(-)
+
+diff --git a/src/camerasettings.kcfg b/src/camerasettings.kcfg
+index d424ea7..f26f904 100644
+--- a/src/camerasettings.kcfg
++++ b/src/camerasettings.kcfg
+@@ -37,6 +37,9 @@
+         <entry key="exactViewfinder" type="bool">
+             <default>false</default> <!-- framing of the photo and faster photos, but 30 images per second -->
+         </entry>
++        <entry key="highResolution" type="bool">
++            <default>false</default> <!-- photos of the largest size of the sensor -->
++        </entry>
+         <entry key="burstFusion" type="bool">
+             <default>true</default> <!-- photos: fuse a burst (less noise, lifted shadows) -->
+         </entry>
+diff --git a/src/contents/ui/camera/CameraExtraControls.qml b/src/contents/ui/camera/CameraExtraControls.qml
+index 8955659..c378431 100644
+--- a/src/contents/ui/camera/CameraExtraControls.qml
++++ b/src/contents/ui/camera/CameraExtraControls.qml
+@@ -21,6 +21,9 @@ Rectangle {
+     required property bool manualFocusEnabled
+     required property real zoom
+     required property real maximumZoom
++    // Megapixels, 0 when there is only one size of photo
++    required property int highResolution
++    required property int normalResolution
+     required property bool manualFocusActive
+     required property real manualFocusInitialPosition
+ 
+@@ -97,6 +100,25 @@ Rectangle {
+                 }
+             }
+ 
++            QQC2.ToolButton {
++                id: resolutionButton
++                Layout.preferredWidth: root.buttonSize
++                Layout.preferredHeight: root.buttonSize
++                visible: root.highResolution > 0
++                text: (CameraSettings.highResolution ? root.highResolution : root.normalResolution) + "M"
++                leftPadding: 0
++                rightPadding: 0
++                contentItem: QQC2.Label {
++                    text: resolutionButton.text
++                    color: "white"
++                    font.weight: Font.Bold
++                    horizontalAlignment: Text.AlignHCenter
++                    verticalAlignment: Text.AlignVCenter
++                }
++                Accessible.name: i18n("Size of the photos")
++                onClicked: CameraSettings.highResolution = !CameraSettings.highResolution
++            }
++
+             QQC2.ToolButton {
+                 id: zoomButton
+                 Layout.preferredWidth: root.buttonSize
+diff --git a/src/contents/ui/camera/CameraPage.qml b/src/contents/ui/camera/CameraPage.qml
+index 88db8d4..c061b02 100644
+--- a/src/contents/ui/camera/CameraPage.qml
++++ b/src/contents/ui/camera/CameraPage.qml
+@@ -125,6 +125,8 @@ Kirigami.Page {
+             audioRecordingEnabledShown: root.captureMode === CameraPage.CaptureMode.Video && !root.captureSession.isRecordingVideo && !root.captureSession.isSavingVideo
+             exposureValueEnabled: root.camera.exposureValueAvailable
+             exposureValue: root.camera.exposureValue
++            highResolution: root.captureMode === CameraPage.CaptureMode.Photo ? root.camera.highResolution : 0
++            normalResolution: root.camera.normalResolution
+             zoom: root.camera.zoom
+             maximumZoom: root.captureSession.isRecordingVideo ? 1 : root.camera.maximumZoom
+             flashEnabled: root.camera.flashAvailable && root.captureMode === CameraPage.CaptureMode.Photo
+diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
+index 3e58c17..3f52d7a 100644
+--- a/src/plasmacamera.cpp
++++ b/src/plasmacamera.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <map>
+ #include <unistd.h>
+ #include <QFileInfo>
+@@ -278,6 +279,17 @@ void PlasmaCamera::resetFocusPoint()
+     Q_EMIT focusPointChanged();
+ }
+ 
++int PlasmaCamera::highResolution() const
++{
++    const libcamera::Size size = m_settings.highResolution();
++    return static_cast<int>(std::lround(size.width * 1e-6 * size.height));
++}
++
++int PlasmaCamera::normalResolution() const
++{
++    return m_normalResolution;
++}
++
+ float PlasmaCamera::zoom() const
+ {
+     return m_settings.zoom();
+@@ -780,6 +792,24 @@ bool PlasmaCamera::acquire()
+     // Load camera controls into settings
+     // m_camera->controls() is constant through the lifetime of m_camera, so we don't need to reload.
+     m_settings.load(m_camera->controls());
++    // The largest size may be more than what is given for a photo by default
++    m_normalResolution = 0;
++    if (const auto config = m_camera->generateConfiguration({libcamera::StreamRole::StillCapture}); config && !config->empty()) {
++        const libcamera::StreamConfiguration &still = config->at(0);
++        const auto area = [](const libcamera::Size &size) {
++            return static_cast<uint64_t>(size.width) * size.height;
++        };
++        libcamera::Size largest = still.size;
++        for (const libcamera::Size &size : still.formats().sizes(still.pixelFormat)) {
++            if (area(size) > area(largest)) {
++                largest = size;
++            }
++        }
++        m_normalResolution = static_cast<int>(area(still.size) / 1000000);
++        if (area(largest) > 2 * area(still.size)) {
++            m_settings.setHighResolution(largest);
++        }
++    }
+     const auto side = m_camera->properties().get(libcamera::properties::Location);
+     m_settings.setFlashAvailable(side && *side == libcamera::properties::CameraLocationBack && QFileInfo(Settings::lampFile()).isWritable());
+     Q_EMIT settingsChanged(m_settings);
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index 9404a9c..86d44b4 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -65,6 +65,8 @@ class PlasmaCamera : public QObject
+     Q_PROPERTY(bool focusPointAvailable READ focusPointAvailable NOTIFY settingsChanged)
+     Q_PROPERTY(bool focusPointSet READ focusPointSet NOTIFY focusPointChanged)
+     Q_PROPERTY(QPointF focusPoint READ focusPoint NOTIFY focusPointChanged)
++    Q_PROPERTY(int highResolution READ highResolution NOTIFY settingsChanged) // megapixels, 0 without
++    Q_PROPERTY(int normalResolution READ normalResolution NOTIFY settingsChanged)
+     Q_PROPERTY(float zoom READ zoom WRITE setZoom NOTIFY settingsChanged)
+     Q_PROPERTY(float maximumZoom READ maximumZoom NOTIFY settingsChanged)
+     Q_PROPERTY(bool manualFocusAvailable READ manualFocusAvailable NOTIFY settingsChanged)
+@@ -172,6 +174,8 @@ public:
+      * Whether the camera can focus on a point chosen by the user.
+      */
+     bool focusPointAvailable() const;
++    int highResolution() const;
++    int normalResolution() const;
+     float zoom() const;
+     float maximumZoom() const;
+     void setZoom(float zoom);
+@@ -354,6 +358,7 @@ private:
+     // Whether the camera output should be mirrored
+     bool m_mirrorOutput = false;
+ 
++    int m_normalResolution = 0;
+     QTimer m_zoomTimer; // the zoom does not move any more
+     void settleZoom();
+     Settings m_settings;
+diff --git a/src/plasmacamera/fusion.cpp b/src/plasmacamera/fusion.cpp
+index e9baa60..b495d06 100644
+--- a/src/plasmacamera/fusion.cpp
++++ b/src/plasmacamera/fusion.cpp
+@@ -139,8 +139,8 @@ std::vector<Vec> align(const Frame &ref, const Pyramid &refPyr, const Frame &img
+     const Plane &r16 = refPyr.sixteenth, &i16 = pyr.sixteenth;
+     Vec global;
+     int best = INT_MAX;
+-    constexpr int kRange = 8;
+-    std::array<int, (2 * kRange + 1) * (2 * kRange + 1)> costs;
++    const int kRange = img.width > 6000 ? 14 : 8; // the same hand shake
++    std::vector<int> costs((2 * kRange + 1) * (2 * kRange + 1));
+     parallel(static_cast<int>(costs.size()), 17, [&](int a, int b) {
+         for (int k = a; k < b; k++) {
+             const int dx = k % (2 * kRange + 1) - kRange, dy = k / (2 * kRange + 1) - kRange;
+diff --git a/src/plasmacamera/settings.cpp b/src/plasmacamera/settings.cpp
+index 5871660..fde3d62 100644
+--- a/src/plasmacamera/settings.cpp
++++ b/src/plasmacamera/settings.cpp
+@@ -187,6 +187,7 @@ void Settings::set(libcamera::ControlList &controlMap)
+ void Settings::reset()
+ {
+     m_zoomAvailable = false;
++    m_highResolution = {};
+     m_zoom = 1;
+     m_sensorZoom = false;
+     m_afZoom = 1;
+diff --git a/src/plasmacamera/settings.h b/src/plasmacamera/settings.h
+index 9157596..cd08515 100644
+--- a/src/plasmacamera/settings.h
++++ b/src/plasmacamera/settings.h
+@@ -99,6 +99,10 @@ public:
+     float digitalZoom() const { return std::max(1.0f, sensorZoom() ? m_zoom / kSensorZoom : m_zoom); }
+     libcamera::Rectangle zoomCrop() const { return m_zoomCrop; }
+ 
++    /* Larger photos than the default ones, when the camera has them (50 MP) */
++    libcamera::Size highResolution() const { return m_highResolution; }
++    void setHighResolution(const libcamera::Size &size) { m_highResolution = size; }
++
+     bool trySetManualFocus(float position);
+     void unSetManualFocus();
+     bool manualFocusSet() const;
+@@ -229,6 +233,7 @@ private:
+     bool m_flashAvailable = false;
+ 
+     bool m_zoomAvailable = false;
++    libcamera::Size m_highResolution;
+     float m_zoom = 1;
+     bool m_sensorZoom = false;
+     float m_afZoom = 1; // digital zoom the default focus window is for
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 432c8ec..33b32fa 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -123,6 +123,27 @@ static bool searching(const libcamera::Request *request)
+     return request->metadata().get(libcamera::controls::AfState).value_or(libcamera::controls::AfStateIdle) == libcamera::controls::AfStateScanning;
+ }
+ 
++/*
++ * Photos of the largest size (50 MP): the camera has 4 images of 63 MB and as
++ * many of 75, and the fusion needs about 1.6 GB with kHighBurst images.
++ */
++static constexpr int kHighBurst = 5;
++static constexpr int kHighMemoryMB = 2600;
++
++static int availableMemoryMB()
++{
++    QFile file(QStringLiteral("/proc/meminfo"));
++    if (file.open(QIODevice::ReadOnly)) {
++        const QList<QByteArray> lines = file.readAll().split('\n');
++        for (const QByteArray &line : lines) {
++            if (line.startsWith("MemAvailable:")) {
++                return line.simplified().split(' ').value(1).toInt() / 1024;
++            }
++        }
++    }
++    return 0;
++}
++
+ static int burstLength(float mean)
+ {
+     return mean < 45 ? 15 : mean < 90 ? 8 : 4;
+@@ -244,7 +265,8 @@ void Worker::capture()
+ 
+     // From the second stream: the viewfinder already has the exposure and the
+     // focus (a search in progress is waited for)
+-    if (m_stillStream) {
++    m_high = wantsHighResolution();
++    if (m_stillStream && !m_high) {
+         m_direct = true;
+         m_stillAsked = false;
+         m_stillQueued = 0;
+@@ -258,8 +280,16 @@ void Worker::capture()
+     m_hold = !m_focusing && !m_lamp;
+     m_focusing = false;
+ 
++    bool ready = switchConfiguration(true);
++    if (!ready && m_high) {
++        qWarning() << "No photo of the largest size, taking a normal one";
++        unsetError();
++        m_high = false;
++        ready = switchConfiguration(true);
++    }
++
+     // Full resolution not possible (buffers): take the photo from the viewfinder
+-    if (!switchConfiguration(true)) {
++    if (!ready) {
+         qWarning() << "Still capture configuration failed, using the viewfinder";
+         unsetError();
+         if (!switchConfiguration(false)) {
+@@ -272,6 +302,19 @@ void Worker::capture()
+     m_captureWatch->start();
+ }
+ 
++bool Worker::wantsHighResolution() const
++{
++    // The 2x mode of the sensor has the same pixels, for its part of the image
++    if (!CameraSettings::self()->highResolution() || m_settings.highResolution().isNull() || m_settings.sensorZoom()) {
++        return false;
++    }
++    if (const int memory = availableMemoryMB(); memory < kHighMemoryMB || m_fusionPool.activeThreadCount()) {
++        qWarning() << "Photo of the normal size," << memory << "MB of memory available, fusion in progress:" << m_fusionPool.activeThreadCount();
++        return false;
++    }
++    return true;
++}
++
+ bool Worker::switchConfiguration(bool still)
+ {
+     setMode(CaptureMode::None);
+@@ -293,6 +336,7 @@ void Worker::endCapture()
+     m_captureWatch->stop();
+     setLamp(false);
+     m_stillConfig = false;
++    m_high = false;
+     m_direct = false;
+     m_hold = false;
+     m_burst = false;
+@@ -754,7 +798,7 @@ bool Worker::collectBurst()
+                     && (!m_focusing || m_captureTime.elapsed() >= kFocusWaitMs);
+             m_viewMean = mean;
+             if (m_direct || ready) {
+-                m_burstLength = burstLength(mean);
++                m_burstLength = m_high ? std::min(burstLength(mean), kHighBurst) : burstLength(mean);
+             }
+             m_burstMean = mean;
+         }
+@@ -1154,6 +1198,10 @@ bool Worker::configure()
+         }
+     }
+ 
++    if (m_stillConfig && m_high) {
++        streamConfig.size = m_settings.highResolution();
++    }
++
+     // 2x zoom of the sensor: a mode with the size of the whole array one, that
+     // the viewfinder uses as well (4:3, like the photo)
+     if (m_settings.sensorZoom()) {
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index b051c29..57bf4b1 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -173,6 +173,8 @@ private:
+     // Queue of images for capturing a photo
+     QMutex m_stillCaptureFramesMutex;
+     QQueue<QImage> m_stillCaptureFrames;
++    bool wantsHighResolution() const;
++    bool m_high = false; // this photo has the largest size
+     bool m_stillConfig = false; // camera configured for the StillCapture role
+     int m_stillFrame = 0;
+     bool m_hold = false; // photo with the exposure and the focus of the viewfinder
+-- 
+2.43.0
+

@@ -1,0 +1,202 @@
+From 721a913c554c3440ada60e9470f7d9b55c8acdde Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 22:51:22 +0300
+Subject: [PATCH] libcamera: simple: BPS exposure correction that works in the
+ dark (diting)
+
+The loop, already at the limit of the sensor in the dark, made up for any
+negative correction, and a positive one had nothing left to give. Correct
+from what the sensor can do, and let a positive correction slow the images
+down to 15 per second.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 89 ++++++++++++++++++------
+ 1 file changed, 69 insertions(+), 20 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 3d4a5dd..24afc96 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -26,6 +26,7 @@
+ #include <string.h>
+ #include <cctype>
+ #include <string>
++#include <tuple>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+@@ -323,6 +324,16 @@ public:
+ 	double bpsEv_ = 0.0;
+ 	double bpsEvSent_ = 0.0;
+ 	double bpsEvLoop_ = 0.0; /* value the exposure of the loop stands for */
++	/*
++	 * Exposure x gain without the correction, within what the sensor can
++	 * do: in the dark the loop asks for more than that, and a negative
++	 * correction must not be spent on the light that is missing.
++	 */
++	double bpsAeTotal_ = 0.0;
++	/* Longest exposure for a positive correction, slower images */
++	int32_t bpsExposureLong_ = 1;
++	std::pair<int32_t, int32_t> bpsAeSplit(double total) const;
++	double bpsAeCorrected() const;
+ 	double bpsAeBase_ = 100.0; /* mean the scene settles at without correction */
+ 	bool bpsAe_ = false;
+ 	unsigned int bpsAeFrame_ = 0;
+@@ -1378,6 +1389,9 @@ void SimpleCameraData::conversionInputDone(FrameBuffer *buffer)
+ 	}
+ }
+ 
++/* Slowest images for a positive exposure correction in the dark */
++constexpr int kBpsSlowFps = 15;
++
+ void SimpleCameraData::bpsAeStart()
+ {
+ 	const ControlInfoMap &infos = sensor_->controls();
+@@ -1405,6 +1419,7 @@ void SimpleCameraData::bpsAeStart()
+ 	 * exposure max = height + VBLANK - margin.
+ 	 */
+ 	bpsVblank_ = -1;
++	bpsExposureLong_ = bpsExposureMax_;
+ 	bpsLineTime_ = 0.0;
+ 	auto vb = infos.find(V4L2_CID_VBLANK);
+ 	auto hb = infos.find(V4L2_CID_HBLANK);
+@@ -1425,11 +1440,20 @@ void SimpleCameraData::bpsAeStart()
+ 		const int32_t vbMax = std::min<int64_t>(vb->second.max().get<int32_t>(),
+ 							lines - height);
+ 		bpsExposureMargin_ = height + vblank - bpsExposureMax_;
+-		if (vbMax > vblank && bpsExposureMargin_ >= 0) {
++		if (vb->second.max().get<int32_t>() > vblank && bpsExposureMargin_ >= 0) {
+ 			bpsVblank_ = vblank;
+ 			bpsVblankMin_ = vblank;
++		}
++		if (bpsVblank_ >= 0 && vbMax > vblank) {
+ 			bpsExposureMax_ = height + vbMax - bpsExposureMargin_;
+ 		}
++		if (bpsVblank_ >= 0 && line > 0) {
++			const int64_t slow = rate / (line * kBpsSlowFps);
++			const int32_t vbLong = std::min<int64_t>(vb->second.max().get<int32_t>(),
++								 slow - height);
++			bpsExposureLong_ = std::max(bpsExposureMax_,
++						    height + vbLong - bpsExposureMargin_);
++		}
+ 	}
+ 
+ 	bpsExposure_ = std::clamp(cur.get(V4L2_CID_EXPOSURE).get<int32_t>(),
+@@ -1450,7 +1474,8 @@ void SimpleCameraData::bpsAeStart()
+ 	if (bpsLineTime_ > 0 && bpsLastExposureTime_ > 0 && bpsLastGain_ > 0) {
+ 		const double total = bpsLastExposureTime_ / bpsLineTime_ * bpsLastGain_;
+ 		int32_t exposure = std::clamp<int32_t>(std::lround(bpsLastExposureTime_ / bpsLineTime_),
+-						       bpsExposureMin_, bpsExposureMax_);
++						       bpsExposureMin_,
++						       bpsEvLoop_ > 0 ? bpsExposureLong_ : bpsExposureMax_);
+ 		int32_t g = std::clamp<int32_t>(std::lround(total / exposure),
+ 						bpsGainMin_, bpsGainMax_);
+ 		ControlList ctrls(sensor_->controls());
+@@ -1483,6 +1508,11 @@ void SimpleCameraData::bpsAeStart()
+ 		bpsLastGain_ = bpsGain_;
+ 	}
+ 
++	bpsAeTotal_ = std::clamp<double>(static_cast<double>(bpsExposure_) * bpsGain_ *
++					 std::pow(2.0, -bpsEvLoop_),
++					 static_cast<double>(bpsExposureMin_) * bpsGainMin_,
++					 static_cast<double>(bpsExposureMax_) * bpsGainMax_);
++
+ 	LOG(SimplePipeline, Info)
+ 		<< "BPS exposure loop: exposure " << bpsExposureMin_ << "-"
+ 		<< bpsExposureMax_ << ", gain " << bpsGainMin_ << "-" << bpsGainMax_
+@@ -2012,15 +2042,10 @@ void SimpleCameraData::bpsAeControls(const ControlList &controls)
+ 	 * search.
+ 	 */
+ 	if (!frozen && bpsEv_ != bpsEvLoop_) {
+-		const double total = static_cast<double>(bpsExposure_) * bpsGain_ *
+-				     std::pow(2.0, bpsEv_ - bpsEvLoop_);
+ 		bpsEvLoop_ = bpsEv_;
+-		bpsExposure_ = static_cast<int32_t>(std::clamp<double>(total / bpsGainMin_,
+-								       bpsExposureMin_, bpsExposureMax_));
+-		bpsGain_ = static_cast<int32_t>(std::clamp<double>(total / bpsExposure_,
+-								   bpsGainMin_, bpsGainMax_));
++		std::tie(bpsExposure_, bpsGain_) = bpsAeSplit(bpsAeCorrected());
+ 		if (sent == bpsEvSent_)
+-			bpsAeSend(static_cast<double>(bpsExposure_) * bpsGain_);
++			bpsAeSend(bpsAeCorrected());
+ 		if (bpsLineTime_ > 0) {
+ 			bpsLastExposureTime_ = bpsExposure_ * bpsLineTime_;
+ 			bpsLastGain_ = bpsGain_;
+@@ -2045,20 +2070,45 @@ void SimpleCameraData::bpsAeControls(const ControlList &controls)
+ 	bpsAeFrozen_ = frozen;
+ }
+ 
+-/* Set exposure x gain, the longest exposure first; the loop is not told */
+-void SimpleCameraData::bpsAeSend(double total)
++/* Exposure x gain with the correction asked for */
++double SimpleCameraData::bpsAeCorrected() const
++{
++	return bpsAeTotal_ * std::pow(2.0, bpsEvLoop_);
++}
++
++/*
++ * Exposure and gain for a product of the two: the longest exposure first,
++ * then the gain, then slower images if more light was asked for.
++ */
++std::pair<int32_t, int32_t> SimpleCameraData::bpsAeSplit(double total) const
+ {
+-	const int32_t exposure = static_cast<int32_t>(std::clamp<double>(total / bpsGainMin_,
+-									 bpsExposureMin_, bpsExposureMax_));
++	int32_t exposure = static_cast<int32_t>(std::clamp<double>(total / bpsGainMin_,
++								   bpsExposureMin_, bpsExposureMax_));
++	if (bpsEvLoop_ > 0 && total > static_cast<double>(exposure) * bpsGainMax_)
++		exposure = static_cast<int32_t>(std::clamp<double>(total / bpsGainMax_,
++								   exposure, bpsExposureLong_));
+ 	const int32_t gain = static_cast<int32_t>(std::clamp<double>(total / exposure,
+ 								     bpsGainMin_, bpsGainMax_));
++	return { exposure, gain };
++}
++
++/* Set exposure x gain, the longest exposure first; the loop is not told */
++void SimpleCameraData::bpsAeSend(double total)
++{
++	const auto [exposure, gain] = bpsAeSplit(total);
+ 
+ 	ControlList ctrls(sensor_->controls());
+ 	if (bpsVblank_ >= 0) {
+ 		const int32_t vblank = std::max(bpsVblankMin_,
+ 						exposure + bpsExposureMargin_ -
+ 						static_cast<int32_t>(bpsSensorSize_.height));
+-		if (vblank != bpsVblank_) {
++		if (vblank > bpsVblank_) {
++			/* Alone and first, or the exposure is cut to the limit of before */
++			ControlList vblankCtrl(sensor_->controls());
++			vblankCtrl.set(V4L2_CID_VBLANK, vblank);
++			sensor_->setControls(&vblankCtrl);
++			bpsVblank_ = vblank;
++		} else if (vblank < bpsVblank_) {
+ 			ctrls.set(V4L2_CID_VBLANK, vblank);
+ 			bpsVblank_ = vblank;
+ 		}
+@@ -3226,11 +3276,10 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 	if (std::abs(factor - 1.0) < 0.04)
+ 		return;
+ 
+-	const double total = static_cast<double>(bpsExposure_) * bpsGain_ * factor;
+-	int32_t exposure = std::clamp(static_cast<int32_t>(total / bpsGainMin_),
+-				      bpsExposureMin_, bpsExposureMax_);
+-	int32_t gain = std::clamp(static_cast<int32_t>(total / exposure),
+-				  bpsGainMin_, bpsGainMax_);
++	bpsAeTotal_ = std::clamp<double>(bpsAeTotal_ * factor,
++					 static_cast<double>(bpsExposureMin_) * bpsGainMin_,
++					 static_cast<double>(bpsExposureMax_) * bpsGainMax_);
++	const auto [exposure, gain] = bpsAeSplit(bpsAeCorrected());
+ 	if (exposure == bpsExposure_ && gain == bpsGain_)
+ 		return;
+ 
+@@ -3241,7 +3290,7 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 	bpsExposure_ = exposure;
+ 	bpsGain_ = gain;
+ 
+-	bpsAeSend(static_cast<double>(exposure) * gain);
++	bpsAeSend(bpsAeCorrected());
+ 	if (bpsLineTime_ > 0) {
+ 		bpsLastExposureTime_ = exposure * bpsLineTime_;
+ 		bpsLastGain_ = gain;
+-- 
+2.43.0
+

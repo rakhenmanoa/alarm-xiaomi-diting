@@ -1,0 +1,137 @@
+From af4d7e360645887df6cdc4de2476a0d14fb842e1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 13:29:51 +0300
+Subject: [PATCH] HDR for the cameras of the software ISP (diting)
+
+---
+ src/plasmacamera/fusion.cpp | 13 ++++++++-----
+ src/plasmacamera/fusion.h   |  1 +
+ src/plasmacamera/worker.cpp | 22 +++++++++++++---------
+ 3 files changed, 22 insertions(+), 14 deletions(-)
+
+diff --git a/src/plasmacamera/fusion.cpp b/src/plasmacamera/fusion.cpp
+index c8d562d..273aef7 100644
+--- a/src/plasmacamera/fusion.cpp
++++ b/src/plasmacamera/fusion.cpp
+@@ -414,23 +414,26 @@ float curve(float x, float k, float white)
+  * Curve of the images of the ISP (tools/camera/bps-gamma.py: sRGB and an S
+  * curve of 25 %), carried on above white with the same slope.
+  */
+-float encode(float linear)
++float encode(float linear, bool plain)
+ {
++    if (plain) {
++        return std::pow(linear, 1 / 2.2f);
++    }
+     const float y = linear <= 0.0031308f ? 12.92f * linear : 1.055f * std::pow(linear, 1 / 2.4f) - 0.055f;
+     return y <= 1 ? 0.75f * y + 0.25f * y * y * (3 - 2 * y) : 1 + 0.75f * (y - 1);
+ }
+ 
+ /* Level of a dark image -> level the normal ones would have, 1 = white */
+-std::array<float, 256> darkTable(float stops)
++std::array<float, 256> darkTable(float stops, bool plain)
+ {
+     std::array<float, 256> table;
+     const float scale = std::pow(2.0f, stops);
+     float linear = 0;
+     for (int v = 0; v < 256; v++) {
+-        while (linear < 1 && encode(linear) * 255 < v) {
++        while (linear < 1 && encode(linear, plain) * 255 < v) {
+             linear += 1.0f / 8192;
+         }
+-        table[v] = encode(linear * scale);
++        table[v] = encode(linear * scale, plain);
+     }
+     return table;
+ }
+@@ -692,7 +695,7 @@ Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, co
+     });
+ 
+     if (normal < frames.size()) {
+-        const std::array<float, 256> table = darkTable(options.darkStops);
++        const std::array<float, 256> table = darkTable(options.darkStops, options.plainGamma);
+         std::vector<uint16_t> darkY(ref.y.size()), darkUV(ref.uv.size());
+         Frame first;
+         int used = 0;
+diff --git a/src/plasmacamera/fusion.h b/src/plasmacamera/fusion.h
+index ae124a6..169b165 100644
+--- a/src/plasmacamera/fusion.h
++++ b/src/plasmacamera/fusion.h
+@@ -33,6 +33,7 @@ struct Options {
+      * in the others (HDR).
+      */
+     int darkFrames = 0;
++    bool plainGamma = false; // power 2.2, or the curve of the hardware ISP
+     float darkStops = 3;
+ };
+ 
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 67325a4..e4a3b54 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -690,20 +690,24 @@ bool Worker::collectBurst()
+         const int width = m_direct ? m_stillSize.width() : m_size.width(), height = m_direct ? m_stillSize.height() : m_size.height();
+         const size_t stride = m_direct ? m_stillStride : nv12 ? m_converter.stride() : buffer->metadata().planes()[0].bytesused / height;
+ 
++        // On the green for the RGB formats, close enough
++        const float mean = nv12 ? Fusion::meanLuma(data, stride, width, height, 32)
++                                : Fusion::meanLuma(data + 1, stride, (width - 1) * 4, height, 32);
++        const auto copy = [&]() {
++            return nv12 ? Fusion::fromNV12(data, stride, image->data(1).data(), stride, width, height)
++                        : Fusion::fromRGB32(data, stride, width, height, 0, 2);
++        };
++
+         m_stillFrame++;
+         if (m_dark) {
+             // Dark images, once the exposure has changed and is stable
+-            const float mean = Fusion::meanLuma(data, stride, width, height, 32);
+             if (m_darkFrames || (mean < 0.85f * m_burstMean && m_darkMean >= 0 && std::abs(mean - m_darkMean) <= 0.5f + 0.03f * mean)) {
+-                m_burstFrames.push_back(Fusion::fromNV12(data, stride, image->data(1).data(), stride, width, height));
++                m_burstFrames.push_back(copy());
+                 m_darkFrames++;
+             }
+             m_darkMean = mean;
+             m_darkWait++;
+         } else if (!m_burstLength) {
+-            // On the green for the RGB formats, close enough
+-            const float mean = nv12 ? Fusion::meanLuma(data, stride, width, height, 32)
+-                                    : Fusion::meanLuma(data + 1, stride, (width - 1) * 4, height, 32);
+             const bool stable = m_burstMean >= 0 && std::abs(mean - m_burstMean) <= 0.5f + 0.02f * mean;
+             // The second stream has the settled exposure of the viewfinder
+             if (m_direct || ((m_stillFrame > kStillFrames + 1 && stable) || m_stillFrame >= kSettleFrames) && (!m_focusing || m_captureTime.elapsed() >= kFocusWaitMs)) {
+@@ -712,8 +716,8 @@ bool Worker::collectBurst()
+             m_burstMean = mean;
+         }
+         if (m_burstLength && !m_dark) {
+-            m_burstFrames.push_back(nv12 ? Fusion::fromNV12(data, stride, image->data(1).data(), stride, width, height)
+-                                         : Fusion::fromRGB32(data, stride, width, height, 0, 2));
++            m_burstFrames.push_back(copy());
++            m_burstMean = mean;
+         }
+     }
+ 
+@@ -723,12 +727,11 @@ bool Worker::collectBurst()
+     }
+ 
+     bool complete = m_burstLength && static_cast<int>(m_burstFrames.size()) >= m_burstLength;
+-    if (complete && !m_dark && nv12 && m_camera->controls().count(&libcamera::controls::AeEnable)
++    if (complete && !m_dark && m_camera->controls().count(&libcamera::controls::AeEnable)
+         && m_camera->controls().count(&libcamera::controls::ExposureValue)) {
+         const Fusion::Frame &f = m_burstFrames.back();
+         if (Fusion::clippedShare(f.y.data(), f.width, f.width, f.height, 16) > kClipped) {
+             m_dark = true;
+-            m_burstMean = Fusion::meanLuma(f.y.data(), f.width, f.width, f.height, 32);
+         }
+     }
+     if (m_dark) {
+@@ -764,6 +767,7 @@ void Worker::fuseBurst()
+     Fusion::Options options;
+     options.darkFrames = m_darkFrames;
+     options.darkStops = kDarkStops;
++    options.plainGamma = getNativeFormats().contains(m_format); // software ISP
+     qInfo() << "Burst captured in" << m_captureTime.elapsed() << "ms, lamp" << m_lamp;
+     m_fusionPool.start([this, options, frames = std::move(m_burstFrames)]() {
+         setSmallCores(true); // a new thread has the affinity of its parent
+-- 
+2.43.0
+

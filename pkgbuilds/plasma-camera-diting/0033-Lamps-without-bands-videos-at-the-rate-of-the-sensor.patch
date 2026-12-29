@@ -1,0 +1,83 @@
+From 8faabe3ac4f2ff171d219d6ed300f6e832af2a22 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 21:57:23 +0300
+Subject: [PATCH] Lamps without bands, videos at the rate of the sensor
+ (diting)
+
+Exposures that are multiples of the period of the lamps, 50 Hz by default. The
+videos of the hardware ISP hold their rate too: longer exposures in the dark at
+30 images per second.
+---
+ src/camerasettings.kcfg            |  3 +++
+ src/contents/ui/SettingsDialog.qml |  7 +++++++
+ src/plasmacamera/worker.cpp        | 15 +++++++++++----
+ 3 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/src/camerasettings.kcfg b/src/camerasettings.kcfg
+index a84a430..4d95430 100644
+--- a/src/camerasettings.kcfg
++++ b/src/camerasettings.kcfg
+@@ -40,6 +40,9 @@
+         <entry key="highResolution" type="bool">
+             <default>false</default> <!-- photos of the largest size of the sensor -->
+         </entry>
++        <entry key="lampFrequency" type="int">
++            <default>50</default> <!-- mains, Hz: exposures without bands under the lamps; 0: any -->
++        </entry>
+         <entry key="portraitBlur" type="int">
+             <default>50</default> <!-- portraits: blur of the background, 0 to 100 -->
+             <min>0</min>
+diff --git a/src/contents/ui/SettingsDialog.qml b/src/contents/ui/SettingsDialog.qml
+index 4410f63..851320c 100644
+--- a/src/contents/ui/SettingsDialog.qml
++++ b/src/contents/ui/SettingsDialog.qml
+@@ -29,6 +29,13 @@ Kirigami.MenuDialog {
+             }
+         },
+ 
++        Kirigami.Action {
++            text: CameraSettings.lampFrequency > 0 ? i18n("Flicker of the lamps: %1 Hz", CameraSettings.lampFrequency) : i18n("Flicker of the lamps: ignored")
++            icon.name: "lighttable"
++
++            onTriggered: CameraSettings.lampFrequency = CameraSettings.lampFrequency === 50 ? 60 : CameraSettings.lampFrequency === 60 ? 0 : 50
++        },
++
+         Kirigami.Action {
+             text: CameraSettings.exactViewfinder ? i18n("Viewfinder: exact framing, 30 fps") : i18n("Viewfinder: smooth, 60 fps")
+             icon.name: "view-preview-symbolic"
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index ee15dd8..49fd329 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -475,10 +475,14 @@ void Worker::setControls(libcamera::Request *request)
+         request->controls().set(libcamera::controls::ExposureTime, std::min(m_settings.getExposureTime(), 1000000 / std::max<int>(m_videoRate, 1)));
+     }
+ 
+-    // Videos of the software ISP: a steady rate, also in the dark
+-    // and those in slow motion
+-    if (m_videoHeight && !m_stillConfig && m_camera->controls().count(&libcamera::controls::FrameDurationLimits)
+-        && (slowMotion() || getNativeFormats().contains(m_format))) {
++    // Lamps on the mains light up twice per period
++    if (const int mains = CameraSettings::self()->lampFrequency(); mains > 0 && m_camera->controls().count(&libcamera::controls::AeFlickerPeriod)) {
++        request->controls().set(libcamera::controls::AeFlickerMode, libcamera::controls::FlickerManual);
++        request->controls().set(libcamera::controls::AeFlickerPeriod, 500000 / mains);
++    }
++
++    // Videos: a steady rate, also in the dark
++    if (m_videoHeight && !m_stillConfig && m_camera->controls().count(&libcamera::controls::FrameDurationLimits)) {
+         const int64_t frame = 1000000 / std::max<int>(m_videoRate, 1);
+         const std::array<int64_t, 2> limits{frame, frame};
+         request->controls().set(libcamera::controls::FrameDurationLimits, limits);
+@@ -884,6 +888,9 @@ void Worker::planNight()
+     m_nightGain = std::max(m_viewExposure * m_viewGain * light / time, 1.0f);
+     m_nightStops = std::log2(light);
+     m_nightTime = static_cast<int>(time * 1000);
++    if (const int mains = CameraSettings::self()->lampFrequency(); mains > 0 && m_nightTime > 500000 / mains) {
++        m_nightTime -= m_nightTime % (500000 / mains);
++    }
+     m_nightLength = std::clamp(static_cast<int>(std::lround(kNightTotal * gainShare() / time)), 4, 15);
+     qInfo() << "Night:" << m_nightLength << "images of" << time << "ms at gain" << m_nightGain << "instead of" << m_viewExposure << "ms at gain" << m_viewGain << ", moves by"
+             << speed * 1000 << "pixels a second";
+-- 
+2.43.0
+

@@ -561,6 +561,26 @@ La boucle d'exposition de libcamera supposait un noir à 48 : patch 0034, noir �
 moins 62 au lieu de s'arrêter dès que 2 % de l'image est blanche. Patch 0033 : `AeEnable` et `ExposureValue`
 (exposition figée puis corrigée, pour les images sombres du HDR ; sert aussi au réglage d'exposition de plasma-camera).
 
+### Zoom 2× et mise au point (27 déc. 2026)
+
+- **Zoom dans le capteur** : le `mode10` du module lit la moitié centrale (4096, 3072, 8192 × 6144) en 2 × 2, soit
+  4096 × 3072 à 30 i/s. Même taille que le 12 Mpx, donc choisi par le recadrage (patch noyau 0944). libcamera (0035)
+  l'annonce par `ScalerCrop` (limite basse) si `/lib/firmware/bps-params-s5khp1-4096x3072-zoom.bin` existe, et
+  l'application le demande par `CameraConfiguration::sensorConfig`. L'ombrage est celui du centre, le reste du bloc
+  ne change pas :
+
+```sh
+sudo cat /sys/bus/i2c/devices/*-0051/eeprom > hp1-eeprom.bin
+tools/camera/bps-lsc.py hp1-eeprom.bin 4096x3072 --champ 4096,3072,8192,6144 --table zoom.bin
+tools/camera/bps-bloc.py /lib/firmware/bps-params-4096x3072.bin zoom-bloc.bin --lsc zoom.bin
+sudo install -m644 zoom-bloc.bin /lib/firmware/bps-params-s5khp1-4096x3072-zoom.bin
+```
+
+  À mise au point égale, plus de détail qu'un recadrage du 12 Mpx (trame d'un tissu, petites inscriptions).
+- **Mise au point avec le BPS** : `AfMode`, `LensPosition` (0 à 100), `AfMetering` et `AfWindows` (1/10000 de l'image),
+  comme avec l'ISP logiciel : point tactile et réglette de plasma-camera. Vérifié : objectif à 138 en visant le fond, 373
+  en visant un objet proche. Un réglage absent d'une requête garde sa valeur.
+
 ### Matrice de couleurs selon l'éclairage (28 nov. 2026)
 
 `tools/camera/bps-ccm-table.py TUNED.bin bps-ccm.bin` précalcule les matrices CC 1.3 du fichier
@@ -591,7 +611,9 @@ Plus de réveil ni de variable à la main :
 - essayé sur la 7.4 le 23 déc. 2026 (nœud activé à la main) : 5 images brutes, `HFI ready`, BPS sur
   `/dev/video18`. Restent trois `i2c-qcom-cci … timeout` après la capture, cause inconnue.
 
-### OIS de la caméra principale : autonome (28 nov. 2026)
+### OIS de la caméra principale : recherche sur le bus caméra (28 nov. 2026)
+
+**Conclusion corrigée le 28 déc. 2026 : l'OIS est piloté par le processeur de capteurs, voir la fin du document.**
 
 Recherche complète, sans rien trouver à piloter :
 - module CamX `diting_semco_s5khp1_wide` : section OIS (`diting_ois`) entièrement vide,
@@ -646,7 +668,84 @@ Patch libcamera 0028 : échantillons ≥ 245 comptés ; plus d'éclaircissement 
 de la part permise, pas de 0,9 (0,8 au-delà du double) tant que plus de 4 % de l'image est
 presque blanche et que la moyenne reste au-dessus de 80 (`LIBCAMERA_QCOM_BPS_AE_CLIP`, en %).
 
-### Pixels de phase (PDAF) : où on en est (28 nov. 2026)
+### Autofocus à détection de phase (27 déc. 2026)
+
+L'aperçu 1920 × 1080 vient maintenant du mode 4096 × 2304 à 60 i/s, réduit par l'IPE, et libcamera
+(0041) capture à côté les images de phase (canal virtuel 1, 1360 × 1152). Il faut les patchs noyau
+0951 et 0952, et dans `/lib/firmware` : `bps-params-4096x2304.bin`, `bps-abf-4096x2304.bin` et
+`ipe-params-4096x2304-1920x1080.bin`. Sans eux, ou avec `LIBCAMERA_QCOM_PDAF=0`, rien ne change :
+mode 1080p et autofocus à contraste.
+
+- **Mesure** : dans la fenêtre de mise au point, sommes de 8 lignes, quatre colonnes moins les quatre
+  précédentes, somme des écarts absolus pour ±12 pixels, par zones, puis médiane pondérée. Le filtre
+  sur quatre colonnes compte : avec une différence simple, le décalage des images sombres est attiré
+  vers ±2 pixels. Noir des images de phase à 16 dans ce mode.
+- **Étalonnage** (balayage de 0 à 800 par pas de 40, 9 zones de l'image), zéro à −0,02 pixel, valable
+  jusqu'à 400 à 600 pas de la position nette :
+
+  | Mode | Images de phase | Pas par pixel | Noir | Lignes |
+  |---|---|---|---|---|
+  | 4096 × 2304, 60 i/s | 1360 × 1152 | 155 | 16 | doublées |
+  | 4096 × 3072, 30 i/s | 1360 × 1528 | 165 | 64 | doublées |
+  | zoom 2×, 30 i/s | 1360 × 768 | 78 | 64 | uniques |
+  | 7680 × 4320, 30 i/s | 2560 × 1080 | 78 | 64 | uniques |
+
+- **Recherche** : un mouvement vers la cible, contrôle, 50 à 70 ms après une touche (200 à 700 ms avec
+  le contraste). Mise au point tenue : 20 mesures par seconde, sans bouger l'objectif.
+- **Image bruitée** (plus de 0,42 de résidu) : la phase ne fait que l'approche, le contraste finit à
+  130 pas autour au plus. En pièce sombre, 220 à 350 ms, mais l'objectif reste près du sujet (le
+  contraste seul finissait parfois à 1023). Sans phase exploitable : contraste seul, comme avant.
+- **Phase perdue une fois net** : pas de recherche si l'image n'a pas changé (netteté, niveau et
+  miniature gardés comme référence tant que la phase est bonne).
+- **Cadence** : 60,0 i/s sans image perdue une fois le BPS et l'IPE parallèles (0952). Mise en route
+  de l'appli : environ 0,1 s de plus. Processeur : 27 % d'un cœur contre 15 %.
+- **Reste** : sujets faits de lignes horizontales seules (le contraste s'en charge).
+
+### Poses longues de nuit (28 déc. 2026)
+
+libcamera 0043 accepte `ExposureTime` et `AnalogueGain` avec `AeEnable` à faux (jusqu'à la longueur
+d'image maximale du capteur, 0,42 s sur le S5KHP1) et les donne dans les métadonnées de chaque image.
+`plasma-camera-diting` 0022 s'en sert :
+
+- **Quand** : gain du capteur au-delà de 35 % de son maximum, lampe éteinte.
+- **Pose** : le mouvement est mesuré dans l'aperçu (une translation par moindres carrés sur des cases
+  de 8 × 8 pixels, toutes les 0,2 s, médiane des 4 dernières) ; la pose permet 2,5 pixels de bougé au
+  plus, 0,4 s au plus. Si elle ne dépasse pas 1,7 fois celle de l'aperçu, photo normale.
+- **Durée** : 3 s de lumière dans le noir, moins quand il y en a plus ; 4 à 15 images. Image éclaircie
+  jusqu'à une moyenne de 80, pas plus.
+- **Résultat**, même scène, téléphone posé : bruit divisé par 2,2 à 3,1 sur la caméra principale
+  (8 × 400 ms à gain 10,6 au lieu de 15 × 16,5 ms à gain 64), par 2,3 à 2,9 sur l'ultra grand-angle.
+- `PLASMA_CAMERA_NIGHT=0` coupe la fonction. Capteur frontal et macro (ISP logiciel) : pas concernés.
+- Pas encore essayé : téléphone tenu à la main, sujets en mouvement.
+
+**Fautes mémoire à l'arrêt brutal** : tuer l'appli de force (1 fois sur 6 à l'essai) laisse le VFE finir
+une image de phase dans une mémoire rendue ; le SMMU la bloque, sans conséquence. À corriger dans 0951
+en attendant aussi la dernière image du dernier flux.
+
+### Reflets roses (27 déc. 2026)
+
+Petits reflets de la lampe roses sur les photos (rouge et bleu à 255, vert vers 220). Le capteur n'y
+est pour rien : saturé, il donne 1023 sur les quatre positions, en 12 Mpx comme au zoom 2×. Sur une mire
+de points flous (`reflets` de 0,5 à 5 pixels, jusqu'à 40 fois la saturation), une grande zone saturée
+sort blanche du BPS, mais le bord des petits reflets prend un liseré rose de 20 à 40 niveaux, que
+l'éclaircissement des ombres de la fusion porte à 50. `plasma-camera-diting` 0020 ramène au gris les
+teintes roses à 8 pixels au plus d'un pixel blanc ou d'un point saturé isolé (sombre des quatre
+côtés) ; un objet rose, même pâle et très éclairé, ne change pas.
+
+L'aperçu et le 50 Mpx (0021) suivent la même règle dans la conversion NV12 vers RVB : 0,4 ms de plus par
+image en 1080p, 2,8 ms si un tiers de l'image est blanc.
+
+**Réglette d'exposition (libcamera 0042)** : en pièce sombre la boucle, déjà au maximum du capteur,
+rattrapait toute correction négative, et une positive n'avait plus de marge. La correction part
+maintenant de ce que le capteur peut donner ; une correction positive allonge la pose jusqu'à 1/15 s
+(moyenne de l'image de 28 à 85 en 1×, de 40 à 98 au zoom, contre 47 figé). L'aperçu ralentit d'autant.
+
+**Récupération de canal, à ne pas réessayer telle quelle** : le constructeur la règle avec les poids
+16, 16, 16 (`0x388c`), le seuil 262143 divisé par la marge (`0x3890`, bits 13-31), l'étendue 12 et une
+marge de 1,5 (gains divisés d'autant). Avec le découpage actuel, le BPS se bloque (délai dépassé) et il
+faut redémarrer : le découpage est sans doute à recalculer avec elle.
+
+### Pixels de phase : relevés du 28 novembre 2026
 
 - 12 Mpx (`mode2`) : le capteur envoie la phase sur le canal virtuel 1 (DT 0x2b), 1360 × 1528
   RAW10, pas de ligne 1712 octets ; chaque ligne est doublée (764 lignes utiles), colonnes paires
@@ -778,3 +877,270 @@ et ≈ 24 i/s avant, 57 % et ≈ 28 i/s démarrage compris avec l'IPE. HP1 : ape
 (1920 × 1080 à 60 i/s, BPS seul), 1600 × 1200 possible depuis le mode 12 Mpx à 30 i/s.
 Largeurs à choisir multiples de 64 : plasma-camera ne sait pas importer les autres. Pas encore
 jugé sur une scène éclairée (objectif masqué pendant les essais), ni dans plasma-camera.
+
+## IPE : netteté et débruitage (27 déc. 2026)
+
+`tools/camera/camx-ipe.py` exécute dans unicorn le calcul de CamX (`IPEASF341CalculateSetting`,
+`IPEHNR101CalculateSetting`, puis `CreateCmdList`) avec la région du fichier de réglage du capteur,
+et relève les registres et les tables. Déclencheurs : compression dynamique, zoom, HDR, gain.
+
+| Module | Registres | Tables (DMI) | Programme | Tableau | `IpeIQSettings` |
+|---|---|---|---|---|---|
+| HNR 1.0.1 | `0x10268` (48) | `0x10208`, 1 à 6 | 22 | avant LTM (`+0x100`) | 3360 |
+| ASF 3.4.1 | `0x11c68` à `0x11d98` | `0x11c08`, 1 à 6, 9 à 11 | 20 | après LTM (`+0x198`) | 3312 |
+
+Les champs `cdmProgramArrayPreLtmAddr`… sont des décalages depuis `cdmProgramArrayBase`. Dans chaque
+tableau, d'abord les registres (programme 72, commandes REG_CONT), puis les tables.
+
+Constaté sur le téléphone (12 Mpx, 14 à 16 ms par image) :
+
+- le découpage doit être recalculé avec les modules actifs (`ipe-striping.py --reglage`) : sinon
+  l'image est décalée de quelques pixels ;
+- les bornes de sortie (`displayClampParameters`) sont sur 8 bits : 255. Avec 1023, l'arrondi de
+  1022 donne 256, donc un filet noir autour des blancs ;
+- la netteté de Xiaomi raidit les contours de 65 % mais double presque le bruit des zones unies ;
+- le HNR de Xiaomi est presque neutre dans ces modes (le bruit est déjà traité avant). Poussé, il
+  divise le bruit par 2 à 3 mais efface les détails : non retenu.
+
+**Dans Plasma Camera** (patch 0015) : l'IPE accentue l'image issue de la fusion ; seule la
+différence qu'elle apporte est ajoutée, et seulement sur les contours de plusieurs pixels (patch
+0019) : sinon le bruit des ombres, creusé puis éclairci, donne des points noirs. Contours +27 %, 536
+points noirs par Mpx contre 848 avec l'ancienne accentuation. 30 ms. Sans fichier de réglage
+ou sans IPE (frontal, macro) : accentuation du processeur, comme avant.
+
+Les fichiers se fabriquent sur le téléphone, avec `camera.qcom.so`, `libipebpsstriping.so` et les
+réglages des capteurs dans `~/device-data` (jamais dans le dépôt, ni les fichiers produits) :
+
+```
+cd tools/camera; D=~/device-data
+python3 camx-ipe.py tout $D/camera.qcom.so $D/com.qti.tuned.diting_semco_s5khp1_wide.bin --instance 228 --gain 8 -o /tmp/r.bin
+python3 ipe-striping.py $D/libipebpsstriping.so 4096 3072 --reglage /tmp/r.bin --params /tmp
+python3 camx-ipe.py tout $D/camera.qcom.so $D/com.qti.tuned.diting_sunny_s5k4h7_ultra.bin --instance 468 --gain 8 --taille 3264x2448 -o /tmp/r.bin
+python3 ipe-striping.py $D/libipebpsstriping.so 3264 2448 --reglage /tmp/r.bin --params /tmp
+sudo cp /tmp/ipe-params-4096x3072-4096x3072.bin /tmp/ipe-params-3264x2448-3264x2448.bin /lib/firmware/
+```
+
+## Photo 50 Mpx et zoom continu (27 déc. 2026)
+
+- **50 Mpx** : mode 8192 × 6144 du HP1 (22 i/s). 20 bandes pour le BPS (24 Ko : patch noyau 0949), 29 pour
+  l'IPE ; IPE 36 ms par image. libcamera n'annonce la taille que si `bps-params-8192x6144.bin` existe
+  (patch 0040). Plasma Camera (0017) : bouton 12M / 50M, 5 images fusionnées au plus, 5 s en tout, JPEG
+  de 20 Mo en qualité 95 ; il faut 2,6 Go de mémoire disponible.
+- **Zoom** (0016) : 1× à 10×, mode 2× du capteur à partir de 2×, recadrage après la fusion pour le reste.
+- **HDR** (0018) : les images sombres suivent le mouvement de la caméra, interpolé entre les blocs ; un
+  rideau qui bouge donnait des bords carrés.
+- **Démarrage** : le bus I2C des caméras a parfois un délai ; s'il tombe sur l'identification du HP1, plus
+  aucune caméra. `camera-icp.service` relance la détection, et le pilote relit l'identifiant (0950).
+
+Fabrication des fichiers, dans `tools/camera`, avec `D=~/device-data` et `F=/lib/firmware/bps-params-4096x3072.bin` :
+
+```sh
+L=$(./bps-lsc.py hp1-eeprom.bin 8192x6144 --iq); R=$(./bps-lsc.py hp1-eeprom.bin 8192x6144 --table lsc8.bin)
+IQ=$(./bps-bloc.py $F | sed -n 's/.*BpsIQSettings : //p')
+./bps-striping.py $D/libipebpsstriping.so 8192 6144 --iq $IQ,$L --in-format 2 --bayer 3 -o sl8.bin
+./bps-bloc.py $F bps-params-8192x6144.bin --taille 8192x6144 --sl sl8.bin --lsc lsc8.bin --iq $L --regs $R
+./camx-abf.py $D/camera.qcom.so $D/com.qti.tuned.diting_semco_s5khp1_wide.bin --taille 8192x6144 --gains bps-abf-8192x6144.bin
+./camx-ipe.py tout $D/camera.qcom.so $D/com.qti.tuned.diting_semco_s5khp1_wide.bin --instance 228 --gain 8 --taille 8192x6144 -o r.bin
+./ipe-striping.py $D/libipebpsstriping.so 8192 6144 --reglage r.bin --params .
+sudo cp bps-params-8192x6144.bin bps-abf-8192x6144.bin ipe-params-8192x6144-8192x6144.bin /lib/firmware/
+```
+
+## Stabilisation du viseur zoomé (28 décembre 2026)
+
+Patch `0023` de plasma-camera (`gyroscope.cpp`, `stabilizer.cpp`). `PLASMA_CAMERA_EIS=0` désactive,
+`=log` écrit les angles.
+
+- **Gyroscope** : LSM6DSO du SLPI, lu directement par QRTR (service 400, noeud 9, protobufs de libssc),
+  type `gyro`, fréquences 26 à 416 Hz. À 416 Hz : 424 mesures/s mesurées, intervalle constant de
+  2,356 ms, reçues 4,5 ms après leur heure. L'horodatage est le compteur système à 19,2 MHz
+  (`cntvct_el0`), donc la même horloge que les images. Axes = ceux du téléphone.
+- **Mesure en main** (900 images 1280 x 720, HP1, comparées au gyroscope) : le mouvement de l'image
+  suit la rotation avec une cohérence de 0,99 entre 0,7 et 11 Hz, sans déphasage : sous Linux,
+  la stabilisation optique du HP1 ne compense rien (l'hypothèse d'un OIS autonome, plus haut, est fausse). Focale 0,73 fois la largeur de l'image, lecture du capteur
+  d'environ 15 ms en 4096 x 2304. Celles des autres modes sont calculées, pas mesurées.
+- **Filtre** : la vue suit la vitesse lissée du téléphone, avec un rappel lent, dans la limite de 35 % de
+  la partie affichée. Rejoué sur cet enregistrement, le tremblement (au-dessus de 2 Hz) est divisé par
+  6,3 au zoom numérique 1,5, 6,2 à 3 et 3,9 à 5 ; l'erreur de mesure limite le gain à 7,8.
+- **Limites** : rien sans marge (1x, et 2x exactement où le capteur lit juste la partie affichée) ;
+  caméra principale seulement ; les photos restent centrées.
+
+## OIS par le processeur de capteurs (28 décembre 2026)
+
+**Fonctionne.** L'OIS de la caméra principale est piloté par le SLPI (capteur virtuel `ois_manager`, vendeur
+« Xiaomi »), qui attend qu'un client le démarre : d'où l'absence de noeud OIS dans le dtbo, la section
+`diting_ois` vide et le silence du bus CCI. Format lu dans `camera.qcom.so` et `libsnsapi.so`.
+
+- Même transport que le gyroscope (QRTR, service 400). Démarrage : message 525, `sns_set_ois_mode`, sept
+  int32 : 1 xgain, 2 ygain, 3 xdelay, 4 ydelay, 5 xoffset, 6 yoffset, 7 mode. Arrêt : message 10.
+  Message 526, `sns_ois_config` (non essayé) : 1 mode, 2 position (x << 16 | y), 3 drift.
+- Modes essayés : 0 stabilise, 1 et 5 gardent l'objectif au centre, 2 à 4 variantes (4 revient plus vite).
+- Gains et retards : EEPROM du module, octets de poids fort d'abord, gain sur 16 bits puis retard sur 8 :
+  X en 0x1a46, Y en 0x1a66. Décalage en rad/s x 1e6, ajouté à x et retranché de y dans la mesure rendue.
+- Mesures : message 1024, 1000 par seconde, six flottants : rotation x et y (degrés/s), position demandée
+  x et y, position de l'objectif x et y (centre 2128, 1984).
+- **Mesure en main** (HP1, 1280 x 720, 6 s sans puis 9 s avec) : mouvement de l'image 0,34 px par image sans,
+  0,075 avec ; image / gyroscope de 1,0 à 1,2 sans, 0,03 à 0,12 entre 1 et 6 Hz avec (0,33 au pire, x, 6 à 12 Hz).
+- `plasma-camera-diting` 0024 le démarre avec la caméra principale (aperçu et photos) et apprend le décalage
+  quand le téléphone est posé. `PLASMA_CAMERA_OIS=0` le coupe ; le viseur zoomé est alors stabilisé par
+  l'image (0023), les deux ne s'ajoutent pas.
+
+## Couleurs fausses des détails fins, exposition des autres caméras (28 décembre 2026)
+
+- **Rose, violet et bleu sur les feuilles, brindilles et petits cailloux** : ce n'est pas seulement le bord des
+  reflets blancs (0020, 0021). Quand un détail est aussi fin que la mosaïque du capteur, le dématriçage lui donne du
+  rouge et du bleu sans son vert, à tous les niveaux de lumière. `plasma-camera-diting` 0025 (`fringes.cpp`) :
+  ouverture morphologique du rose (min de Cb et Cr) et du bleu ; ce qui est plus étroit que 7 pixels de chroma
+  (9 en 50 Mpx, 5 dans l'aperçu) et à côté d'un contraste de luminance perd l'excès. Rien pour les
+  surfaces plus larges ou unies. Coût : 2,6 ms par image d'aperçu 1080p. Limite : un vrai petit point rose ou bleu pâlit.
+- **Réglette d'exposition, frontale et macro** (libcamera 0044) : la boucle cherchait l'exposition avec la
+  correction ; capteur déjà au maximum (pièce sombre), elle l'annulait. Elle garde maintenant l'exposition sans
+  correction, l'ajoute ensuite, et donne en numérique (jusqu'à 4x) ce que le capteur ne peut plus.
+- **Interface** : la fusion passe derrière elle (nice 10) ; le journal signale « Interface: no answer for … ms ».
+
+## Vidéo 4K (28 déc. 2026)
+
+`ipe-striping.py libipebpsstriping.so 4096 2304 --sortie 3840x2160 --params DOSSIER`, puis copier
+`ipe-params-4096x2304-3840x2160.bin` dans `/lib/firmware` : la caméra principale propose le 3840 × 2160 à
+60 i/s (`cam`, 90 images), comme le 1920 × 1080. Même chose pour 2560 × 1440. Plasma Camera (0026)
+prend ce flux en mode vidéo, réduit de moitié pour l'aperçu, et donne le NV12 à l'encodeur du SoC
+sans passer par FFmpeg, dont l'enveloppe V4L2 échoue avec ce pilote. L'encodeur seul : 4K à 132 i/s
+en H.264 et 163 en HEVC.
+
+**8K** (même jour) : `mode9` du HP1, centre de 15360 × 8640 en 2 × 2. Mêmes commandes que pour le 50 Mpx, avec
+`7680x4320 --champ 512,1824,15360,8640` pour `bps-lsc.py` ; seuls `bps-params-7680x4320.bin` et
+`bps-abf-7680x4320.bin` sont nécessaires (pas d'IPE). Le BPS prend 29 ms par image à 480 MHz et ne tient
+plus quand la mémoire est chargée : 600 MHz et tension nominale au-delà de 30 Mpx (noyau 0955). L'encodeur
+tient 43 i/s en HEVC.
+
+**Autres caméras en 16:9** (même jour, `plasma-camera-diting` 0028, libcamera 0046). La frontale filmait en 4:3
+et à 20 i/s dans le noir : l'ISP logiciel n'y était pour rien (9 à 12 ms par image), la boucle d'exposition
+allongeait la pose à 50 ms. `FrameDurationLimits` borne maintenant la durée d'image de l'ISP logiciel ; ce que la
+pose perd est rendu par le gain numérique, dans la limite de 4. La frontale prend son mode 2592 × 1458, toute la
+largeur du capteur ; la macro n'a pas de mode 16:9, l'ISP y découpe 1536 × 864.
+
+L'encodeur du SoC refuse les images dont la largeur n'est pas un multiple de 128 (`session error 0x1000005` à
+1600, 1632 et 3264 de large, bon à 3200 et 3328) ; la hauteur est libre. L'ultra grand-angle (3264 × 1836) est donc
+enregistré sur ses 3200 × 1800 pixels du centre.
+
+## Photos HEIF (28 déc. 2026)
+
+`plasma-camera-diting` 0029, réglage « Photo format ». L'encodeur du SoC fait du HEVC 8 bits à qualité constante
+(`FRAME_RC_ENABLE` à 0, QP 14, 18 pour le 50 Mpx), pleine plage BT.601 comme le JPEG ; l'application écrit le
+conteneur et l'EXIF (`heifwriter.cpp`). Sur cinq photos prises en JPEG 100, à QP 14 : 1,0 à 4,4 Mo au lieu de 6,8 à
+15,2, PSNR 39 à 44 dB, entre un JPEG 90 et un JPEG 95 pour un peu moins que le poids du premier.
+
+- **Tuiles** d'environ 1024 × 1536 : libheif les décode en parallèle. 12 Mpx d'un seul bloc : 1,2 s à l'ouverture ;
+  en 4 × 2 : 0,45 s, même poids, pas d'écart mesurable aux jointures. Cela règle aussi les largeurs qui ne sont pas des
+  multiples de 128.
+- **GOP** : même à 1, le micrologiciel met une image prédite après chaque image clé. Chaque tuile est envoyée
+  deux fois, la seconde est jetée.
+- Les réglages de qualité doivent précéder le recadrage (`S_SELECTION`) : le pilote y calcule la taille des tampons codés.
+- L'encodeur ne marque pas ses images clés (`V4L2_BUF_FLAG_KEYFRAME` absent) : il faut lire le type des unités.
+
+## Ralentis (28 déc. 2026)
+
+1080p à 120 et 240 i/s avec la caméra principale (`plasma-camera-diting` 0030, libcamera 0047, noyau 0956 et 0957).
+
+- **Mode du capteur** : `CameraConfiguration::sensorConfig` avec une sortie de 1920 × 1080 choisit `mode6`, au lieu du
+  4096 × 2304 réduit par l'IPE. `mode7` (240 i/s) n'en diffère que par la trame, 1302 lignes au lieu de 2606 : le
+  pilote laisse VBLANK descendre jusque-là, et `FrameDurationLimits` fixe la cadence.
+- **BPS** : 3,7 ms par image à 480 MHz (265 i/s au mieux), pour 4,2 ms disponibles : 8 % des images perdues. À 600 MHz et
+  avec 12 tampons au lieu de 4 (50 ms d'avance au lieu de 17), aucune : 5 052 images en 21 s, écart maximal 4,7 ms.
+- **Boucles d'exposition et de mise au point** : elles comptent en images. Une image sur 2 ou sur 4 leur suffit ; sinon
+  l'objectif n'a que 20 ms pour se poser et la recherche ne trouve rien.
+- **Lumière** : la pose ne dépasse pas 8,3 ms à 120 i/s et 4,2 ms à 240, les vidéos sont donc sombres en intérieur, et une
+  lampe sur secteur peut y papilloter.
+- **Fichier** : images étirées à 30 i/s, 1,5 fois le débit d'une vidéo HD. L'encodeur compte son débit d'après les
+  dates des images, pas d'après la cadence annoncée. `mode8` (720p, 480 i/s) reste à essayer.
+
+## Mode Pro et fichiers bruts (28 déc. 2026)
+
+`plasma-camera-diting` 0031, libcamera 0048.
+
+- **Pose et gain** : `ExposureTime` ou `AnalogueGain` sans couper `AeEnable` ; la boucle cherche celui qui manque, et
+  s'arrête si les deux sont donnés (la mise au point continue). Même chose dans l'ISP logiciel. En vidéo, la pose est
+  limitée à la durée d'une image.
+- **Balance des blancs** : `AwbEnable` à faux et `ColourTemperature`. Les gains viennent de la ligne des illuminants de
+  `bps-ccm`, la matrice de couleurs suit. Sans ce fichier (frontale, macro), le réglage n'est pas proposé.
+- **ISO** : 50 × gain du capteur, estimation ; aucun capteur n'est étalonné.
+- **Photo** avec une pose ou un gain choisi : ni poses longues de nuit, ni HDR, ni ombres relevées ; la rafale est limitée à
+  1,2 s en tout.
+- **DNG** : après la rafale, une configuration brute seule (`StreamRole::Raw`), 4e image gardée, exposition reprise par
+  libcamera. Écrit par `dngwriter.cpp`, 10 bits non compressés, noir 64. Vérifié avec LibRaw sur un fichier synthétique, et
+  sur des photos : les trois couleurs s'équilibrent à 6 % près avec la balance enregistrée (HP1).
+
+## Mode portrait (28 déc. 2026)
+
+Étude, puis première version (`plasma-camera-diting` 0032, `portrait.cpp`).
+
+- **Détourage** : RobustVideoMatting (MobileNetV3, 7,5 Mo en fp16) donne un masque à bords doux, meilleur que
+  u2netp et U²-Net humain sur le portrait d'essai. OpenCV 5.1, déjà présent, l'exécute seul (écart de 0,0005 avec ONNX Runtime ;
+  demander les six sorties à `forward`). Sur le processeur du téléphone : 0,33 s en 768 × 1024.
+- **Flou** : disque en lumière linéaire, 0,05 s au quart de la taille pour 12 Mpx. Le fond se floute sans les pixels du
+  sujet (poids 1 - masque), sinon une auréole entoure la personne.
+- **Phase** (4096 × 2304, scène d'intérieur, 12 images) : décalage mesuré à 0,03-0,05 pixel près par zone, pour des écarts de
+  profondeur de 0,6 à 0,9 pixel, mais 20 à 34 % des zones seulement sont exploitables (il faut des contours verticaux et de la
+  lumière). Assez pour dire si un objet est au niveau du sujet ou derrière lui, pas pour une carte de profondeur complète.
+- **Limite du modèle seul** : les personnes uniquement ; un objet tenu en main part dans le flou.
+- **Réglage du réseau** : image de 1024 pixels de long, vue d'ensemble à 384 et deux passages. À 512, un trou restait dans
+  les vêtements.
+- **Demi-précision** : sur ARM, OpenCV 5.1 rend les sorties du réseau en `CV_16F` ; lues comme des `float`, elles donnent un
+  masque faux et un plantage. Les convertir.
+- **Personne ou non** : au moins 1,5 % de l'image, et 65 % du masque franc (au-dessus de 0,9, rapporté à ce qui dépasse 0,1).
+  Portraits d'essai : 0,94 à 0,97 ; pièce sombre sans portrait : 0,03 à 0,56, une fois 0,82.
+- **Bords** : filtre guidé par la photo pleine taille, couleurs du sujet corrigées de celles du fond.
+- Le réseau est téléchargé par le PKGBUILD depuis la page de ses auteurs (code en GPL-3.0, licence des poids non précisée).
+
+## Anti-scintillement (28 déc. 2026)
+
+libcamera 0049 (`AeFlickerMode`, `AeFlickerPeriod`), `plasma-camera-diting` 0033, réglage 50 Hz par défaut.
+
+- La pose est un nombre entier de périodes de la lampe dès que la lumière en permet une ; en dessous, elle est laissée
+  telle quelle. Dans le noir, l'ISP matériel descend à deux périodes : 20 ms, 50 i/s dans l'aperçu au lieu de 16,5 ms à 60.
+- Essai avec la lampe du téléphone allumée et éteinte 100 fois par seconde (`white:flash`) : variation des lignes d'une image à
+  l'autre de 3,8 % à 15 ms, 1,5 % à 10 ms, 1,3 % à 20 ms ; en automatique, 2,2 % sans protection et 0,9 % avec.
+- Les vidéos de l'ISP matériel fixent maintenant la cadence du capteur (`FrameDurationLimits`) : à 30 i/s, la pose monte à
+  30 ms dans le noir au lieu de 16,5 ; à 60 i/s, elle descend à 10 ms.
+
+## Vidéos stables à l'ultra grand-angle (28 déc. 2026)
+
+`plasma-camera-diting` 0034, réglage « Steady videos of the wide camera », actif par défaut. Cette caméra n'a pas de stabilisation
+optique : la vidéo prend 2944 × 1656 pixels des 3264 × 1836, et le reste suit le gyroscope (`stabilizer.cpp`).
+
+- **Focale** : 1575 pixels au centre (0,4825 de la largeur), mesurée sans bouger le téléphone, en comparant la même scène avec la
+  caméra principale (0,73) : 577 points concordants, échelle 1,053, rotation 0,26°. Les deux capteurs ont la même orientation.
+- **Lecture** : 13,2 µs par ligne, 24,2 ms en 16:9, 32,3 ms en 4:3 (corrige aussi la déformation des lignes).
+- Marge : 160 pixels de chaque côté, environ 6° au centre. La distorsion de l'objectif n'est pas prise en compte : les bords peuvent
+  onduler.
+- **Portraits** de nuit : poses limitées à 60 ms au lieu de 400.
+
+## Arrière-plan et démarrage de l'appli (28 déc. 2026)
+
+`plasma-camera-diting` 0035.
+
+- **Fenêtre cachée** (écran verrouillé, autre application) pendant 1,5 s : la caméra, le gyroscope et la stabilisation s'arrêtent.
+  Charge de l'appli : 110 % d'un cœur avant, 0 après. Au retour, première image en 0,2 à 0,55 s, avec le même zoom et le même mode.
+  Une vidéo, une photo ou le retardateur en cours vont jusqu'au bout avant l'arrêt.
+- **Démarrage** : la caméra part pendant la construction de l'interface, et OpenCV (une centaine de bibliothèques) n'est chargé
+  qu'au premier portrait, depuis `/usr/lib/plasma-camera/plasma-camera-portrait.so`. Du lancement à la première image : environ
+  1,3 s au lieu de 1,75 (essai dans un KWin caché, fichiers déjà en mémoire).
+- Reste : environ 0,25 s de construction de l'interface, avant que la fenêtre s'affiche.
+
+## Aperçu du flou en mode Portrait (29 déc. 2026)
+
+`plasma-camera-diting` 0036. Le réseau des portraits regarde une image de 256 × 192 dans un fil à part, et le GPU floute ce qui
+n'est pas une personne (`PortraitView`, `MultiEffect`).
+
+| Processeurs | 192 × 144 | 256 × 192 | 384 × 288 |
+|---|---|---|---|
+| 1 | 102 ms | 180 ms | 394 ms |
+| 2 | 65 ms | 114 ms | 251 ms |
+| 4 | 40 ms | 70 ms | 152 ms |
+
+- Retenu : 256 × 192 sur 2 processeurs, 5 images par seconde avec quelqu'un, 2,5 sans.
+- Le viseur garde sa cadence (caméra principale : 50 images/s avec ou sans). Processeur : 100 % d'un cœur en photo, 166 % en
+  portrait sans personne ; environ 125 % de plus avec quelqu'un (mesuré sans caméra). Mémoire : une centaine de Mo de plus.
+- Le contour a environ 0,2 s de retard sur les mouvements ; flou un peu différent de la photo, qui a son propre calcul.
+- `MultiEffect` ne regarde qu'une fois si son masque a une texture : `layer.enabled` doit être vrai dès le départ.
+- Essayé sur un portrait du domaine public, dans une seule position du téléphone (couché) ; pas encore droit, ni avec la frontale, ni
+  sur une vraie personne.

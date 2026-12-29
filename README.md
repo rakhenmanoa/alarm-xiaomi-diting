@@ -94,7 +94,7 @@ caméra, bureau) est dans **[docs/contenu.md](docs/contenu.md)**.
 Communes avec diting-ubuntu :
 
 - pas de VoLTE (les appels passent en 3G) ;
-- ne fonctionnent pas : NFC, encodeur vidéo ;
+- ne fonctionne pas : NFC ; encodeur vidéo sur demande (`modprobe qcom_iris encoder=1`) ;
 - la caméra principale ne marche pas si votre unité a le capteur Samsung HM6 au lieu du HP1.
 
 Ajoutés ici : le vibreur (`0904`) et l'émetteur infrarouge (`0913`) marchent ; le lecteur d'empreintes capture

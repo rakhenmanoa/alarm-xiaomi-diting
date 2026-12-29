@@ -1,7 +1,7 @@
 # Caméra et ISP matériel — état détaillé
 
 Suivi de la caméra du Xiaomi 12T Pro (`diting`) sous Linux : capteurs, ISP logiciel de libcamera,
-ISP matériel Qualcomm (Titan 680 : ICP, BPS, IPE). Mis à jour le 27 nov. 2026.
+ISP matériel Qualcomm (Titan 680 : ICP, BPS, IPE). Mis à jour le 28 déc. 2026.
 Retour au [scoreboard général](../../scoreboard.md) · détails techniques :
 [isp-materiel.md](../../docs/isp-materiel.md), [isp-pilote.md](../../docs/isp-pilote.md),
 reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
@@ -13,17 +13,18 @@ reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
 | Élément | État | Détails |
 |---|:---:|---|
 | Principale HP1 (S5KHP1, 200 Mpx) | ✅ | modes 1920 × 1080 (≈ 120 i/s), 4096 × 2304, 4096 × 3072 (30 i/s), 8192 × 6144 ; GBRG, noir à 64 (mesuré sur image noire) |
-| OIS | ➖ | autonome dans le module : aucun nœud OIS dans le dtbo du diting, section OIS vide dans CamX ; rien à piloter (docs/isp-materiel.md) |
+| OIS | ✅ | piloté par le SLPI (`ois_manager`), démarré par `plasma-camera-diting` 0024 (docs/isp-materiel.md) |
 | Démarrage automatique du BPS | ✅ | module et nœud DT dans le paquet `linux-diting` (7.4-8, patch `0939`), service `camera-icp`, BPS par défaut pour les caméras qui ont un bloc (patch libcamera 0026) ; vérifié : plasma-camera depuis le menu, frontale sur l'ISP logiciel |
 | Matrice de couleurs selon l'éclairage | ✅ | table `bps-ccm.bin` (`bps-ccm-table.py`, matrices CC 1.3 du fichier de réglage, indice 195-650 × 2300-7500 K), température estimée sur le lieu des corps noirs (patch libcamera 0025) ; vérifié : 4100-4400 K en intérieur éclairé par la fenêtre |
 | Photo 12 Mpx (BPS) | ✅ | aperçu 1920 × 1080, photo 4096 × 3072 (StillCapture), pose et gain total conservés entre les modes (patch libcamera 0024) |
 | Courbe de tons et saturation | ✅ | sRGB, noir écrasé 2,5, contraste 0,25, saturation 1,2 (`bps-gamma.py`, `bps-bloc.py --gamma --saturation`) ; balance des blancs sur la courbe du bloc (patch libcamera 0023) |
 | Exposition et gain en cours de flux | ✅ | appliqués dans tous les modes essayés ; en 1920 × 1080 (mode 120 i/s, pose limitée à 8 ms), la boucle du BPS peut allonger la trame jusqu'à 60 i/s par défaut (`LIBCAMERA_QCOM_BPS_MIN_FPS`, patch libcamera 0021) |
-| Autofocus à détection de phase (PDAF) | 🟡 | flux de phase capturé en 12 Mpx (canal virtuel 1, 1360 × 1528 RAW10, patch noyau 0936) et disparité étalonnée (≈ 1 px pour 165 pas d'objectif, `pd-disparite.py`) ; le mode 1080p n'a pas de phase exploitable (registres recopiés : flux sans disparité, aperçu abîmé). piste : mode5 (4096 × 2304 à 60 i/s, phase 1360 × 1152) pour l'aperçu, à vérifier. Reste : deux RDI simultanés dans CAMSS, capture double dans libcamera, bloc BPS 4096 × 2304 |
-| Stabilisation optique (OIS) | ➖ | autonome dans le module (voir la ligne OIS plus haut) : rien à piloter |
+| Autofocus à détection de phase (PDAF) | ✅ | aperçu 1080p (mode 4096 × 2304 à 60 i/s), 12 Mpx et zoom 2× du capteur ; noyau 0951-0952, libcamera 0041 : 50 à 70 ms après une touche au lieu de 200 à 700, sans balayage ; en pièce sombre, la phase approche et le contraste finit (220 à 350 ms) |
+| Correction d'exposition (réglette) | ✅ | les quatre caméras, aperçu et photos, y compris dans le noir (libcamera 0042, 0044) |
+| Stabilisation optique (OIS) | ✅ | mouvement de l'image divisé par 4,5 en main (28 déc. 2026) ; dans plasma-camera seulement ; mode vidéo à choisir |
 | Moteur de mise au point (AK7375) | ✅ | `focus_absolute` 0-1023, plus haut = plus proche ; ≈ 150 pour une pièce, plus bas pour le lointain |
 | Ultra grand-angle (S5K4H7) | 🟡 | 3264 × 2448 et 3264 × 1836, GBRG ; BPS avec ses propres fichiers (ombrage, débruitage, matrices du fichier de réglage du S5K4H7, patch libcamera 0029) : à essayer sur le téléphone |
-| Frontale (IMX596), macro (GC02M1) | ✅ | ISP logiciel, 30 i/s |
+| Frontale (IMX596), macro (GC02M1) | ✅ | ISP logiciel, 30 i/s ; 60 i/s en vidéo 1080p pour la frontale |
 | Numéro de caméra dans libcamera | ⚠️ | change à chaque démarrage : `cam -l \| grep i2c-bus@1/camera@10` pour le HP1 |
 
 ## ISP logiciel (libcamera, chemin par défaut)
@@ -78,8 +79,9 @@ reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
 | Matrice selon la température de couleur | ✅ | patch 0025, table `bps-ccm.bin` |
 | Autofocus | ✅ | contraste (0022, 0027) : montée depuis la position actuelle par pas de 1/12 de la course (doubles tant que tout est flou), vers l'infini d'abord, sommet d'une gaussienne, vérification de l'autre côté après une butée ; 130 à 900 ms, médiane ≈ 400 ms (avant : 1,5 à 2,5 s) ; nouvelle mise au point sur changement de cadrage (miniature 16 × 12, 15 %, `LIBCAMERA_QCOM_BPS_AF_SCENE`), nouvel essai 0,5 s après un échec ; `LIBCAMERA_QCOM_BPS_AF=0` le coupe |
 | plasma-camera | ✅ | aperçu 1920 × 1080 (60 à 120 i/s selon la lumière), autofocus, photo 12 Mpx en JPEG qualité 100 (`plasma-camera-diting` pkgrel 6) |
-| Photo pleine résolution | 🟡 | 12 Mpx ✅ (patch 0024) ; 50 Mpx demande découpage et bloc |
+| Photo pleine résolution | ✅ | 12 Mpx (patch 0024), 50 Mpx (0040, 27 déc. 2026) |
 | Mode nuit : rafale fusionnée | 🟡 | `plasma-camera-diting` -7 (patch 0005) : 4 à 15 images selon la lumière, alignées par blocs de 64 pixels, moyennées sauf ce qui bouge, ombres remontées ; 15 images de 12 Mpx fusionnées en ≈ 1,4 s, prise ≈ 1,4 s ; rafale simulée : +4,4 dB à 8 images ; vérifié sur la frontale en pièce sombre, reste à juger sur les caméras arrière et à main levée |
+| Nuit : poses longues | 🟡 | `plasma-camera-diting` 0022 et libcamera 0043 (28 déc. 2026) : poses jusqu'à 0,4 s et 3 s en tout selon le mouvement mesuré, bruit divisé par 2 à 3 téléphone posé, caméra principale et ultra grand-angle ; reste à essayer à la main et avec des sujets mobiles |
 | HDR | 🟡 | `plasma-camera-diting` -9 (patch 0006), libcamera 0033 et 0034 : quand plus de 0,4 % de l'image est blanche, 3 images à -3 EV après la rafale, alignées et fondues dans les zones brûlées ; vérifié en contre-jour sur la principale et l'ultra grand-angle ; pas sur la frontale et la macro (ISP logiciel, sans `ExposureValue`) |
 
 ## Fonctions du matériel (fiche technique), à couvrir
@@ -90,7 +92,7 @@ oublier. Sources en bas de page.
 | Fonction | État | Ce qu'il faudrait sous Linux |
 |---|:---:|---|
 | Regroupement de pixels HP1 (ChameleonCell : 16 en 1 → 12,5 Mpx, 4 en 1 → 50 Mpx, plein 200 Mpx) | 🟡 | modes 12,5 et 50 Mpx exposés par le pilote ; 200 Mpx (16384 × 12288) : patch `0908` côté CSI, à vérifier (remosaïquage dans le capteur ?) |
-| Zoom dans le capteur (recadrage 2×/4× sans perte, « in-sensor zoom ») | ⬜ | modes recadrés du capteur à décrire dans le pilote `s5khp1` |
+| Zoom dans le capteur (recadrage 2×/4× sans perte, « in-sensor zoom ») | 🟡 | 2× ✅ sur la principale : `mode10`, patch noyau 0944, libcamera 0035, bouton 1× / 2× de `plasma-camera-diting` -11 ; 4× (200 Mpx) à faire |
 | HDR décalé (Staggered HDR, 3 expositions, 100 dB) | ⬜ | trames multiples par canaux virtuels CSI, fusion (BPS/IFE HDR ou logiciel) |
 | Smart-ISO / Smart-ISO Pro (double gain de conversion) | ⬜ | registres du capteur ; Smart-ISO Pro = HDR vidéo par fusion des deux gains |
 | Multi-échantillonnage (lectures multiples moyennées) | ⬜ | registres du capteur, basse lumière |
@@ -100,10 +102,20 @@ oublier. Sources en bas de page.
 | Capteur de spectre de couleur / anti-scintillement | ⬜ | capteur d'ambiance annoncé (« colour spectrum sensor ») : aide pour la balance des blancs et le scintillement des éclairages ; à identifier |
 | Flash double LED bicolore | 🟡 | une seule voie pilotée (patch `0912`) ; la seconde teinte et le flash synchronisé à la prise de vue manquent |
 | Ultra grand-angle, mise au point fixe (infini) ; macro, mise au point fixe (~4 cm) | ✅ | rien à piloter |
-| Stabilisation électronique (EIS, gyroscope) | ⬜ | gyroscope disponible côté capteurs ; stabilisation logicielle ou par l'IPE |
-| Vidéo 8K 24 i/s, 4K 30/60 i/s, 1080p jusqu'à 240 i/s, HDR10+ | ⬜ | modes capteur ; encodeur matériel (pilote `qcom_iris` chargé, à essayer) ; débit mémoire/horloges du BPS-IPE |
+| Stabilisation électronique (EIS, gyroscope) | 🟡 | vidéos de l'ultra grand-angle (0034, 28 déc. 2026 : 10 % de recadrage, à juger en marchant) et viseur zoomé de la caméra principale (`plasma-camera-diting` 0023) : gyroscope à 416 Hz, tremblement divisé par 4 à 6 sur un enregistrement en main rejoué ; principale : stabilisation optique, l'électronique seulement au zoom ; frontale à faire |
+| Vidéo 1080p et 4K, 30 et 60 i/s, son AAC | ✅ | `plasma-camera-diting` 0026, encodeur `qcom_iris` (noyau 0953, `encoder=1`) ; aucune image perdue ; caméra et zoom changeables en cours de vidéo (0027, taille fixe) ; zoom 2× du capteur en 4K à 30 i/s ; 4K sur la principale seulement |
+| Anti-scintillement des lampes | ✅ | libcamera 0049, `plasma-camera-diting` 0033 (28 déc. 2026) : pose multiple de 10 ms (50 Hz) ou 8,3 ms (60 Hz), au choix dans les réglages ; bandes divisées par 2,4 sous une lampe à 100 Hz ; sans effet au ralenti ni en forte lumière (pose plus courte qu'une période) |
+| Portrait (fond flou) | 🟡 | `plasma-camera-diting` 0032 (28 déc. 2026) : détourage par RobustVideoMatting avec OpenCV (0,5 s), flou en disque (0,15 s), force réglable, photo nette gardée à côté ; personnes seulement, flou sur la photo et non dans l'aperçu ; à juger sur de vrais portraits |
+| Mode Pro : pose, sensibilité, balance des blancs, mise au point | ✅ | `plasma-camera-diting` 0031, libcamera 0048 (28 déc. 2026) ; chaque réglage seul, le reste automatique ; pose jusqu'à 0,4 s ; balance des blancs sur les deux caméras arrière à ISP matériel seulement ; sensibilité ISO approximative |
+| Photo brute (DNG) avec la photo | ✅ | même patch ; 10 bits, quatre caméras, 12 Mpx au plus ; balance et matrice de couleurs incluses, ombrage de l'objectif non corrigé |
+| Photos HEIF par l'encodeur du SoC | ✅ | `plasma-camera-diting` 0029 (28 déc. 2026), au choix dans les réglages, JPEG par défaut ; 12 Mpx : 2 Mo au lieu de 10, encodé en 0,1 s, ouvert en 0,45 s (JPEG 0,27 s) ; quatre caméras et 50 Mpx ; JPEG de secours sans encodeur |
+| Vidéo 16:9, frontale, macro et ultra grand-angle | ✅ | `plasma-camera-diting` 0028, libcamera 0046 (28 déc. 2026) ; frontale 1080p et 1440p à 30 i/s, 1080p à 60 ; macro 1536 × 864 à 30 ; ultra grand-angle 1080p et 3200 × 1800 à 30 ; cadence tenue dans le noir, aucune image perdue |
+| Vidéo 8K (7680 × 4320) à 30 i/s, HEVC | ✅ | 28 déc. 2026, mieux que les 24 i/s d'HyperOS ; noyau 0954 et 0955, `bps-params-7680x4320.bin` ; 1 384 images de suite sans perte ; mise au point par phase (libcamera 0045) |
+| Ralentis 1080p à 120 et 240 i/s | ✅ | 28 déc. 2026 ; caméra principale, lus 4 et 8 fois plus lentement, sans son ; `plasma-camera-diting` 0030, libcamera 0047, noyau 0956 et 0957 ; 5 052 images en 21 s à 240 i/s, aucune perdue |
+| Ralenti 720p à 480 i/s | ⬜ | `mode8` du HP1 |
+| HDR10+ | ⬜ | |
 | Ralenti jusqu'à 1920 i/s (résolution réduite) | ⬜ | sans doute interpolé ou mode capteur dédié, faible priorité |
-| Photo RAW (DNG), formats HEIF/JPEG | 🟡 | brut disponible (`cam` rôle raw) ; JPEG matériel non commencé |
+| Photo RAW (DNG), formats HEIF/JPEG | ✅ | voir mode Pro et HEIF ; JPEG matériel non commencé |
 
 Sources : [Xiaomi 12T Pro, fiche technique](https://www.mi.com/global/xiaomi-12t-pro/specs/),
 [GSMArena, test du 12T Pro](https://m.gsmarena.com/xiaomi_12t_pro-review-2484.php),
@@ -130,3 +142,15 @@ Sources : [Xiaomi 12T Pro, fiche technique](https://www.mi.com/global/xiaomi-12t
 
 Fichiers propriétaires, jamais dans le dépôt (sauvegarde HyperOS) : `libipebpsstriping.so`,
 `camera.qcom.so`, `com.qti.tuned.diting_semco_s5khp1_wide.bin`, `CAMERA_ICP.elf`.
+
+## Photo : écart avec HyperOS (27 déc. 2026, plasma-camera 23, libcamera 52)
+
+| Fonction | État | Détails |
+|---|:---:|---|
+| Photo sans arrêter l'aperçu | ✅ | second flux 12 Mpx du BPS à côté de l'aperçu réduit par l'IPE (patch libcamera 0038) ; rafale de 4 à 8 images et HDR en 0,45 à 0,65 s (≈ 1,4 s avant) ; aperçu du HP1 en 4:3 à 30 i/s, même cadrage que la photo |
+| Photos à la suite | ✅ | déclencheur libre dès la fin de la rafale, 3 photos en calcul au plus |
+| Flash | ✅ | éteint, auto, allumé ; lampe continue pendant la rafale, après stabilisation de l'exposition ; pas l'éclair bref à pleine puissance (`flash_strobe`) |
+| HDR | ✅ | quatre caméras ; `AeEnable` et `ExposureValue` ajoutés à l'ISP logiciel (patch libcamera 0039) ; vérifié sur la macro et les deux arrière, pas encore déclenché sur la frontale |
+| Zoom 2×, mise au point tactile et manuelle | ✅ | |
+| Netteté de l'IPE, 50 Mpx, zoom continu jusqu'à 10× | ✅ | 27 déc. 2026 |
+| Autofocus à détection de phase | ✅ | aperçu, 12 Mpx et zoom 2× (27 déc. 2026) |

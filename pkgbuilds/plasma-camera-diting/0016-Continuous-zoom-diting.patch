@@ -1,0 +1,645 @@
+From 3155091085d134d7a01d058aebb38b0515fdbe89 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 16:58:55 +0300
+Subject: [PATCH] Continuous zoom (diting)
+
+From 1x to 10x with two fingers, a slider or buttons: the 2x mode of the
+sensor from 2x on, once the zoom has stopped moving, and a crop of the
+image for the rest. The other cameras crop up to 5x. The focus looks at
+the middle of what is visible.
+---
+ .../ui/camera/CameraExtraControls.qml         | 31 +++++--
+ src/contents/ui/camera/CameraPage.qml         |  6 +-
+ src/contents/ui/camera/Viewfinder.qml         | 24 +++++
+ src/contents/ui/camera/ZoomSelectStrip.qml    | 91 +++++++++++++++++++
+ src/plasmacamera.cpp                          | 34 +++++--
+ src/plasmacamera.h                            | 13 ++-
+ src/plasmacamera/settings.cpp                 | 35 ++++++-
+ src/plasmacamera/settings.h                   | 21 ++++-
+ src/plasmacamera/worker.cpp                   | 37 ++++++--
+ src/resources.qrc                             |  1 +
+ 10 files changed, 256 insertions(+), 37 deletions(-)
+ create mode 100644 src/contents/ui/camera/ZoomSelectStrip.qml
+
+diff --git a/src/contents/ui/camera/CameraExtraControls.qml b/src/contents/ui/camera/CameraExtraControls.qml
+index 09071f0..8955659 100644
+--- a/src/contents/ui/camera/CameraExtraControls.qml
++++ b/src/contents/ui/camera/CameraExtraControls.qml
+@@ -19,8 +19,8 @@ Rectangle {
+     required property real exposureValue
+     required property bool flashEnabled
+     required property bool manualFocusEnabled
+-    required property bool zoomEnabled
+-    required property bool zoomActive
++    required property real zoom
++    required property real maximumZoom
+     required property bool manualFocusActive
+     required property real manualFocusInitialPosition
+ 
+@@ -28,7 +28,7 @@ Rectangle {
+     signal exposureValueRequested(value: real)
+     signal manualFocusPositionRequested(position: real)
+     signal manualFocusAutoRequested()
+-    signal zoomRequested(zoom: bool)
++    signal zoomRequested(zoom: real)
+ 
+     // Large enough for a thumb
+     readonly property real buttonSize: Kirigami.Units.gridUnit * 3
+@@ -101,7 +101,9 @@ Rectangle {
+                 id: zoomButton
+                 Layout.preferredWidth: root.buttonSize
+                 Layout.preferredHeight: root.buttonSize
+-                text: root.zoomActive ? "2×" : "1×"
++                text: zoomSelectStrip.format(root.zoom)
++                checkable: true
++                checked: zoomSelectStrip.shown
+                 display: QQC2.ToolButton.TextOnly
+                 leftPadding: 0
+                 rightPadding: 0
+@@ -114,9 +116,13 @@ Rectangle {
+                     horizontalAlignment: Text.AlignHCenter
+                     verticalAlignment: Text.AlignVCenter
+                 }
+-                visible: root.zoomEnabled
++                visible: root.maximumZoom > 1
+                 Accessible.name: i18n("Zoom")
+-                onClicked: root.zoomRequested(!root.zoomActive)
++                onClicked: {
++                    zoomSelectStrip.shown = !zoomSelectStrip.shown;
++                    exposureSelectStrip.shown = false;
++                    focusSelectStrip.shown = false;
++                }
+             }
+ 
+             QQC2.ToolButton {
+@@ -133,6 +139,7 @@ Rectangle {
+                 onClicked: {
+                     exposureSelectStrip.shown = !exposureSelectStrip.shown;
+                     focusSelectStrip.shown = false;
++                    zoomSelectStrip.shown = false;
+                 }
+             }
+ 
+@@ -150,12 +157,24 @@ Rectangle {
+                 onClicked: {
+                     focusSelectStrip.shown = !focusSelectStrip.shown;
+                     exposureSelectStrip.shown = false;
++                    zoomSelectStrip.shown = false;
+                 }
+             }
+ 
+             Item { Layout.fillWidth: true }
+         }
+ 
++        ZoomSelectStrip {
++            id: zoomSelectStrip
++            visible: root.maximumZoom > 1
++            shown: false // Set by zoomButton
++            zoom: root.zoom
++            maximumZoom: root.maximumZoom
++
++            onZoomRequested: (zoom) => root.zoomRequested(zoom)
++            Layout.fillWidth: true
++        }
++
+         ExposureSelectStrip {
+             id: exposureSelectStrip
+             visible: root.exposureValueEnabled
+diff --git a/src/contents/ui/camera/CameraPage.qml b/src/contents/ui/camera/CameraPage.qml
+index 3fa909e..88db8d4 100644
+--- a/src/contents/ui/camera/CameraPage.qml
++++ b/src/contents/ui/camera/CameraPage.qml
+@@ -111,6 +111,8 @@ Kirigami.Page {
+ 
+         camera: root.camera
+         bottomMargin: controlContainer.height
++        // The size of the images must not change in a video
++        zoomEnabled: !root.captureSession.isRecordingVideo
+ 
+         // Header controls
+         CameraExtraControls {
+@@ -123,9 +125,9 @@ Kirigami.Page {
+             audioRecordingEnabledShown: root.captureMode === CameraPage.CaptureMode.Video && !root.captureSession.isRecordingVideo && !root.captureSession.isSavingVideo
+             exposureValueEnabled: root.camera.exposureValueAvailable
+             exposureValue: root.camera.exposureValue
+-            zoomEnabled: root.camera.zoomAvailable
++            zoom: root.camera.zoom
++            maximumZoom: root.captureSession.isRecordingVideo ? 1 : root.camera.maximumZoom
+             flashEnabled: root.camera.flashAvailable && root.captureMode === CameraPage.CaptureMode.Photo
+-            zoomActive: root.camera.zoom
+             manualFocusEnabled: root.camera.manualFocusAvailable
+             manualFocusActive: root.camera.manualFocusSet
+             manualFocusInitialPosition: root.camera.manualFocus
+diff --git a/src/contents/ui/camera/Viewfinder.qml b/src/contents/ui/camera/Viewfinder.qml
+index b646b8b..eed9b76 100644
+--- a/src/contents/ui/camera/Viewfinder.qml
++++ b/src/contents/ui/camera/Viewfinder.qml
+@@ -17,6 +17,7 @@ Rectangle {
+ 
+     required property PlasmaCamera camera
+     property real bottomMargin: 0
++    property bool zoomEnabled: true
+ 
+     property alias videoSink: viewfinder.videoSink
+ 
+@@ -52,6 +53,29 @@ Rectangle {
+             onPressAndHold: root.camera.resetFocusPoint()
+         }
+ 
++        // Zoom with two fingers, or the wheel
++        PinchHandler {
++            property real start: 1
++
++            target: null
++            enabled: root.camera.available && root.zoomEnabled
++            onActiveChanged: {
++                if (active) {
++                    start = root.camera.zoom;
++                }
++            }
++            onActiveScaleChanged: {
++                if (active) {
++                    root.camera.zoom = start * activeScale;
++                }
++            }
++        }
++        WheelHandler {
++            target: null
++            enabled: root.camera.available && root.zoomEnabled
++            onWheel: (event) => root.camera.zoom *= Math.pow(2, event.angleDelta.y / 960)
++        }
++
+         // Where the focus was asked
+         Rectangle {
+             id: focusMark
+diff --git a/src/contents/ui/camera/ZoomSelectStrip.qml b/src/contents/ui/camera/ZoomSelectStrip.qml
+new file mode 100644
+index 0000000..db0f25f
+--- /dev/null
++++ b/src/contents/ui/camera/ZoomSelectStrip.qml
+@@ -0,0 +1,91 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++import QtQuick
++import QtQuick.Controls as QQC2
++import QtQuick.Layouts
++
++import org.kde.kirigami as Kirigami
++
++Item {
++    id: root
++
++    // Whether the component should be shown
++    required property bool shown
++
++    required property real zoom
++    required property real maximumZoom
++
++    signal zoomRequested(zoom: real)
++
++    function format(value: real): string {
++        const rounded = Math.round(value * 10) / 10;
++        return rounded.toLocaleString(Qt.locale(), 'f', rounded === Math.round(rounded) ? 0 : 1) + "×";
++    }
++
++    // Follow the fingers on the image, but not under the finger on the slider
++    onZoomChanged: {
++        if (!slider.pressed) {
++            slider.value = Math.log(root.zoom);
++        }
++    }
++
++    implicitHeight: shown ? row.implicitHeight : 0
++    clip: true
++
++    Behavior on implicitHeight {
++        PropertyAnimation {
++            duration: Kirigami.Units.shortDuration
++            easing.type: Easing.InOutCubic
++        }
++    }
++
++    RowLayout {
++        id: row
++        anchors.left: parent.left
++        anchors.right: parent.right
++        anchors.top: parent.top
++        anchors.leftMargin: Kirigami.Units.largeSpacing
++        anchors.rightMargin: Kirigami.Units.largeSpacing
++        spacing: 0
++
++        Kirigami.Theme.inherit: false
++        Kirigami.Theme.colorSet: Kirigami.Theme.Complementary
++
++        // The same distance on the slider for the same change of the image
++        QQC2.Slider {
++            id: slider
++            Layout.fillWidth: true
++            Layout.preferredHeight: Kirigami.Units.gridUnit * 3
++            from: 0
++            to: Math.log(root.maximumZoom)
++            Accessible.name: i18n("Zoom")
++
++            onMoved: root.zoomRequested(Math.exp(value))
++        }
++
++        Repeater {
++            model: [1, 2, 5]
++
++            QQC2.ToolButton {
++                id: preset
++                required property int modelData
++
++                Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
++                Layout.preferredHeight: Kirigami.Units.gridUnit * 3
++                leftPadding: 0
++                rightPadding: 0
++                text: root.format(modelData)
++                contentItem: QQC2.Label {
++                    text: preset.text
++                    color: "white"
++                    opacity: Math.abs(root.zoom - preset.modelData) < 0.05 ? 1 : 0.6
++                    font.weight: Font.Bold
++                    horizontalAlignment: Text.AlignHCenter
++                    verticalAlignment: Text.AlignVCenter
++                }
++                onClicked: root.zoomRequested(modelData)
++            }
++        }
++    }
++}
+diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
+index c7b089a..3e58c17 100644
+--- a/src/plasmacamera.cpp
++++ b/src/plasmacamera.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-FileCopyrightText: 2025 Devin Lin <devin@kde.org>
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
+ #include <map>
+ #include <unistd.h>
+ #include <QFileInfo>
+@@ -32,6 +33,12 @@ PlasmaCamera::PlasmaCamera(QObject *parent) : QObject(parent)
+         QMetaObject::invokeMethod(this, "handleCameraRemoved", Qt::QueuedConnection, Q_ARG(std::shared_ptr<libcamera::Camera>, camera));
+     });
+ 
++    // The mode of the sensor changes once the zoom has stopped: the viewfinder
++    // freezes for a moment
++    m_zoomTimer.setSingleShot(true);
++    m_zoomTimer.setInterval(250);
++    connect(&m_zoomTimer, &QTimer::timeout, this, &PlasmaCamera::settleZoom);
++
+     // initialize camera worker thread
+     m_cameraWorker = new Worker();
+     m_cameraThread = new QThread();
+@@ -249,6 +256,10 @@ void PlasmaCamera::focusAt(const qreal x, const qreal y)
+         break;
+     }
+ 
++    // The image is cropped around its centre by the zoom
++    const qreal zoom = m_settings.digitalZoom();
++    point = QPointF(0.5 + (point.x() - 0.5) / zoom, 0.5 + (point.y() - 0.5) / zoom);
++
+     if (m_settings.trySetAfPoint(point)) {
+         m_focusPoint = QPointF(x, y);
+         Q_EMIT settingsChanged(m_settings);
+@@ -267,28 +278,37 @@ void PlasmaCamera::resetFocusPoint()
+     Q_EMIT focusPointChanged();
+ }
+ 
+-bool PlasmaCamera::zoomAvailable() const
++float PlasmaCamera::zoom() const
+ {
+-    return m_settings.canZoom();
++    return m_settings.zoom();
+ }
+ 
+-bool PlasmaCamera::zoom() const
++float PlasmaCamera::maximumZoom() const
+ {
+-    return m_settings.zoom();
++    return m_settings.maximumZoom();
+ }
+ 
+-void PlasmaCamera::setZoom(bool zoom)
++void PlasmaCamera::setZoom(const float zoom)
+ {
+-    if (!m_settings.canZoom() || zoom == m_settings.zoom()) {
++    const float value = std::clamp(zoom, 1.0f, m_settings.maximumZoom());
++    if (value == m_settings.zoom()) {
+         return;
+     }
+-    m_settings.setZoom(zoom);
++    m_settings.setZoom(value);
+     // The chosen subject is elsewhere in the new framing
+     if (m_settings.afPointSet()) {
+         m_settings.unSetAfWindow();
+         Q_EMIT focusPointChanged();
+     }
+     Q_EMIT settingsChanged(m_settings);
++    m_zoomTimer.start();
++}
++
++void PlasmaCamera::settleZoom()
++{
++    if (m_settings.settleZoom()) {
++        Q_EMIT settingsChanged(m_settings);
++    }
+ }
+ 
+ bool PlasmaCamera::manualFocusAvailable() const
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index a807493..9404a9c 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -7,6 +7,7 @@
+ 
+ #include "plasmacamera/worker.h"
+ 
++#include <QTimer>
+ #include <QVideoFrame>
+ 
+ 
+@@ -64,8 +65,8 @@ class PlasmaCamera : public QObject
+     Q_PROPERTY(bool focusPointAvailable READ focusPointAvailable NOTIFY settingsChanged)
+     Q_PROPERTY(bool focusPointSet READ focusPointSet NOTIFY focusPointChanged)
+     Q_PROPERTY(QPointF focusPoint READ focusPoint NOTIFY focusPointChanged)
+-    Q_PROPERTY(bool zoomAvailable READ zoomAvailable NOTIFY settingsChanged)
+-    Q_PROPERTY(bool zoom READ zoom WRITE setZoom NOTIFY settingsChanged)
++    Q_PROPERTY(float zoom READ zoom WRITE setZoom NOTIFY settingsChanged)
++    Q_PROPERTY(float maximumZoom READ maximumZoom NOTIFY settingsChanged)
+     Q_PROPERTY(bool manualFocusAvailable READ manualFocusAvailable NOTIFY settingsChanged)
+     Q_PROPERTY(bool manualFocusSet READ manualFocusSet NOTIFY settingsChanged)
+     Q_PROPERTY(float manualFocus READ manualFocus WRITE setManualFocus RESET resetManualFocus NOTIFY settingsChanged)
+@@ -171,9 +172,9 @@ public:
+      * Whether the camera can focus on a point chosen by the user.
+      */
+     bool focusPointAvailable() const;
+-    bool zoomAvailable() const;
+-    bool zoom() const;
+-    void setZoom(bool zoom);
++    float zoom() const;
++    float maximumZoom() const;
++    void setZoom(float zoom);
+ 
+     /*!
+      * Whether a focus point is set, and where: fractions (0..1) of the
+@@ -353,6 +354,8 @@ private:
+     // Whether the camera output should be mirrored
+     bool m_mirrorOutput = false;
+ 
++    QTimer m_zoomTimer; // the zoom does not move any more
++    void settleZoom();
+     Settings m_settings;
+ 
+     // Whether the camera has been requested to be active (see state for the actual camera state).
+diff --git a/src/plasmacamera/settings.cpp b/src/plasmacamera/settings.cpp
+index 0dddec1..5871660 100644
+--- a/src/plasmacamera/settings.cpp
++++ b/src/plasmacamera/settings.cpp
+@@ -148,7 +148,7 @@ void Settings::set(libcamera::ControlList &controlMap)
+             // Focus window around the point chosen by the user
+             // libcamera searches again when the window changes: a little more
+             // or less for the same point touched again
+-            const double side = m_afPointAgain ? 0.1802 : 0.18;
++            const double side = std::max((m_afPointAgain ? 0.1802 : 0.18) / digitalZoom(), 0.05);
+             const double x = std::clamp(m_afPoint.x() - side / 2, 0.0, 1.0 - side);
+             const double y = std::clamp(m_afPoint.y() - side / 2, 0.0, 1.0 - side);
+             const libcamera::Rectangle window(m_afWindowSpace.x + static_cast<int>(x * m_afWindowSpace.width),
+@@ -158,6 +158,15 @@ void Settings::set(libcamera::ControlList &controlMap)
+ 
+             controlMap.set(libcamera::controls::AfMetering, libcamera::controls::AfMeteringWindows);
+             controlMap.set(libcamera::controls::AfWindows, libcamera::Span<const libcamera::Rectangle>(&window, 1));
++        } else if (m_afZoom > 1.3f) {
++            // The middle of what is visible, not of the whole image
++            const double side = std::max(0.4 / m_afZoom, 0.05);
++            const libcamera::Rectangle window(m_afWindowSpace.x + static_cast<int>((1 - side) / 2 * m_afWindowSpace.width),
++                                              m_afWindowSpace.y + static_cast<int>((1 - side) / 2 * m_afWindowSpace.height),
++                                              static_cast<unsigned int>(side * m_afWindowSpace.width),
++                                              static_cast<unsigned int>(side * m_afWindowSpace.height));
++            controlMap.set(libcamera::controls::AfMetering, libcamera::controls::AfMeteringWindows);
++            controlMap.set(libcamera::controls::AfWindows, libcamera::Span<const libcamera::Rectangle>(&window, 1));
+         } else {
+             controlMap.set(libcamera::controls::AfMetering, libcamera::controls::AfMeteringAuto);
+         }
+@@ -178,7 +187,9 @@ void Settings::set(libcamera::ControlList &controlMap)
+ void Settings::reset()
+ {
+     m_zoomAvailable = false;
+-    m_zoom = false;
++    m_zoom = 1;
++    m_sensorZoom = false;
++    m_afZoom = 1;
+     unSetAeEnable();
+     unSetExposureValue();
+     unSetAfWindow();
+@@ -187,6 +198,26 @@ void Settings::reset()
+     unSetSaturation();
+ }
+ 
++// Zoom
++void Settings::setZoom(const float zoom)
++{
++    m_zoom = std::clamp(zoom, 1.0f, maximumZoom());
++    if (m_zoom < kSensorZoom) {
++        m_sensorZoom = false;
++    }
++}
++
++bool Settings::settleZoom()
++{
++    const bool sensor = m_zoomAvailable && m_zoom >= kSensorZoom;
++    const float digital = sensor ? m_zoom / kSensorZoom : m_zoom;
++    if (sensor == m_sensorZoom && digital == m_afZoom) {
++        return false;
++    }
++    m_sensorZoom = sensor;
++    m_afZoom = digital;
++    return true;
++}
+ 
+ // Auto Exposure (AE) Settings
+ bool Settings::canSetAeEnable() const
+diff --git a/src/plasmacamera/settings.h b/src/plasmacamera/settings.h
+index 3fa160e..9157596 100644
+--- a/src/plasmacamera/settings.h
++++ b/src/plasmacamera/settings.h
+@@ -3,6 +3,8 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
++
+ #include <QImage>
+ #include <QDebug>
+ #include <QPointF>
+@@ -79,15 +81,22 @@ public:
+      */
+     bool canSetManualFocus() const;
+ 
+-    /* 2x zoom of the sensor: reads a smaller part of the array, same size */
+     // Lamp of the phone, for the rear cameras
+     static QString lampFile() { return QStringLiteral("/sys/class/leds/white:flash/brightness"); }
+     bool flashAvailable() const { return m_flashAvailable; }
+     void setFlashAvailable(bool available) { m_flashAvailable = available; }
+ 
+-    bool canZoom() const { return m_zoomAvailable; }
+-    bool zoom() const { return m_zoomAvailable && m_zoom; }
+-    void setZoom(bool zoom) { m_zoom = zoom; }
++    /*
++     * Zoom: the sensor may have a 2x mode, that reads a smaller part of its
++     * array with the same number of pixels; the rest is a crop of the image.
++     */
++    static constexpr float kSensorZoom = 2;
++    float zoom() const { return m_zoom; }
++    float maximumZoom() const { return m_zoomAvailable ? 10 : 5; }
++    void setZoom(float zoom); // leaves the mode of the sensor at once under 2x
++    bool settleZoom(); // enters it from 2x on; true when something changed
++    bool sensorZoom() const { return m_zoomAvailable && m_sensorZoom; }
++    float digitalZoom() const { return std::max(1.0f, sensorZoom() ? m_zoom / kSensorZoom : m_zoom); }
+     libcamera::Rectangle zoomCrop() const { return m_zoomCrop; }
+ 
+     bool trySetManualFocus(float position);
+@@ -220,7 +229,9 @@ private:
+     bool m_flashAvailable = false;
+ 
+     bool m_zoomAvailable = false;
+-    bool m_zoom = false;
++    float m_zoom = 1;
++    bool m_sensorZoom = false;
++    float m_afZoom = 1; // digital zoom the default focus window is for
+     libcamera::Rectangle m_zoomCrop; // lower limit of ScalerCrop
+ 
+     bool m_afModeAvailable = false;
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index d0258da..432c8ec 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -105,6 +105,19 @@ static void setSmallCores(bool allowed)
+ #endif
+ }
+ 
++/* What the zoom leaves of an image: its middle, even for the chroma */
++static QRect zoomRect(const QSize &size, float zoom)
++{
++    const int width = std::clamp(static_cast<int>(std::lround(size.width() / zoom / 2)) * 2, 2, size.width());
++    const int height = std::clamp(static_cast<int>(std::lround(size.height() / zoom / 2)) * 2, 2, size.height());
++    return QRect((size.width() - width) / 4 * 2, (size.height() - height) / 4 * 2, width, height);
++}
++
++static QImage zoomed(QImage image, float zoom)
++{
++    return zoom > 1 ? image.copy(zoomRect(image.size(), zoom)) : image;
++}
++
+ static bool searching(const libcamera::Request *request)
+ {
+     return request->metadata().get(libcamera::controls::AfState).value_or(libcamera::controls::AfStateIdle) == libcamera::controls::AfStateScanning;
+@@ -312,7 +325,7 @@ void Worker::setSettings(const Settings& settings)
+         return;
+     }
+ 
+-    const bool zoomChanged = settings.zoom() != m_settings.zoom();
++    const bool zoomChanged = settings.sensorZoom() != m_settings.sensorZoom();
+     m_settings = settings;
+     if (zoomChanged && m_mode == CaptureMode::ViewFinder) {
+         switchConfiguration(false);
+@@ -552,9 +565,10 @@ void Worker::collectDirect()
+         const QMutexLocker lock(&m_freeMutex);
+         m_stillFree.enqueue(request);
+     }
++    const float zoom = m_settings.digitalZoom(); // endDirect() may change it
+     endDirect();
+     QQueue<QImage> result;
+-    result.enqueue(std::move(image));
++    result.enqueue(zoomed(std::move(image), zoom));
+     Q_EMIT stillCaptureFrames(result);
+ }
+ 
+@@ -634,7 +648,7 @@ void Worker::processRequestDataAndEmit()
+         {
+             const QMutexLocker lock(&m_stillCaptureFramesMutex);
+             m_stillCaptureFrames.clear();
+-            m_stillCaptureFrames.enqueue(m_image.copy());
++            m_stillCaptureFrames.enqueue(m_image.copy(zoomRect(m_image.size(), m_settings.digitalZoom())));
+         }
+ 
+         setMode(CaptureMode::None);
+@@ -656,7 +670,7 @@ void Worker::processRequestDataAndEmit()
+     }
+ 
+     if (!m_image.isNull() && m_framesInFlight < kMaxFramesInFlight) {
+-        showFrame(QVideoFrame(m_image));
++        showFrame(QVideoFrame(zoomed(m_image, m_settings.digitalZoom())));
+     }
+ }
+ 
+@@ -674,11 +688,13 @@ QVideoFrame Worker::nativeFrame(const Image *image) const
+ {
+     // Not NV12 for the GPU: the shader of Qt (6.12) swaps the red and blue
+     // coefficients of BT.601 full range
+-    QVideoFrame frame(QVideoFrameFormat(m_size, QVideoFrameFormat::Format_BGRX8888));
++    const QRect part = zoomRect(m_size, m_settings.digitalZoom());
++    QVideoFrame frame(QVideoFrameFormat(part.size(), QVideoFrameFormat::Format_BGRX8888));
+     if (!frame.map(QVideoFrame::WriteOnly)) {
+         return {};
+     }
+-    fullRangeNV12ToBGRX(image->data(0).data(), image->data(1).data(), m_converter.stride(), m_size.width(), m_size.height(), frame.bits(0), frame.bytesPerLine(0));
++    const size_t stride = m_converter.stride();
++    fullRangeNV12ToBGRX(image->data(0).data() + part.y() * stride + part.x(), image->data(1).data() + part.y() / 2 * stride + part.x(), stride, part.width(), part.height(), frame.bits(0), frame.bytesPerLine(0));
+     frame.unmap();
+     return frame;
+ }
+@@ -800,14 +816,15 @@ void Worker::fuseBurst()
+         return Ipe::sharpen(nv12, luma, width, height);
+     };
+     qInfo() << "Burst captured in" << m_captureTime.elapsed() << "ms, lamp" << m_lamp;
+-    m_fusionPool.start([this, options, frames = std::move(m_burstFrames)]() {
++    m_fusionPool.start([this, options, zoom = m_settings.digitalZoom(), frames = std::move(m_burstFrames)]() {
+         setSmallCores(true); // a new thread has the affinity of its parent
+         QImage image(frames[0].width, frames[0].height, QImage::Format_RGB32);
+         const Fusion::Stats s = Fusion::merge(frames, image.bits(), image.bytesPerLine(), options);
+         qInfo().nospace() << "Burst fusion: " << s.frames << " images, " << s.used << " used per pixel, mean " << s.mean << ", noise " << s.noise
+                           << ", shadows x" << s.lift << ", HDR " << options.darkFrames << " images, " << 100 * s.recovered << " % recovered, white " << s.white << (s.sharpened ? ", sharpened by the IPE, " : ", ") << s.msAlign << " + " << s.msMerge << " + " << s.msTone << " ms";
+         QQueue<QImage> result;
+-        result.enqueue(std::move(image));
++        // On the whole image until there: the noise, and the sizes the IPE knows
++        result.enqueue(zoomed(std::move(image), zoom));
+         Q_EMIT stillCaptureFrames(result);
+     });
+     m_burstFrames.clear();
+@@ -875,7 +892,7 @@ bool Worker::startViewFinder()
+         // A sensor with a fast mode of its own for the viewfinder (another
+         // aspect ratio, 60 images per second) keeps it, unless asked otherwise
+         bool fast = false;
+-        if (m_config && m_config->size() == 2 && !m_settings.zoom() && !CameraSettings::self()->exactViewfinder()) {
++        if (m_config && m_config->size() == 2 && !m_settings.sensorZoom() && !CameraSettings::self()->exactViewfinder()) {
+             // Alone: with two streams, its size is adjusted to the other one
+             const std::unique_ptr<libcamera::CameraConfiguration> alone = m_camera->generateConfiguration({libcamera::StreamRole::Viewfinder});
+             const libcamera::Size still = m_config->at(1).size, view = alone ? alone->at(0).size : still;
+@@ -1139,7 +1156,7 @@ bool Worker::configure()
+ 
+     // 2x zoom of the sensor: a mode with the size of the whole array one, that
+     // the viewfinder uses as well (4:3, like the photo)
+-    if (m_settings.zoom()) {
++    if (m_settings.sensorZoom()) {
+         const std::vector<libcamera::Size> sizes = streamConfig.formats().sizes(streamConfig.pixelFormat);
+         libcamera::Size largest;
+         for (const libcamera::Size &size : sizes) {
+diff --git a/src/resources.qrc b/src/resources.qrc
+index 5561118..9d2d5c9 100644
+--- a/src/resources.qrc
++++ b/src/resources.qrc
+@@ -19,6 +19,7 @@
+         <file alias="camera/Viewfinder.qml">contents/ui/camera/Viewfinder.qml</file>
+         <file alias="camera/ViewfinderTimerOverlay.qml">contents/ui/camera/ViewfinderTimerOverlay.qml</file>
+         <file alias="camera/ExposureSelectStrip.qml">contents/ui/camera/ExposureSelectStrip.qml</file>
++        <file alias="camera/ZoomSelectStrip.qml">contents/ui/camera/ZoomSelectStrip.qml</file>
+         <file alias="camera/FocusSelectStrip.qml">contents/ui/camera/FocusSelectStrip.qml</file>
+         <file alias="camera/ViewfinderVideoDurationOverlay.qml">contents/ui/camera/ViewfinderVideoDurationOverlay.qml</file>
+ 
+-- 
+2.43.0
+

@@ -44,3 +44,15 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0941** : le tas audio de l’ADSP (12 Mio) n’est plus prêté à Linux ; depuis la 7.4, fastrpc le donne en entier au DSP dès le démarrage, et Linux plantait en réutilisant ses pages (`synchronous external abort`)
 - **0942** : la caméra macro (GC02M1) est mise hors tension dès l’arrêt du flux ; redémarrée sans coupure, elle donnait une image grise uniforme
 - **0943** : nœud V4L2 de l'IPE (`/dev/video19`, périphérique média `qcom-camss-ipe`) : copie et mise à l'échelle NV12 après le BPS ; un fichier `/lib/firmware/ipe-params-LxH-LxH.bin` par couple de tailles
+- **0944** : zoom 2× dans le capteur de la principale (S5KHP1, `mode10` : moitié centrale, 4096 × 3072 à 30 i/s), choisi par le recadrage (`V4L2_SEL_TGT_CROP`)
+- **0945** : plus de messages de débogage du pilote ICP à chaque image (90 000 lignes en un quart d'heure)
+- **0948** : l'IPE accepte des registres et des tables (netteté ASF, débruitage HNR), depuis son fichier de paramètres (version 2) ou à chaud par le contrôle « IPE Tuning »
+- **0949** : place pour le découpage de 8192 × 6144 dans le pilote du BPS (21 bandes, 24 Ko)
+- **0950** : le capteur principal relit son identifiant après un délai du bus I2C au démarrage (sinon, plus aucune caméra)
+- **0951** : deux canaux virtuels d'un capteur en même temps (image et pixels de phase du S5KHP1) : ce que deux nœuds vidéo partagent démarre avec le premier et s'arrête avec le dernier
+- **0952** : le BPS et l'IPE travaillent en même temps ; le pilote les faisait attendre l'un l'autre (44 i/s au lieu de 60 en 4096 × 2304 réduit en 1080p)
+- **0953** : encodeur vidéo matériel (H.264 et HEVC) : son tampon ARP va dans le contexte sécurisé « non-pixel » du SMMU, sans quoi le firmware se bloquait et le SoC redémarrait ; portage de [linux-perpetua PR 206](https://github.com/denialwm/linux-perpetua/pull/206) (Martin Farias). Essayé sur le diting : 1080p à 458 i/s en H.264 et 578 en HEVC, 4K à 132 et 163 ; 320 × 240 refusé dans certains réglages. L'encodeur n'apparaît qu'avec `modprobe qcom_iris encoder=1`
+- **0954** : mode 8K du HP1 (7680 × 4320, 30 i/s)
+- **0955** : BPS à 600 MHz, tension comprise, pour les images de plus de 30 Mpx (8K : 29 ms par image à 480 MHz sans charge, trop avec)
+- **0956** : mode 1080p du HP1 jusqu'à 240 i/s (VBLANK plus court)
+- **0957** : BPS à 600 MHz aussi au-delà de 450 Mpx/s, cadence annoncée par `VIDIOC_S_PARM` (1080p à 240 i/s)

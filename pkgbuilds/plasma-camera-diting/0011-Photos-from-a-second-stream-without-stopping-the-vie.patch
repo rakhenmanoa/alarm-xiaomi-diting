@@ -1,0 +1,541 @@
+From d6d1d5f7eaf1920c5c3504c5e938a327ef73b937 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 13:11:54 +0300
+Subject: [PATCH] Photos from a second stream, without stopping the viewfinder
+ (diting)
+
+The hardware ISP already makes the full size image of the viewfinder: ask it
+for the images of the photo next to it. The viewfinder has the framing of the
+photo, and goes on during the fusion.
+---
+ src/plasmacamera/worker.cpp | 315 ++++++++++++++++++++++++++++--------
+ src/plasmacamera/worker.h   |  17 ++
+ 2 files changed, 268 insertions(+), 64 deletions(-)
+
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 5f20cae..1d94119 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -96,6 +96,11 @@ static void setSmallCores(bool allowed)
+ #endif
+ }
+ 
++static bool searching(const libcamera::Request *request)
++{
++    return request->metadata().get(libcamera::controls::AfState).value_or(libcamera::controls::AfStateIdle) == libcamera::controls::AfStateScanning;
++}
++
+ static int burstLength(float mean)
+ {
+     return mean < 45 ? 15 : mean < 90 ? 8 : 4;
+@@ -200,7 +205,6 @@ void Worker::capture()
+     m_darkFrames = 0;
+     m_darkWait = 0;
+     m_darkMean = -1;
+-    m_focusing = false;
+     m_captureTime.start();
+ 
+     if (m_state != State::Running) {
+@@ -208,6 +212,21 @@ void Worker::capture()
+         return;
+     }
+ 
++    // From the second stream: the viewfinder already has the exposure and the
++    // focus (a search in progress is waited for)
++    if (m_stillStream) {
++        m_direct = true;
++        m_stillAsked = false;
++        m_stillQueued = 0;
++        setMode(CaptureMode::StillImage);
++        m_captureWatch->start();
++        if (!m_focusing) {
++            askStillImages();
++        }
++        return;
++    }
++    m_focusing = false;
++
+     // Full resolution not possible (buffers): take the photo from the viewfinder
+     if (!switchConfiguration(true)) {
+         qWarning() << "Still capture configuration failed, using the viewfinder";
+@@ -242,6 +261,7 @@ void Worker::endCapture()
+ {
+     m_captureWatch->stop();
+     m_stillConfig = false;
++    m_direct = false;
+     m_burst = false;
+     m_burstLength = 0;
+     m_burstFrames.clear();
+@@ -339,11 +359,19 @@ void Worker::requestNextFrame()
+     {
+         // Grab free request from m_freeQueue, if there are any available
+         const QMutexLocker lock(&m_freeMutex);
+-        if (m_freeQueue.isEmpty()) {
++        // During a photo from the second stream: its images only, and no more
++        // than needed (4 are always useful, the length comes with the first)
++        const bool still = m_direct && m_stillAsked;
++        if (still && !m_dark && m_stillQueued >= (m_burst ? (m_burstLength ? m_burstLength : 4) : 1)) {
++            return;
++        }
++        QQueue<libcamera::Request *> &queue = still ? m_stillFree : m_freeQueue;
++        if (queue.isEmpty()) {
+             return;
+         }
+ 
+-        request = m_freeQueue.dequeue();
++        request = queue.dequeue();
++        m_stillQueued += still;
+     }
+ 
+     // Clear request for usage
+@@ -389,8 +417,104 @@ void Worker::showFrame(const QVideoFrame &frame)
+     Q_EMIT viewFinderFrame(frame);
+ }
+ 
++void Worker::askStillImages()
++{
++    m_stillAsked = true;
++    for (int i = 0; i < 4; i++) {
++        requestNextFrame();
++    }
++}
++
++void Worker::endDirect()
++{
++    setMode(CaptureMode::ViewFinder);
++    endCapture();
++    for (int i = 0; i < 4; i++) {
++        requestNextFrame();
++    }
++}
++
++void Worker::collectDirect()
++{
++    libcamera::Request *request;
++    {
++        const QMutexLocker lock(&m_doneMutex);
++        if (m_doneQueue.isEmpty()) {
++            return;
++        }
++        // An image of the photo is left to collectBurst()
++        request = m_doneQueue.head();
++        if (!request->buffers().count(m_stillStream)) {
++            m_doneQueue.dequeue();
++        }
++    }
++    m_captureWatch->start();
++
++    // Viewfinder images queued before the photo, or during a focus search
++    if (request->buffers().count(m_stream)) {
++        m_focusing = searching(request);
++        if (m_framesInFlight < kMaxFramesInFlight) {
++            const QVideoFrame frame = nativeFrame(m_mappedBuffers[request->buffers().at(m_stream)].get());
++            if (frame.isValid()) {
++                showFrame(frame);
++            }
++        }
++        {
++            const QMutexLocker lock(&m_freeMutex);
++            m_freeQueue.enqueue(request);
++        }
++        if (!m_stillAsked && (!m_focusing || m_captureTime.elapsed() >= kFocusWaitMs)) {
++            askStillImages();
++        } else {
++            requestNextFrame();
++        }
++        return;
++    }
++
++    if (m_burst) {
++        collectBurst();
++        return;
++    }
++
++    // A single image
++    {
++        const QMutexLocker lock(&m_doneMutex);
++        m_doneQueue.dequeue();
++    }
++    const Image *source = m_mappedBuffers[request->buffers().at(m_stillStream)].get();
++    QImage image(m_stillSize, QImage::Format_RGB32);
++    fullRangeNV12ToBGRX(source->data(0).data(), source->data(1).data(), m_stillStride, image.width(), image.height(), image.bits(), image.bytesPerLine());
++    {
++        const QMutexLocker lock(&m_freeMutex);
++        m_stillFree.enqueue(request);
++    }
++    endDirect();
++    QQueue<QImage> result;
++    result.enqueue(std::move(image));
++    Q_EMIT stillCaptureFrames(result);
++}
++
+ void Worker::processRequestDataAndEmit()
+ {
++    if (m_direct && m_mode == CaptureMode::StillImage) {
++        collectDirect();
++        return;
++    }
++
++    // Images of a photo that came after its end
++    if (m_stillStream) {
++        const QMutexLocker lock(&m_doneMutex);
++        const QMutexLocker lockFree(&m_freeMutex);
++        for (auto it = m_doneQueue.begin(); it != m_doneQueue.end();) {
++            if ((*it)->buffers().count(m_stillStream)) {
++                m_stillFree.enqueue(*it);
++                it = m_doneQueue.erase(it);
++            } else {
++                ++it;
++            }
++        }
++    }
++
+     if (m_burst && m_stillConfig && m_mode == CaptureMode::StillImage && collectBurst()) {
+         return;
+     }
+@@ -415,6 +539,7 @@ void Worker::processRequestDataAndEmit()
+         if (!request) {
+             return;
+         }
++        m_focusing = searching(request);
+         QVideoFrame frame;
+         if (m_framesInFlight < kMaxFramesInFlight && request->buffers().count(m_stream)) {
+             frame = nativeFrame(m_mappedBuffers[request->buffers().at(m_stream)].get());
+@@ -494,7 +619,7 @@ QVideoFrame Worker::nativeFrame(const Image *image) const
+ 
+ bool Worker::collectBurst()
+ {
+-    const bool nv12 = !getNativeFormats().contains(m_format) && m_converter.isFullRangeNV12();
++    const bool nv12 = m_direct || (!getNativeFormats().contains(m_format) && m_converter.isFullRangeNV12());
+     const bool rgb = m_format == libcamera::formats::ABGR8888 || m_format == libcamera::formats::XBGR8888;
+     if (!nv12 && !rgb) {
+         m_burst = false;
+@@ -510,14 +635,15 @@ bool Worker::collectBurst()
+         request = m_doneQueue.dequeue();
+     }
+     m_captureWatch->start();
+-    m_focusing = request->metadata().get(libcamera::controls::AfState).value_or(libcamera::controls::AfStateIdle) == libcamera::controls::AfStateScanning;
++    m_focusing = searching(request);
+ 
+-    if (request->buffers().count(m_stream)) {
+-        libcamera::FrameBuffer *buffer = request->buffers().at(m_stream);
++    libcamera::Stream *stream = m_direct ? m_stillStream : m_stream;
++    if (request->buffers().count(stream)) {
++        libcamera::FrameBuffer *buffer = request->buffers().at(stream);
+         Image *image = m_mappedBuffers[buffer].get();
+         const uint8_t *data = image->data(0).data();
+-        const int width = m_size.width(), height = m_size.height();
+-        const size_t stride = nv12 ? m_converter.stride() : buffer->metadata().planes()[0].bytesused / height;
++        const int width = m_direct ? m_stillSize.width() : m_size.width(), height = m_direct ? m_stillSize.height() : m_size.height();
++        const size_t stride = m_direct ? m_stillStride : nv12 ? m_converter.stride() : buffer->metadata().planes()[0].bytesused / height;
+ 
+         m_stillFrame++;
+         if (m_dark) {
+@@ -534,7 +660,8 @@ bool Worker::collectBurst()
+             const float mean = nv12 ? Fusion::meanLuma(data, stride, width, height, 32)
+                                     : Fusion::meanLuma(data + 1, stride, (width - 1) * 4, height, 32);
+             const bool stable = m_burstMean >= 0 && std::abs(mean - m_burstMean) <= 0.5f + 0.02f * mean;
+-            if (((m_stillFrame > kStillFrames + 1 && stable) || m_stillFrame >= kSettleFrames) && (!m_focusing || m_captureTime.elapsed() >= kFocusWaitMs)) {
++            // The second stream has the settled exposure of the viewfinder
++            if (m_direct || ((m_stillFrame > kStillFrames + 1 && stable) || m_stillFrame >= kSettleFrames) && (!m_focusing || m_captureTime.elapsed() >= kFocusWaitMs)) {
+                 m_burstLength = burstLength(mean);
+             }
+             m_burstMean = mean;
+@@ -547,7 +674,7 @@ bool Worker::collectBurst()
+ 
+     {
+         const QMutexLocker lock(&m_freeMutex);
+-        m_freeQueue.enqueue(request);
++        (m_direct ? m_stillFree : m_freeQueue).enqueue(request);
+     }
+ 
+     bool complete = m_burstLength && static_cast<int>(m_burstFrames.size()) >= m_burstLength;
+@@ -563,8 +690,21 @@ bool Worker::collectBurst()
+         complete = m_darkFrames >= kDarkFrames || m_darkWait >= kDarkWait;
+     }
+ 
++    if (!complete && m_direct) {
++        // As many as useful: none is left in the camera when the HDR starts
++        for (int i = 0; i < 4; i++) {
++            requestNextFrame();
++        }
++    }
++
+     if (complete) {
+         m_dark = false;
++        if (m_direct) {
++            // The viewfinder goes on during the fusion
++            fuseBurst();
++            endDirect();
++            return true;
++        }
+         setMode(CaptureMode::None);
+         fuseBurst();
+         QMetaObject::invokeMethod(this, [this]() {
+@@ -583,6 +723,7 @@ void Worker::fuseBurst()
+     Fusion::Options options;
+     options.darkFrames = m_darkFrames;
+     options.darkStops = kDarkStops;
++    qInfo() << "Burst captured in" << m_captureTime.elapsed() << "ms";
+     m_fusionThread = QThread::create([this, options, frames = std::move(m_burstFrames)]() {
+         setSmallCores(true); // a new thread has the affinity of its parent
+         QImage image(frames[0].width, frames[0].height, QImage::Format_RGB32);
+@@ -608,7 +749,7 @@ bool Worker::processRequestData()
+         }
+         request = m_doneQueue.dequeue();
+     }
+-    m_focusing = request->metadata().get(libcamera::controls::AfState).value_or(libcamera::controls::AfStateIdle) == libcamera::controls::AfStateScanning;
++    m_focusing = searching(request);
+ 
+     if (!request->buffers().count(m_stream)) {
+         // Return request to the free queue for new requests
+@@ -652,11 +793,25 @@ bool Worker::startViewFinder()
+      * the Viewfinder config because it appears that the higher resource usage of StillCapture
+      * makes app more unstable (it could also be related to the demands of restarting the camera)
+      */
+-    m_config = m_camera->generateConfiguration({m_stillConfig ? libcamera::StreamRole::StillCapture
+-                                                              : libcamera::StreamRole::Viewfinder});
+-
+-    if (!configure()) {
+-        return false;
++    bool configured = false;
++    if (!m_stillConfig) {
++        // The hardware ISP can give the photos next to the viewfinder
++        m_config = m_camera->generateConfiguration({libcamera::StreamRole::Viewfinder, libcamera::StreamRole::StillCapture});
++        if (m_config && m_config->size() == 2) {
++            configured = configure();
++            if (!configured) {
++                qWarning() << "No second stream for the photos";
++                unsetError();
++                freeBuffers();
++            }
++        }
++    }
++    if (!configured) {
++        m_config = m_camera->generateConfiguration({m_stillConfig ? libcamera::StreamRole::StillCapture
++                                                                  : libcamera::StreamRole::Viewfinder});
++        if (!configure()) {
++            return false;
++        }
+     }
+ 
+     // Connect signal for when a frame request is complete
+@@ -670,6 +825,10 @@ bool Worker::startViewFinder()
+ 
+     // Add all requests
+     for (std::unique_ptr<libcamera::Request> &request : m_requests) {
++        // Those of the photos wait
++        if (m_stillStream && request->buffers().count(m_stillStream)) {
++            continue;
++        }
+         // The first images of a photo as well: chosen subject, exposure value
+         m_settings.set(request->controls());
+         if (int ret = m_camera->queueRequest(request.get()); ret < 0) {
+@@ -700,23 +859,7 @@ void Worker::stopViewFinder(bool release)
+         m_camera->requestCompleted.disconnect(this);
+     }
+ 
+-    // Must be cleared before following variables are cleared
+-    m_requests.clear();
+-
+-    m_config.reset();
+-
+-    if (m_allocator) {
+-        m_allocator->free(m_stream);
+-        delete m_allocator;
+-        m_allocator = nullptr;
+-    }
+-
+-    m_mappedBuffers.clear();
+-
+-    {
+-        const QMutexLocker lock(&m_freeMutex);
+-        m_freeQueue.clear();
+-    }
++    freeBuffers();
+ 
+     /*
+      * A CaptureEvent may have been posted before we stopped the camera,
+@@ -745,6 +888,30 @@ void Worker::stopViewFinder(bool release)
+     m_camera.reset();
+ }
+ 
++void Worker::freeBuffers()
++{
++    // Must be cleared before following variables are cleared
++    m_requests.clear();
++
++    m_config.reset();
++
++    if (m_allocator) {
++        m_allocator->free(m_stream);
++        if (m_stillStream) {
++            m_allocator->free(m_stillStream);
++        }
++        delete m_allocator;
++        m_allocator = nullptr;
++    }
++    m_stillStream = nullptr;
++
++    m_mappedBuffers.clear();
++
++    const QMutexLocker lock(&m_freeMutex);
++    m_freeQueue.clear();
++    m_stillFree.clear();
++}
++
+ void Worker::setState(const State state)
+ {
+     // handles sending the signals for state changes
+@@ -865,8 +1032,10 @@ bool Worker::configure()
+     // cameras larger than that. Widths are kept to multiples of 64 pixels:
+     // the GPU cannot import some other output buffers (1400x1050 on the
+     // diting macro camera: eglCreateImageKHR fails)
+-    if (!m_stillConfig && streamConfig.size.width > kViewfinderMaxWidth) {
+-        const libcamera::Size def = streamConfig.size;
++    // With the photos in a second stream, the viewfinder has their framing
++    const bool two = m_config->size() == 2;
++    if (two || (!m_stillConfig && streamConfig.size.width > kViewfinderMaxWidth)) {
++        const libcamera::Size def = m_config->at(two ? 1 : 0).size;
+         libcamera::Size best;
+         for (const libcamera::Size &size : streamConfig.formats().sizes(streamConfig.pixelFormat)) {
+             const double a = static_cast<double>(size.width) * def.height;
+@@ -907,6 +1076,9 @@ bool Worker::configure()
+         } else {
+             streamConfig.size = largest;
+         }
++        if (two) {
++            m_config->at(1).size = largest;
++        }
+         libcamera::SensorConfiguration sensor;
+         sensor.bitDepth = 10;
+         sensor.analogCrop = m_settings.zoomCrop();
+@@ -940,6 +1112,15 @@ bool Worker::configure()
+     }
+ 
+     m_stream = m_config->at(0).stream();
++    if (two && m_config->size() == 2) {
++        const libcamera::StreamConfiguration &still = m_config->at(1);
++        if (still.pixelFormat == libcamera::formats::NV12 && still.size.width >= streamConfig.size.width) {
++            m_stillStream = still.stream();
++            m_stillSize = QSize(still.size.width, still.size.height);
++            m_stillStride = still.stride;
++            qDebug() << "Photos from a second stream:" << still.toString();
++        }
++    }
+ 
+     ret = setFormat(QSize(static_cast<int>(streamConfig.size.width), static_cast<int>(streamConfig.size.height)),
+                     streamConfig.pixelFormat,
+@@ -995,40 +1176,46 @@ int Worker::createRequests()
+     // FrameBufferAllocator creates FrameBuffer instances that can be used by libcamera to store frames
+     m_allocator = new libcamera::FrameBufferAllocator(m_camera);
+ 
+-    int ret = m_allocator->allocate(m_stream);
+-    if (ret < 0) {
+-        qWarning() << "Can't allocate buffers";
+-        return ret;
++    std::vector<libcamera::Stream *> streams{m_stream};
++    if (m_stillStream) {
++        streams.push_back(m_stillStream);
+     }
+ 
+-    const size_t allocated = m_allocator->buffers(m_stream).size();
+-    qDebug() << "Allocated" << allocated << "buffers for stream";
+-
+-    // using the created buffers we create a mapping from the buffer to an image
+-    for (const std::unique_ptr<libcamera::FrameBuffer> &buffer : m_allocator->buffers(m_stream)) {
+-        // Map memory buffers and cache the mappings
+-        std::unique_ptr<Image> image =
+-            Image::fromFrameBuffer(buffer.get(), Image::MapMode::ReadOnly);
+-        if (!image) {
+-            return -ENOMEM;
+-        }
+-
+-        m_mappedBuffers[buffer.get()] = std::move(image);
+-
+-        // Create request from the buffer
+-        std::unique_ptr<libcamera::Request> request = m_camera->createRequest();
+-        if (!request) {
+-            qWarning() << "Can't create request";
+-            return -ENOMEM;
+-        }
+-        ret = request->addBuffer(m_stream, buffer.get());
++    for (libcamera::Stream *stream : streams) {
++        int ret = m_allocator->allocate(stream);
+         if (ret < 0) {
+-            qWarning() << "Can't set buffer for request";
++            qWarning() << "Can't allocate buffers";
+             return ret;
+         }
+-        qDebug() << "Added new request: " << request->toString();
+ 
+-        m_requests.push_back(std::move(request));
++        // using the created buffers we create a mapping from the buffer to an image
++        for (const std::unique_ptr<libcamera::FrameBuffer> &buffer : m_allocator->buffers(stream)) {
++            // Map memory buffers and cache the mappings
++            std::unique_ptr<Image> image =
++                Image::fromFrameBuffer(buffer.get(), Image::MapMode::ReadOnly);
++            if (!image) {
++                return -ENOMEM;
++            }
++
++            m_mappedBuffers[buffer.get()] = std::move(image);
++
++            // Create request from the buffer
++            std::unique_ptr<libcamera::Request> request = m_camera->createRequest();
++            if (!request) {
++                qWarning() << "Can't create request";
++                return -ENOMEM;
++            }
++            ret = request->addBuffer(stream, buffer.get());
++            if (ret < 0) {
++                qWarning() << "Can't set buffer for request";
++                return ret;
++            }
++
++            if (stream == m_stillStream) {
++                m_stillFree.enqueue(request.get());
++            }
++            m_requests.push_back(std::move(request));
++        }
+     }
+ 
+     return 0;
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index 1df32da..14eb381 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -139,6 +139,10 @@ private:
+     void requestComplete(libcamera::Request *request);
+     QVideoFrame nativeFrame(const Image *image) const; // from the NV12 of the hardware ISP
+     void recycleRequest(libcamera::Request *request);
++    void askStillImages();
++    void collectDirect(); // photo from the second stream
++    void endDirect();
++    void freeBuffers();
+     bool collectBurst(); // true when the frame was for the burst of a photo
+     void fuseBurst();
+     bool processRequestData(); // false without a new image. Convert buffers to QImage stored at m_image
+@@ -187,6 +191,19 @@ private:
+     std::vector<Fusion::Frame> m_burstFrames;
+     QThread *m_fusionThread = nullptr;
+ 
++    /*
++     * Full size stream next to the viewfinder one, when the camera has it: a
++     * photo is then taken without stopping anything. Its requests are only
++     * queued for a photo.
++     */
++    libcamera::Stream *m_stillStream{};
++    QSize m_stillSize;
++    unsigned int m_stillStride = 0;
++    QQueue<libcamera::Request *> m_stillFree;
++    bool m_direct = false; // photo in progress on that stream
++    bool m_stillAsked = false; // its images are being asked for
++    int m_stillQueued = 0;
++
+     libcamera::Stream *m_stream{};
+     libcamera::FrameBufferAllocator *m_allocator{};
+     std::map<libcamera::FrameBuffer *, std::unique_ptr<Image>> m_mappedBuffers;
+-- 
+2.43.0
+

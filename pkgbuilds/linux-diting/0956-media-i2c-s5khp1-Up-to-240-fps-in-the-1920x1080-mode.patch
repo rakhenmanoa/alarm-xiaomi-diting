@@ -1,0 +1,44 @@
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 20:30:00 +0300
+Subject: [PATCH] media: i2c: s5khp1: Up to 240 fps in the 1920x1080 mode
+
+The register table of the 240 fps mode only differs from the one at 120 fps by
+the frame length: let VBLANK go down to it.
+---
+--- a/drivers/media/i2c/s5khp1.c
++++ b/drivers/media/i2c/s5khp1.c
+@@ -119,6 +119,7 @@
+ 	u32 height;			/* Frame height in pixels */
+ 	u32 hts;			/* Horizontal timing size */
+ 	u32 vts;			/* Default vertical timing size */
++	u32 vts_min;			/* Shortest one, 0: the default */
+ 	u32 exposure;			/* Default exposure value */
+ 	u32 pixel_rate;			/* Pixel array rate: hts * vts * fps */
+ 	u32 again_max;			/* Analogue gain limit of the mode */
+@@ -227,11 +228,15 @@
+ 		.table = "mode5",
+ 	},
+ 	{
+-		/* binned 16:9, 120 fps */
++		/*
++		 * binned 16:9, 120 fps, and up to 240 with less blanking: the
++		 * table of the 240 fps mode only has another frame length
++		 */
+ 		.width = 1920,
+ 		.height = 1080,
+ 		.hts = 4352,
+ 		.vts = 2606,
++		.vts_min = 1302,
+ 		.exposure = 2500,
+ 		.pixel_rate = 1360957440,
+ 		.again_max = S5KHP1_AGAIN_MAX,
+@@ -335,7 +340,8 @@
+ 	__v4l2_ctrl_modify_range(s5khp1->hblank, hblank, hblank, 1, hblank);
+ 
+ 	vblank = mode->vts - mode->height;
+-	__v4l2_ctrl_modify_range(s5khp1->vblank, vblank,
++	__v4l2_ctrl_modify_range(s5khp1->vblank,
++				 (mode->vts_min ?: mode->vts) - mode->height,
+ 				 S5KHP1_VTS_MAX - mode->height, 1, vblank);
+ 	__v4l2_ctrl_s_ctrl(s5khp1->vblank, vblank);
+ 

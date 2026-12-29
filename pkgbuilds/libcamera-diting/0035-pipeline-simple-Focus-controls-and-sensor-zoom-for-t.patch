@@ -1,0 +1,259 @@
+From bd0644ab2183732fe01d31aac10d9bd201f08ea3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 07:20:16 +0300
+Subject: [PATCH] pipeline: simple: Focus controls and sensor zoom for the BPS
+ path
+
+AfMode, LensPosition, AfMetering and AfWindows, in the units of the
+software ISP, for the contrast autofocus of the BPS path: tap to focus and
+manual focus had gone with the software ISP.
+
+2x zoom of the S5KHP1: a mode with the size of the whole array one reads
+its centre half with 2x2 binning. ScalerCrop announces it, sensorConfig
+selects it, and it has its own parameter block (lens shading).
+---
+ src/libcamera/pipeline/simple/simple.cpp | 162 +++++++++++++++++++++--
+ 1 file changed, 152 insertions(+), 10 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 8e8c5bb..ffcecf4 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -345,6 +345,8 @@ public:
+ 	 * best three, refocus when the scene has changed and is steady again.
+ 	 */
+ 	enum class BpsAfState { Off, Scan, Locked };
++	static constexpr int kBpsAfScale = 10000;
++	static constexpr Rectangle kBpsAfCentre{ 3333, 3333, 3334, 3334 };
+ 	void bpsAfStart();
+ 	void bpsAfProcess(const FrameBuffer *buffer);
+ 	bool bpsAfMeasure(const FrameBuffer *buffer, double *focus, double *mean);
+@@ -352,6 +354,14 @@ public:
+ 	void bpsAfBeginScan();
+ 	void bpsAfLock(int32_t position, double focus, double mean, const char *how);
+ 	BpsAfState bpsAfState_ = BpsAfState::Off;
++	/*
++	 * AfMode (continuous or manual), LensPosition (0 to 100 over the range
++	 * of the lens) and AfWindows (1/10000 of the image), as the software
++	 * ISP has them. Kept over a reconfiguration.
++	 */
++	void bpsAfControls(const ControlList &controls);
++	bool bpsAfManual_ = false;
++	Rectangle bpsAfWindow_ = kBpsAfCentre;
+ 	int32_t bpsAfMin_ = 0;
+ 	int32_t bpsAfMax_ = 0;
+ 	int32_t bpsAfStep_ = 1;
+@@ -402,6 +412,16 @@ public:
+ 	 */
+ 	void bpsAwbLoad();
+ 	std::string bpsFile(const std::string &stem, const Size *size) const;
++	/*
++	 * Mode of the sensor with the same size as another one but a smaller
++	 * part of the array (2x zoom of the S5KHP1), chosen by the application
++	 * with CameraConfiguration::sensorConfig. ScalerCrop announces it: its
++	 * minimum is the part read by that mode, its maximum the whole array.
++	 */
++	void setSensorCrop(const CameraConfiguration &config, const Size &sensorSize);
++	bool sensorZoom_ = false;
++	Rectangle sensorZoomCrop_;
++	Size sensorZoomSize_;
+ 	void bpsAwbApply();
+ 	void bpsParamsSend();
+ 	void bpsAeMeasure(const FrameBuffer *buffer);
+@@ -831,13 +851,46 @@ int SimpleCameraData::init()
+ 			if (bps_ && m2m && pipe->bpsScaler())
+ 				ipe_ = m2m->setScaler(pipe->bpsScaler());
+ 
+-			if (bps_)
+-				controlInfo_ = ControlInfoMap(
+-					ControlInfoMap::Map{
+-						{ &controls::AeEnable, ControlInfo(false, true, true) },
+-						{ &controls::ExposureValue, ControlInfo(-6.0f, 4.0f, 0.0f) },
+-					},
+-					controls::controls);
++			if (bps_) {
++				ControlInfoMap::Map map{
++					{ &controls::AeEnable, ControlInfo(false, true, true) },
++					{ &controls::ExposureValue, ControlInfo(-6.0f, 4.0f, 0.0f) },
++				};
++				if (sensor_->focusLens()) {
++					map[&controls::LensPosition] = ControlInfo(0.0f, 100.0f, 20.0f);
++					map[&controls::AfMode] = ControlInfo(
++						{ { ControlValue(controls::AfModeManual),
++						    ControlValue(controls::AfModeContinuous) } },
++						ControlValue(controls::AfModeContinuous));
++					map[&controls::AfMetering] = ControlInfo(
++						controls::AfMeteringValues,
++						ControlValue(controls::AfMeteringAuto));
++					map[&controls::AfWindows] = ControlInfo(
++						Rectangle{},
++						Rectangle(0, 0, kBpsAfScale, kBpsAfScale),
++						Rectangle{});
++				}
++
++				/* Known by its parameter block, for the centre half of the array */
++				sensorZoom_ = true;
++				for (unsigned int code : sensor_->mbusCodes()) {
++					for (const Size &size : sensor_->sizes(code)) {
++						const std::string file = bpsFile("bps-params", &size);
++						if (file.find("-zoom.bin") != std::string::npos)
++							sensorZoomSize_ = size;
++					}
++				}
++				sensorZoom_ = false;
++				Rectangle array;
++				if (!sensorZoomSize_.isNull() &&
++				    !sensor_->device()->getSelection(0, V4L2_SEL_TGT_CROP_BOUNDS, &array)) {
++					sensorZoomCrop_ = Rectangle(array.width / 4, array.height / 4,
++								    array.width / 2, array.height / 2);
++					map[&controls::ScalerCrop] =
++						ControlInfo(sensorZoomCrop_, array, array);
++				}
++				controlInfo_ = ControlInfoMap(std::move(map), controls::controls);
++			}
+ 		}
+ 	}
+ 
+@@ -1372,6 +1425,31 @@ void SimpleCameraData::bpsAeStart()
+  * BPS files of the sensor: /lib/firmware/<stem>-<model>[-<w>x<h>].bin first,
+  * then the same name without the model (main camera files of before).
+  */
++void SimpleCameraData::setSensorCrop(const CameraConfiguration &config, const Size &sensorSize)
++{
++	/* Setting the format went back to the whole array */
++	sensorZoom_ = false;
++	if (!config.sensorConfig || sensorZoomCrop_.isNull() ||
++	    sensorSize != sensorZoomSize_ ||
++	    config.sensorConfig->analogCrop.width > sensorZoomCrop_.width)
++		return;
++
++	Rectangle crop = sensorZoomCrop_;
++	V4L2Subdevice *subdev = sensor_->device();
++	int ret = subdev->setSelection(0, V4L2_SEL_TGT_CROP, &crop);
++	if (ret || crop != sensorZoomCrop_) {
++		LOG(SimplePipeline, Warning)
++			<< "The sensor driver has no 2x zoom mode, whole array used";
++		return;
++	}
++
++	/* Another frame length: read the control limits again */
++	subdev->updateControlInfo();
++	sensorZoom_ = true;
++	LOG(SimplePipeline, Info) << "Sensor zoom: " << crop;
++	return;
++}
++
+ std::string SimpleCameraData::bpsFile(const std::string &stem, const Size *size) const
+ {
+ 	std::string model = sensor_->model();
+@@ -1381,6 +1459,13 @@ std::string SimpleCameraData::bpsFile(const std::string &stem, const Size *size)
+ 						std::to_string(size->height)
+ 				      : "";
+ 
++	/* The part of the array has its own lens shading */
++	if (sensorZoom_ && size) {
++		const std::string zoom = "/lib/firmware/" + stem + "-" + model + dims + "-zoom.bin";
++		if (std::ifstream(zoom).good())
++			return zoom;
++	}
++
+ 	for (const std::string &name : { "/lib/firmware/" + stem + "-" + model + dims + ".bin",
+ 					 "/lib/firmware/" + stem + dims + ".bin" }) {
+ 		if (std::ifstream(name).good())
+@@ -2040,8 +2125,10 @@ bool SimpleCameraData::bpsAfMeasure(const FrameBuffer *buffer, double *focus, do
+ 		return false;
+ 
+ 	const uint8_t *y = map.planes()[0].data();
+-	const unsigned int x0 = width / 3, x1 = 2 * width / 3;
+-	const unsigned int y0 = height / 3, y1 = 2 * height / 3;
++	const unsigned int x0 = width * bpsAfWindow_.x / kBpsAfScale;
++	const unsigned int x1 = width * (bpsAfWindow_.x + bpsAfWindow_.width) / kBpsAfScale;
++	const unsigned int y0 = height * bpsAfWindow_.y / kBpsAfScale;
++	const unsigned int y1 = height * (bpsAfWindow_.y + bpsAfWindow_.height) / kBpsAfScale;
+ 	const unsigned int stepY = std::max((y1 - y0) / 96, 1u);
+ 	uint64_t sum = 0, edge = 0;
+ 	unsigned int n = 0;
+@@ -2104,8 +2191,60 @@ void SimpleCameraData::bpsAfLock(int32_t position, double focus, double mean,
+ 		<< " positions, " << ms << " ms)";
+ }
+ 
++void SimpleCameraData::bpsAfControls(const ControlList &controls)
++{
++	if (bpsAfState_ == BpsAfState::Off)
++		return;
++
++	/* A control that is not in the request keeps its value */
++	const auto mode = controls.get(controls::AfMode);
++	const bool manual = mode ? *mode == controls::AfModeManual : bpsAfManual_;
++	const auto position = controls.get(controls::LensPosition);
++	if (manual && position) {
++		const int32_t lens = bpsAfMin_ +
++				     std::lround(std::clamp(*position, 0.0f, 100.0f) / 100 *
++						 (bpsAfMax_ - bpsAfMin_));
++		if (lens != bpsAfPos_ || !bpsAfManual_) {
++			bpsAfMove(lens);
++			bpsAfLastGood_ = bpsAfPos_;
++			bpsAfState_ = BpsAfState::Locked;
++			LOG(SimplePipeline, Debug)
++				<< "BPS autofocus: lens at " << bpsAfPos_ << " (manual)";
++		}
++	}
++
++	/* The window chosen by the application, or the centre */
++	Rectangle window = bpsAfWindow_;
++	const auto windows = controls.get(controls::AfWindows);
++	const auto metering = controls.get(controls::AfMetering);
++	if (metering && *metering == controls::AfMeteringAuto) {
++		window = kBpsAfCentre;
++	} else if (metering && windows && !windows->empty() && !(*windows)[0].isNull()) {
++		constexpr int kMin = kBpsAfScale / 20;
++		window = (*windows)[0];
++		window.width = std::clamp<int>(window.width, kMin, kBpsAfScale);
++		window.height = std::clamp<int>(window.height, kMin, kBpsAfScale);
++		window.x = std::clamp<int>(window.x, 0, kBpsAfScale - window.width);
++		window.y = std::clamp<int>(window.y, 0, kBpsAfScale - window.height);
++	}
++
++	const bool search = !manual && (bpsAfManual_ || window != bpsAfWindow_);
++	bpsAfManual_ = manual;
++	bpsAfWindow_ = window;
++	if (search) {
++		LOG(SimplePipeline, Info) << "BPS autofocus: focus window " << window;
++		bpsAfRestarts_ = 0;
++		bpsAfNoPeak_ = 0;
++		bpsAfRetry_ = 0;
++		bpsAfBeginScan();
++	}
++}
++
+ void SimpleCameraData::bpsAfProcess(const FrameBuffer *buffer)
+ {
++	if (bpsAfManual_)
++		return;
++
+ 	if (bpsAfWait_) {
+ 		bpsAfWait_--;
+ 		return;
+@@ -3152,6 +3291,7 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	data->bpsInputSize_ = pipeConfig->captureSize;
+ 	if (ret < 0)
+ 		return ret;
++	data->setSensorCrop(*config, pipeConfig->sensorSize);
+ 
+ 	/* Configure the video node, taking into account any Bayer pattern change. */
+ 	V4L2PixelFormat videoFormat;
+@@ -3405,8 +3545,10 @@ int SimplePipelineHandler::queueRequestDevice(Camera *camera, Request *request)
+ 		}
+ 	}
+ 
+-	if (data->bps_)
++	if (data->bps_) {
+ 		data->bpsAeControls(request->controls());
++		data->bpsAfControls(request->controls());
++	}
+ 
+ 	data->frameInfo_.create(request, metadataRequired);
+ 	if (data->useConversion_) {
+-- 
+2.43.0
+
