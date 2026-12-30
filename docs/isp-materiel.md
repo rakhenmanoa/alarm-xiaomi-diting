@@ -1257,3 +1257,17 @@ principale, 4K à 30 images/s, sans le zoom 2× du capteur (zoom numérique seul
   1 Go (à la prochaine session). Koko : pointe à 1,6 Go.
 - **Limites** : l'objectif ne donne presque rien de plus fin que le 50 Mpx ou le zoom 2× (mesures plus haut). Essayé en intérieur sombre
   et téléphone posé seulement ; pas encore dehors, ni à la main.
+
+## Balance des blancs dehors (30 déc. 2026)
+
+libcamera 0053. Jusque-là, la moyenne de l'image devait être grise. Dehors, avec beaucoup de ciel, l'ultra grand-angle retirait du
+bleu : sur des cailloux gris, 221/226/198 en R/V/B, contre 208/212/221 sur la principale au même moment (un peu trop bleu).
+
+- Seules comptent les couleurs qu'un blanc ou un gris peut avoir à la lumière du jour, près de la ligne des lumières du capteur
+  (`bps-ccm.bin`), entre 4300 et 8000 K environ. S'il n'y en a pas : 5500 K, qui pèse toujours 10 % de l'image.
+- Choix par l'indice de luminosité (temps de pose × gain) : jour sous 220, moyenne grise au-dessus de 300, mélange entre les deux.
+- Calcul rejoué sur la paire de photos : 5554 K et 5626 K pour les deux caméras, sans lien entre elles.
+- Sur le téléphone, forte lumière simulée (`LIBCAMERA_QCOM_BPS_BRIGHTNESS=110`) : stable en 5 à 6 corrections, sans oscillation. En
+  intérieur, rien ne change. Pas encore vu dehors.
+
+Photos 200 Mpx prises dehors à la main : calage de 97 à 99 %, à peine plus nettes que la photo de 12 Mpx agrandie.

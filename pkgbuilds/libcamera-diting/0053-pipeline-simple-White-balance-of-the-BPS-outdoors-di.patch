@@ -1,0 +1,191 @@
+From 4c4d62d331312da22f9d2a009b996ffd9ddca0b3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 15:34:53 +0300
+Subject: [PATCH] pipeline: simple: White balance of the BPS outdoors (diting)
+
+The mean of an image is not grey outdoors: with a lot of sky, the wide
+camera took a quarter of the blue away. Only the colours that a white or a
+grey may have in the light of the day are counted there, with the line of
+the lights of the sensor, and 5500 K when there are none.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 130 ++++++++++++++++++++---
+ 1 file changed, 118 insertions(+), 12 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 11a72e8..a94c98e 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -551,6 +551,9 @@ public:
+ 	 */
+ 	void bpsCcmLoad();
+ 	void bpsCcmUpdate();
++	double bpsBrightness() const;
++	std::optional<std::pair<double, double>>
++	bpsDaylight(const std::vector<std::array<float, 3>> &samples) const;
+ 	bool bpsCcm_ = false;
+ 	std::vector<float> bpsCcmLux_, bpsCcmMired_, bpsCcmTable_;
+ 	std::vector<std::array<float, 3>> bpsCcmLocus_;
+@@ -1630,6 +1633,99 @@ void SimpleCameraData::bpsAeStart()
+ 		<< (bpsVblank_ >= 0 ? ", longer frames in low light" : "");
+ }
+ 
++/*
++ * Brightness index as CamX counts it, about 78 per decade of exposure
++ * time x gain (1.03 per step): 100 for 0.6 ms at the lowest gain (sun).
++ */
++double SimpleCameraData::bpsBrightness() const
++{
++	/* For the tests: the sun is not always there */
++	static const char *forced = utils::secure_getenv("LIBCAMERA_QCOM_BPS_BRIGHTNESS");
++	if (forced)
++		return atof(forced);
++
++	const double eg = std::max(bpsLastExposureTime_, 1e-6) *
++			  std::max(1.0, static_cast<double>(bpsGain_) / std::max(bpsGainMin_, 1));
++	return 100.0 + 78.0 * std::log10(eg / 0.0006);
++}
++
++/*
++ * White balance outdoors: a mean of the image is not grey there, with the sky,
++ * the leaves or the earth. Only what may be white or grey under the light of
++ * the day counts, near the line of the lights of this sensor, and the light of
++ * the sun when there is nothing of the kind. Linear colours of the image, gives
++ * the gains of B and R for a gain of 1 on G.
++ */
++std::optional<std::pair<double, double>>
++SimpleCameraData::bpsDaylight(const std::vector<std::array<float, 3>> &samples) const
++{
++	constexpr double kSun = 182.0; /* mired, 5500 K */
++	constexpr double kSunShare = 0.1; /* of the image, that is always there */
++	const auto &m = bpsCcmCurrent_;
++	const double det = m[0] * (m[4] * m[8] - m[5] * m[7]) -
++			   m[1] * (m[3] * m[8] - m[5] * m[6]) +
++			   m[2] * (m[3] * m[7] - m[4] * m[6]);
++	if (!bpsCcm_ || std::abs(det) < 0.05 || samples.empty())
++		return std::nullopt;
++	const std::array<double, 9> back = {
++		(m[4] * m[8] - m[5] * m[7]) / det, (m[2] * m[7] - m[1] * m[8]) / det, (m[1] * m[5] - m[2] * m[4]) / det,
++		(m[5] * m[6] - m[3] * m[8]) / det, (m[0] * m[8] - m[2] * m[6]) / det, (m[2] * m[3] - m[0] * m[5]) / det,
++		(m[3] * m[7] - m[4] * m[6]) / det, (m[1] * m[6] - m[0] * m[7]) / det, (m[0] * m[4] - m[1] * m[3]) / det,
++	};
++
++	double all = 0, kept = 0, mireds = 0, tints = 0;
++	for (const auto &v : samples) {
++		const double light = std::min(0.3 * v[0] + 0.6 * v[1] + 0.1 * v[2], 0.5);
++		all += light;
++		/* As the sensor sees it, relative to G */
++		const double red = (back[0] * v[0] + back[1] * v[1] + back[2] * v[2]) / bpsWbGains_[2];
++		const double green = (back[3] * v[0] + back[4] * v[1] + back[5] * v[2]) / bpsWbGains_[0];
++		const double blue = (back[6] * v[0] + back[7] * v[1] + back[8] * v[2]) / bpsWbGains_[1];
++		if (red < 1e-4 || green < 1e-4 || blue < 1e-4)
++			continue;
++		const double x = std::log(red / green), y = std::log(blue / green);
++		double best = -1.0, mired = 0, tint = 0;
++		for (size_t i = 0; i + 1 < bpsCcmLocus_.size(); i++) {
++			const auto &a = bpsCcmLocus_[i], &b = bpsCcmLocus_[i + 1];
++			const double dx = b[0] - a[0], dy = b[1] - a[1];
++			const double len = dx * dx + dy * dy;
++			if (len <= 0)
++				continue;
++			double u = ((x - a[0]) * dx + (y - a[1]) * dy) / len;
++			u = std::clamp(u, i == 0 ? -1.5 : 0.0, i + 2 == bpsCcmLocus_.size() ? 2.0 : 1.0);
++			const double qx = x - a[0] - u * dx, qy = y - a[1] - u * dy;
++			const double d = std::hypot(qx, qy);
++			if (best < 0 || d < best) {
++				best = d;
++				mired = a[2] + u * (b[2] - a[2]);
++				tint = (dx * qy - dy * qx) / std::sqrt(len);
++			}
++		}
++		const double w = light * std::exp(-tint * tint / (0.08 * 0.08)) *
++				 std::clamp((mired - 118.0) / 15.0, 0.0, 1.0) *
++				 std::clamp((235.0 - mired) / 20.0, 0.0, 1.0);
++		kept += w;
++		mireds += w * mired;
++		tints += w * tint;
++	}
++	if (all <= 0)
++		return std::nullopt;
++
++	const double mired = (mireds + kSunShare * all * kSun) / (kept + kSunShare * all);
++	const double tint = std::clamp(tints / (kept + kSunShare * all), -0.05, 0.05);
++	size_t i = 0;
++	while (i + 2 < bpsCcmLocus_.size() && mired > bpsCcmLocus_[i + 1][2])
++		i++;
++	const auto &a = bpsCcmLocus_[i], &b = bpsCcmLocus_[i + 1];
++	const double u = (mired - a[2]) / (b[2] - a[2]), dx = b[0] - a[0], dy = b[1] - a[1];
++	const double len = std::hypot(dx, dy);
++	const double x = a[0] + u * dx - dy / len * tint, y = a[1] + u * dy + dx / len * tint;
++	LOG(SimplePipeline, Debug)
++		<< "BPS white balance: daylight of " << std::lround(1e6 / mired) << " K, tint "
++		<< tint << ", " << std::lround(100 * kept / all) << " % of the image";
++	return std::make_pair(std::exp(-y), std::exp(-x));
++}
++
+ /*
+  * BPS files of the sensor: /lib/firmware/<stem>-<model>[-<w>x<h>].bin first,
+  * then the same name without the model (main camera files of before).
+@@ -2166,13 +2262,7 @@ void SimpleCameraData::bpsCcmUpdate()
+ 	}
+ 	mired = std::max(mired, 50.0);
+ 
+-	/*
+-	 * Brightness index as CamX counts it, about 78 per decade of exposure
+-	 * time x gain (1.03 per step): 100 for 0.6 ms at the lowest gain (sun).
+-	 */
+-	const double eg = std::max(bpsLastExposureTime_, 1e-6) *
+-			  std::max(1.0, static_cast<double>(bpsGain_) / bpsGainMin_);
+-	const double lux = 100.0 + 78.0 * std::log10(eg / 0.0006);
++	const double lux = bpsBrightness();
+ 
+ 	auto locate = [](const std::vector<float> &v, double t, size_t *i, double *f) {
+ 		if (t <= v.front()) { *i = 0; *f = 0; return; }
+@@ -3601,6 +3691,10 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 		const double chroma = 1.0 / bpsChroma_;
+ 		double sr = 0, sg = 0, sb = 0;
+ 		unsigned int n = 0;
++		/* Outdoors by the brightness: grey world above 300, between the two from 220 */
++		const double inside = bpsCcm_ && bpsCcmLocus_.back()[2] > bpsCcmLocus_.front()[2] ?
++			std::clamp((bpsBrightness() - 220.0) / 80.0, 0.0, 1.0) : 1.0;
++		std::vector<std::array<float, 3>> samples;
+ 		for (unsigned int j = stepY / 2; j < height; j += stepY) {
+ 			const uint8_t *line = y + static_cast<size_t>(j) * stride;
+ 			const uint8_t *cl = uv + static_cast<size_t>(j / 2) * stride;
+@@ -3610,17 +3704,29 @@ void SimpleCameraData::bpsAeMeasure(const FrameBuffer *buffer)
+ 					continue;
+ 				const double U = (cl[(i & ~1u)] - 128.0) * chroma;
+ 				const double V = (cl[(i & ~1u) + 1] - 128.0) * chroma;
+-				sr += lin(Y + 1.402 * V);
+-				sg += lin(Y - 0.344 * U - 0.714 * V);
+-				sb += lin(Y + 1.772 * U);
++				const double r = lin(Y + 1.402 * V);
++				const double g = lin(Y - 0.344 * U - 0.714 * V);
++				const double b = lin(Y + 1.772 * U);
++				sr += r;
++				sg += g;
++				sb += b;
+ 				n++;
++				if (inside < 1.0)
++					samples.push_back({ static_cast<float>(r), static_cast<float>(g), static_cast<float>(b) });
+ 			}
+ 		}
+ 
+ 		if (n > count / 20 && sr > 0 && sb > 0) {
+ 			/* Damped steps: a sharp tone curve must not make it oscillate */
+-			const double kb = std::clamp(std::pow(sg / sb, 0.35), 0.9, 1.1);
+-			const double kr = std::clamp(std::pow(sg / sr, 0.35), 0.9, 1.1);
++			double stepB = std::log(sg / sb), stepR = std::log(sg / sr);
++			if (inside < 1.0) {
++				if (const auto day = bpsDaylight(samples)) {
++					stepB = inside * stepB + (1.0 - inside) * std::log(day->first * bpsWbGains_[0] / bpsWbGains_[1]);
++					stepR = inside * stepR + (1.0 - inside) * std::log(day->second * bpsWbGains_[0] / bpsWbGains_[2]);
++				}
++			}
++			const double kb = std::clamp(std::exp(0.35 * stepB), 0.9, 1.1);
++			const double kr = std::clamp(std::exp(0.35 * stepR), 0.9, 1.1);
+ 			LOG(SimplePipeline, Debug)
+ 				<< "BPS white balance: R/G " << sr / sg << ", B/G " << sb / sg
+ 				<< " over " << n << " samples";
+-- 
+2.43.0
+

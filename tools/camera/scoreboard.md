@@ -75,7 +75,7 @@ reprise du travail : [isp-reprise.md](../../docs/isp-reprise.md).
 | BPS comme convertisseur du gestionnaire `simple` | ✅ | patch 0017 ; par défaut pour les caméras qui ont un bloc (patch 0026) |
 | HP1 en 12 Mpx à 30 i/s | ✅ | `cam … role=viewfinder,pixelformat=NV12,width=4096,height=3072` |
 | Exposition automatique | ✅ | patch 0018 : mesure de l'image sortie, exposition puis gain ; trame allongée en basse lumière (0021, 60 i/s mini en 1080p) ; hautes lumières préservées (0028 : plus de 4 % de l'image ≥ 245 → plus sombre tant que la moyenne reste > 80, `LIBCAMERA_QCOM_BPS_AE_CLIP`) |
-| Balance des blancs automatique | ✅ | patch 0019 : moyenne grise, gains réécrits dans le bloc et renvoyés au pilote ; sur la courbe de tons du bloc, pas amortis (0023) |
+| Balance des blancs automatique | ✅ | patch 0019 : moyenne grise en intérieur, lumière du jour dehors (0053, 30 déc. 2026), gains réécrits dans le bloc et renvoyés au pilote ; sur la courbe de tons du bloc, pas amortis (0023) |
 | Matrice selon la température de couleur | ✅ | patch 0025, table `bps-ccm.bin` |
 | Autofocus | ✅ | contraste (0022, 0027) : montée depuis la position actuelle par pas de 1/12 de la course (doubles tant que tout est flou), vers l'infini d'abord, sommet d'une gaussienne, vérification de l'autre côté après une butée ; 130 à 900 ms, médiane ≈ 400 ms (avant : 1,5 à 2,5 s) ; nouvelle mise au point sur changement de cadrage (miniature 16 × 12, 15 %, `LIBCAMERA_QCOM_BPS_AF_SCENE`), nouvel essai 0,5 s après un échec ; `LIBCAMERA_QCOM_BPS_AF=0` le coupe |
 | plasma-camera | ✅ | aperçu 1920 × 1080 (60 à 120 i/s selon la lumière), autofocus, photo 12 Mpx en JPEG qualité 100 (`plasma-camera-diting` pkgrel 6) |
@@ -91,7 +91,7 @@ oublier. Sources en bas de page.
 
 | Fonction | État | Ce qu'il faudrait sous Linux |
 |---|:---:|---|
-| Regroupement de pixels HP1 (ChameleonCell : 16 en 1 → 12,5 Mpx, 4 en 1 → 50 Mpx, plein 200 Mpx) | 🟡 | 12,5 et 50 Mpx par l'ISP ; 200 Mpx par `plasma-camera-diting` 0040 (30 déc. 2026) : détail d'une image brute ajouté à la photo ordinaire ; à juger en plein jour |
+| Regroupement de pixels HP1 (ChameleonCell : 16 en 1 → 12,5 Mpx, 4 en 1 → 50 Mpx, plein 200 Mpx) | 🟡 | 12,5 et 50 Mpx par l'ISP ; 200 Mpx par `plasma-camera-diting` 0040 (30 déc. 2026) : détail d'une image brute ajouté à la photo ordinaire ; dehors, à peine plus net que 12 Mpx |
 | Zoom dans le capteur (recadrage 2×/4× sans perte, « in-sensor zoom ») | 🟡 | 2× ✅ sur la principale : `mode10`, patch noyau 0944, libcamera 0035 ; 4× pour les photos : noyau 0962, `plasma-camera-diting` 0040 (30 déc. 2026), presque pas plus fin que le 2× en intérieur, à juger en plein jour |
 | HDR décalé (Staggered HDR, 3 expositions, 100 dB) | ⬜ | trames multiples par canaux virtuels CSI, fusion (BPS/IFE HDR ou logiciel) |
 | Smart-ISO / Smart-ISO Pro (double gain de conversion) | ⬜ | registres du capteur ; Smart-ISO Pro = HDR vidéo par fusion des deux gains |
