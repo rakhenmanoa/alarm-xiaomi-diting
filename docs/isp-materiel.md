@@ -1167,7 +1167,7 @@ capteur depuis l'espace utilisateur, puis la fenêtre par les registres standard
   Le signal s'effondre à 0,25, là où s'arrête déjà le 2×. Côte à côte sur trois détails contrastés de la première scène, le 2× agrandi
   et le 4× montrent les mêmes contours, même en moyennant 32 images. Le bord en biais n'a rien donné (pas de bord exploitable).
 - À gain et pose égaux, le `mode0` est au moins aussi lumineux que le 2× : ne pas multiplier le gain par 4.
-- Conclusion provisoire : ni zoom 4× du capteur ni photo 200 Mpx pour l'instant. Reste à voir une mire ou une page imprimée bien éclairée.
+- Conclusion d'alors : rien à gagner. Fausse en plein soleil, voir « Photo 200 Mpx et zoom 4× ».
 
 ## Flash (29 déc. 2026)
 
@@ -1255,8 +1255,13 @@ principale, 4K à 30 images/s, sans le zoom 2× du capteur (zoom numérique seul
   `PLASMA_CAMERA_FINE=1` ne tient pas compte de la lumière (essais).
 - **Ouverture** : Qt refuse les images de plus de 256 Mo décodées ; `/usr/lib/environment.d/60-grandes-photos.conf` monte la limite à
   1 Go (à la prochaine session). Koko : pointe à 1,6 Go.
-- **Limites** : l'objectif ne donne presque rien de plus fin que le 50 Mpx ou le zoom 2× (mesures plus haut). Essayé en intérieur sombre
-  et téléphone posé seulement ; pas encore dehors, ni à la main.
+- **Quatre images brutes** depuis `plasma-camera-diting` 60 : chacune est calée à part sur la photo, puis elles sont moyennées. Le détail
+  est nettoyé en deux parts, la plus fine à part. Environ 3 s sans bouger, puis 18 s de calcul en arrière-plan ; 1,8 Go de mémoire.
+- **Détail réel, en plein soleil** (6 images brutes, morceaux de 256 pixels recalés deux à deux, ceux qui n'ont pas bougé écartés pour
+  ne pas compter le bruit fixe) : part commune à deux images 38 % entre 0,20 et 0,25 cycle par pixel, 20 % entre 0,25 et 0,30, 8 %
+  entre 0,30 et 0,35, 2 % au-delà. Le 50 Mpx s'arrête à 0,25 : il reste un peu de détail après, sous le bruit d'une seule image.
+  Les mesures précédentes, en intérieur sombre, ne le montraient pas.
+- **Limites** : le gain sur le 50 Mpx de l'appli n'a pas été comparé sur une même scène ; rien à gagner en faible lumière.
 
 ## Balance des blancs dehors (30 déc. 2026)
 
@@ -1270,4 +1275,4 @@ bleu : sur des cailloux gris, 221/226/198 en R/V/B, contre 208/212/221 sur la pr
 - Sur le téléphone, forte lumière simulée (`LIBCAMERA_QCOM_BPS_BRIGHTNESS=110`) : stable en 5 à 6 corrections, sans oscillation. En
   intérieur, rien ne change. Pas encore vu dehors.
 
-Photos 200 Mpx prises dehors à la main : calage de 97 à 99 %, à peine plus nettes que la photo de 12 Mpx agrandie.
+Photos 200 Mpx prises dehors à la main, avec une seule image brute : calage de 97 à 99 %, à peine plus nettes que la photo de 12 Mpx agrandie.

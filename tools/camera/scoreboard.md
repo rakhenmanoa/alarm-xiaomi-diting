@@ -91,7 +91,7 @@ oublier. Sources en bas de page.
 
 | Fonction | État | Ce qu'il faudrait sous Linux |
 |---|:---:|---|
-| Regroupement de pixels HP1 (ChameleonCell : 16 en 1 → 12,5 Mpx, 4 en 1 → 50 Mpx, plein 200 Mpx) | 🟡 | 12,5 et 50 Mpx par l'ISP ; 200 Mpx par `plasma-camera-diting` 0040 (30 déc. 2026) : détail d'une image brute ajouté à la photo ordinaire ; dehors, à peine plus net que 12 Mpx |
+| Regroupement de pixels HP1 (ChameleonCell : 16 en 1 → 12,5 Mpx, 4 en 1 → 50 Mpx, plein 200 Mpx) | 🟡 | 12,5 et 50 Mpx par l'ISP ; 200 Mpx par `plasma-camera-diting` 0040 (30 déc. 2026) : détail de quatre images brutes ajouté à la photo ordinaire ; bien plus fin que 12 Mpx au soleil, un peu plus que 50 selon la mesure |
 | Zoom dans le capteur (recadrage 2×/4× sans perte, « in-sensor zoom ») | 🟡 | 2× ✅ sur la principale : `mode10`, patch noyau 0944, libcamera 0035 ; 4× pour les photos : noyau 0962, `plasma-camera-diting` 0040 (30 déc. 2026), presque pas plus fin que le 2× en intérieur, à juger en plein jour |
 | HDR décalé (Staggered HDR, 3 expositions, 100 dB) | ⬜ | trames multiples par canaux virtuels CSI, fusion (BPS/IFE HDR ou logiciel) |
 | Smart-ISO / Smart-ISO Pro (double gain de conversion) | ⬜ | registres du capteur ; Smart-ISO Pro = HDR vidéo par fusion des deux gains |
