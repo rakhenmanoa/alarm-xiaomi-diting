@@ -1,4 +1,4 @@
-From 296e1c32b10f9a404e72153c8e0ec8ae6b1e9980 Mon Sep 17 00:00:00 2001
+From 463683426cc5a1b640ebb369c0c2d675dd88aeca Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 30 Dec 2026 14:28:28 +0300
 Subject: [PATCH] Photos of 200 MP and a finer 4x zoom (diting)
@@ -27,11 +27,11 @@ written, as a JPEG turned by its EXIF orientation.
  src/plasmacamera/largejpeg.h                  |  16 +
  src/plasmacamera/settings.cpp                 |   1 +
  src/plasmacamera/settings.h                   |   7 +-
- src/plasmacamera/worker.cpp                   | 159 +++-
- src/plasmacamera/worker.h                     |   9 +-
+ src/plasmacamera/worker.cpp                   | 192 +++-
+ src/plasmacamera/worker.h                     |  11 +-
  src/plasmacameramanager.cpp                   |  42 +-
  src/plasmacameramanager.h                     |   3 +-
- 19 files changed, 1443 insertions(+), 48 deletions(-)
+ 19 files changed, 1477 insertions(+), 49 deletions(-)
  create mode 100644 src/plasmacamera/detail.cpp
  create mode 100644 src/plasmacamera/detail.h
  create mode 100644 src/plasmacamera/largejpeg.cpp
@@ -128,7 +128,7 @@ index 8e60bbb..3be7a52 100644
  
              QQC2.ToolButton {
 diff --git a/src/contents/ui/camera/CameraPage.qml b/src/contents/ui/camera/CameraPage.qml
-index 65e15b5..54dae2b 100644
+index 65e15b5..8d027bc 100644
 --- a/src/contents/ui/camera/CameraPage.qml
 +++ b/src/contents/ui/camera/CameraPage.qml
 @@ -54,6 +54,14 @@ Kirigami.Page {
@@ -138,8 +138,8 @@ index 65e15b5..54dae2b 100644
 +    Connections {
 +        target: root.camera
 +        function onNotFine(dark: bool) {
-+            showPassiveNotification(dark ? i18n("Not enough light for 200 megapixels: ordinary photo")
-+                : i18n("Not enough free memory for 200 megapixels: ordinary photo"));
++            showPassiveNotification(dark ? i18n("Not enough light for this size: ordinary photo")
++                : i18n("Not enough free memory for this size: ordinary photo"));
 +        }
 +    }
 +
@@ -1551,7 +1551,7 @@ index 74166fd..590920f 100644
      bool m_sensorZoom = false;
      bool m_zoomLocked = false;
 diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
-index 5ea9af2..2a7fda8 100644
+index 5ea9af2..6b6b49b 100644
 --- a/src/plasmacamera/worker.cpp
 +++ b/src/plasmacamera/worker.cpp
 @@ -8,6 +8,8 @@
@@ -1563,7 +1563,7 @@ index 5ea9af2..2a7fda8 100644
  #include <sys/resource.h>
  #include <sys/syscall.h>
  #include <unistd.h>
-@@ -147,6 +149,13 @@ static bool searching(const libcamera::Request *request)
+@@ -147,6 +149,15 @@ static bool searching(const libcamera::Request *request)
   * many of 75, and the fusion needs about 1.6 GB with kHighBurst images.
   */
  static constexpr int kHighBurst = 5;
@@ -1574,10 +1574,12 @@ index 5ea9af2..2a7fda8 100644
 +static constexpr float kFineGain = 0.13f;
 +static constexpr int kFineMemoryMB = 2800, kFineZoomMemoryMB = 900;
 +static constexpr int kFineImages = 4; // together, half the noise
++static constexpr int kFineHalfImages = 3;
++static constexpr float kFineHalfGain = 0.255f; // four pixels in each: 16x
  static constexpr int kHighMemoryMB = 2600;
  
  static int availableMemoryMB()
-@@ -287,6 +296,8 @@ void Worker::capture()
+@@ -287,6 +298,8 @@ void Worker::capture()
      m_stillFrame = 0;
      m_burst = CameraSettings::self()->burstFusion();
      m_raw = CameraSettings::self()->rawPhotos();
@@ -1586,7 +1588,7 @@ index 5ea9af2..2a7fda8 100644
      m_burstLength = 0;
      m_burstMean = -1;
      m_burstFrames.clear();
-@@ -302,9 +313,12 @@ void Worker::capture()
+@@ -302,9 +315,12 @@ void Worker::capture()
          return;
      }
  
@@ -1600,27 +1602,31 @@ index 5ea9af2..2a7fda8 100644
          // About the light on the sensor, to know what the lamp adds
          m_beforeLamp = m_viewExposure > 0 ? std::pow(std::max(m_viewMean, 0.5f), 2.2f) / (m_viewExposure * m_viewGain) : 0;
          m_lamp = true; // lit once the camera is ready
-@@ -354,6 +368,30 @@ void Worker::capture()
+@@ -354,10 +370,38 @@ void Worker::capture()
      lightLamp();
  }
  
 +int Worker::finerScale()
 +{
++    m_smaller = false;
 +    if (m_portrait || m_settings.fullResolution().isNull()) {
 +        return 0;
 +    }
 +    const bool zoomed = m_settings.sensorZoom() && m_settings.zoom() >= Settings::kFineZoom - 0.01f;
-+    if (!zoomed && (!CameraSettings::self()->fullResolution() || m_settings.sensorZoom())) {
++    const bool half = !zoomed && !CameraSettings::self()->fullResolution();
++    if (!zoomed && (m_settings.sensorZoom() || (half && (!CameraSettings::self()->highResolution() || m_settings.highResolution().isNull())))) {
 +        return 0;
 +    }
++    m_fineHalf = half;
 +    // The pixels alone need light, and the phone has to be free
 +    const int memory = availableMemoryMB();
-+    const bool dark = gainShare() > kFineGain && !qEnvironmentVariableIsSet("PLASMA_CAMERA_FINE"); // for the tests
-+    const bool full = memory < (zoomed ? kFineZoomMemoryMB : kFineMemoryMB) || (!zoomed && m_fusionPool.activeThreadCount());
++    const bool dark = gainShare() > (half ? kFineHalfGain : kFineGain) && !qEnvironmentVariableIsSet("PLASMA_CAMERA_FINE"); // for the tests
++    const bool full = memory < (zoomed ? kFineZoomMemoryMB : kFineMemoryMB) || (!zoomed && !half && m_fusionPool.activeThreadCount());
 +    if (dark || full || !m_burst) {
-+        qInfo() << "No finer photo: gain" << m_viewGain << "of" << kFineGain * m_viewGain / std::max(gainShare(), 1e-3f) << "at most, memory" << memory << "MB, photos in progress"
++        qInfo() << "No finer photo: gain" << m_viewGain << "of" << (half ? kFineHalfGain : kFineGain) * m_viewGain / std::max(gainShare(), 1e-3f) << "at most, memory" << memory << "MB, photos in progress"
 +                << m_fusionPool.activeThreadCount() << "burst" << m_burst;
-+        if (!zoomed && (dark || full)) {
++        m_smaller = half && !dark && full;
++        if (m_smaller || (!zoomed && !half && (dark || full))) {
 +            Q_EMIT notFine(dark);
 +        }
 +        return 0;
@@ -1631,7 +1637,12 @@ index 5ea9af2..2a7fda8 100644
  bool Worker::wantsHighResolution() const
  {
      // The 2x mode of the sensor has the same pixels, for its part of the image
-@@ -760,9 +798,21 @@ int Worker::lengthOfBurst(float mean) const
+-    if (m_portrait || !CameraSettings::self()->highResolution() || m_settings.highResolution().isNull() || m_settings.sensorZoom()) {
++    if (m_finer || m_smaller || m_portrait || !CameraSettings::self()->highResolution() || m_settings.highResolution().isNull() || m_settings.sensorZoom()) {
+         return false;
+     }
+     if (const int memory = availableMemoryMB(); memory < kHighMemoryMB || m_fusionPool.activeThreadCount()) {
+@@ -760,9 +804,21 @@ int Worker::lengthOfBurst(float mean) const
   * One image of the sensor as it is, with the exposure of the photo: libcamera
   * keeps it from one configuration to the next.
   */
@@ -1655,7 +1666,7 @@ index 5ea9af2..2a7fda8 100644
      m_captureWatch->stop();
      stopViewFinder(false);
  
-@@ -775,18 +825,26 @@ void Worker::takeRaw()
+@@ -775,18 +831,26 @@ void Worker::takeRaw()
      // As large as the normal photos
      libcamera::Size best;
      for (const libcamera::Size &size : raw.formats().sizes(raw.pixelFormat)) {
@@ -1683,7 +1694,7 @@ index 5ea9af2..2a7fda8 100644
          sensor.outputSize = raw.size;
          config->sensorConfig = sensor;
      }
-@@ -809,11 +867,11 @@ void Worker::takeRaw()
+@@ -809,11 +873,11 @@ void Worker::takeRaw()
      }
  
      // The first ones may be from before the exposure
@@ -1697,7 +1708,7 @@ index 5ea9af2..2a7fda8 100644
      std::vector<std::unique_ptr<libcamera::Request>> requests;
      for (const auto &buffer : allocator.buffers(stream)) {
          auto request = m_camera->createRequest();
-@@ -827,7 +885,7 @@ void Worker::takeRaw()
+@@ -827,7 +891,7 @@ void Worker::takeRaw()
          }
          const QMutexLocker lock(&mutex);
          if (++count >= kWanted) {
@@ -1706,7 +1717,7 @@ index 5ea9af2..2a7fda8 100644
              arrived.wakeAll();
          } else {
              request->reuse(libcamera::Request::ReuseBuffers);
-@@ -845,20 +903,48 @@ void Worker::takeRaw()
+@@ -845,20 +909,48 @@ void Worker::takeRaw()
          {
              const QMutexLocker lock(&mutex);
              QDeadlineTimer deadline(3000 + m_seenTime / 1000 * (kWanted + 2));
@@ -1744,7 +1755,7 @@ index 5ea9af2..2a7fda8 100644
 +            again(first);
 +        }
 +        // The next ones too for a finer photo
-+        for (int i = 1; finer && i < kFineImages && !image->data.empty(); i++) {
++        for (int i = 1; finer && i < (finer == 4 && m_fineHalf ? kFineHalfImages : kFineImages) && !image->data.empty(); i++) {
 +            libcamera::Request *request = next();
 +            if (!request) {
 +                break;
@@ -1761,7 +1772,7 @@ index 5ea9af2..2a7fda8 100644
          return;
      }
      image->width = static_cast<int>(raw.size.width);
-@@ -871,6 +957,20 @@ void Worker::takeRaw()
+@@ -871,6 +963,20 @@ void Worker::takeRaw()
      image->matrix = m_seenMatrix;
      image->model = m_camera->properties().get(libcamera::properties::Model).value_or("");
      qInfo() << "Raw image:" << raw.toString() << "at" << m_captureTime.elapsed() << "ms";
@@ -1782,7 +1793,7 @@ index 5ea9af2..2a7fda8 100644
      Q_EMIT rawImage(image);
  }
  
-@@ -1477,16 +1577,14 @@ bool Worker::collectBurst()
+@@ -1477,16 +1583,14 @@ bool Worker::collectBurst()
  
      if (complete) {
          m_dark = false;
@@ -1801,17 +1812,17 @@ index 5ea9af2..2a7fda8 100644
          fuseBurst();
          QMetaObject::invokeMethod(this, [this]() {
              switchConfiguration(false);
-@@ -1507,7 +1605,8 @@ void Worker::fuseBurst()
+@@ -1507,7 +1611,8 @@ void Worker::fuseBurst()
          return Ipe::sharpen(nv12, luma, width, height);
      };
      qInfo() << "Burst captured in" << m_captureTime.elapsed() << "ms, lamp" << m_lamp;
 -    m_fusionPool.start([this, options, zoom = m_settings.digitalZoom(), frames = std::move(m_burstFrames)]() {
 +    m_fusionPool.start([this, options, zoom = m_settings.digitalZoom(), frames = std::move(m_burstFrames), fine = std::exchange(m_fine, {}),
-+                        scale = m_settings.sensorZoom() ? 2 : 4]() mutable {
++                        scale = m_settings.sensorZoom() ? 2 : 4, half = m_fineHalf]() mutable {
          // After the interface and the viewfinder, that go on meanwhile
          setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
          setSmallCores(true); // a new thread has the affinity of its parent
-@@ -1515,6 +1614,30 @@ void Worker::fuseBurst()
+@@ -1515,6 +1620,55 @@ void Worker::fuseBurst()
          const Fusion::Stats s = Fusion::merge(frames, image.bits(), image.bytesPerLine(), options);
          qInfo().nospace() << "Burst fusion: " << s.frames << " images, " << s.used << " used per pixel, mean " << s.mean << ", noise " << s.noise
                            << ", shadows x" << s.lift << ", HDR " << options.darkFrames << " images, " << 100 * s.recovered << " % recovered, white " << s.white << (s.sharpened ? ", sharpened by the IPE, " : ", ") << s.msAlign << " + " << s.msMerge << " + " << s.msTone << " ms";
@@ -1824,7 +1835,32 @@ index 5ea9af2..2a7fda8 100644
 +                const Detail::Stats &d = finer->stats();
 +                qInfo().nospace() << "Finer photo: " << finer->width() << " x " << finer->height() << ", " << d.images << " raw images, level " << d.level << ", noise " << 100 * d.noise << " %, moved by "
 +                                  << d.moved << ", followed " << 100 * d.followed << " %, " << d.msPrepare << " ms";
-+                if (scale == 4) {
++                if (scale == 4 && half) {
++                    // A strip at a time, four pixels into one
++                    constexpr int kRows = 256;
++                    image = QImage(finer->width() / 2, finer->height() / 2, QImage::Format_RGB32);
++                    std::vector<uint8_t> strip(static_cast<size_t>(finer->width()) * 4 * 2 * kRows);
++                    const size_t stride = static_cast<size_t>(finer->width()) * 4;
++                    uint8_t *bits = image.bits();
++                    const auto line = static_cast<size_t>(image.bytesPerLine());
++                    for (int y = 0; y < image.height(); y += kRows) {
++                        const int rows = std::min(kRows, image.height() - y);
++                        finer->render(2 * y, 2 * rows, strip.data(), stride);
++                        Fusion::parallel(rows, 16, [&](int from, int to) {
++                            for (int j = from; j < to; j++) {
++                                const uint8_t *a = strip.data() + 2 * static_cast<size_t>(j) * stride, *b = a + stride;
++                                uint8_t *d = bits + static_cast<size_t>(y + j) * line;
++                                for (int x = 0; x < image.width() * 4; x += 4) {
++                                    for (int c = 0; c < 3; c++) {
++                                        const int k = 2 * x + c;
++                                        d[x + c] = static_cast<uint8_t>((a[k] + a[k + 4] + b[k] + b[k + 4] + 2) / 4);
++                                    }
++                                    d[x + 3] = 255;
++                                }
++                            }
++                        });
++                    }
++                } else if (scale == 4) {
 +                    const QRect kept = zoomRect(image.size(), zoom);
 +                    const auto width = static_cast<float>(image.width()), height = static_cast<float>(image.height());
 +                    finer->from = {static_cast<float>(kept.x()) / width, static_cast<float>(kept.y()) / height};
@@ -1843,7 +1879,7 @@ index 5ea9af2..2a7fda8 100644
          // On the whole image until there: the noise, and the sizes the IPE knows
          result.enqueue(zoomed(std::move(image), zoom));
 diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
-index 1557150..f531f33 100644
+index 1557150..a787a9e 100644
 --- a/src/plasmacamera/worker.h
 +++ b/src/plasmacamera/worker.h
 @@ -21,6 +21,7 @@
@@ -1863,7 +1899,7 @@ index 1557150..f531f33 100644
      void captureFailed(); // no image will come for the capture
  
  public:
-@@ -197,7 +200,11 @@ private:
+@@ -197,7 +200,13 @@ private:
      void endDirect();
      void freeBuffers();
      void setControls(libcamera::Request *request);
@@ -1872,6 +1908,8 @@ index 1557150..f531f33 100644
 +    void takeRawImages(); // those that this photo needs
 +    int finerScale(); // of the detail to add to this photo: 4 for 200 MP, 2 for the 4x zoom, 0: none
 +    int m_finer = 0;
++    bool m_smaller = false; // no memory for it, and enough light to see the pink: an ordinary photo
++    bool m_fineHalf = false; // 50 MP out of the 200: the mode of the sensor for that turns fine textures pink
 +    std::vector<RawImage> m_fine;
      bool m_raw = false; // this photo needs one
      std::array<float, 2> m_seenGains{1, 1}; // white balance and colour matrix of the viewfinder

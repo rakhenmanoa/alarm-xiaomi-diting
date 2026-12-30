@@ -1276,3 +1276,14 @@ bleu : sur des cailloux gris, 221/226/198 en R/V/B, contre 208/212/221 sur la pr
   intérieur, rien ne change. Pas encore vu dehors.
 
 Photos 200 Mpx prises dehors à la main, avec une seule image brute : calage de 97 à 99 %, à peine plus nettes que la photo de 12 Mpx agrandie.
+
+## Photo 50 Mpx : couleurs roses sur les textures fines (30 déc. 2026)
+
+Le mode 8192 × 6144 du HP1 (`mode1`) sort en Bayer : le capteur convertit lui-même ses blocs de couleur, et se trompe sur les
+textures fines. En plein soleil, terre et herbe virent au violet : bleu à 121 au lieu de 68 sur la même zone en 12 et en 200 Mpx.
+
+- Depuis `plasma-camera-diting` 61, le 50 Mpx vient de trois images brutes à pleine résolution, comme le 200 Mpx, réduites de moitié.
+  Environ 20 s de calcul en arrière-plan au lieu de 3.
+- Jusqu'à un gain de 16. Au-delà, l'ancien mode sert encore : le rose y reste possible. Sans assez de mémoire (troisième photo
+  de suite), photo de 12 Mpx et message.
+- Le zoom 2× (`mode10`) et la 8K (`mode9`) regroupent aussi les pixels par 2 × 2 : à vérifier en plein soleil.
