@@ -5,13 +5,13 @@
 pkgname=plasma-camera-diting
 _tag=v26.08.2
 pkgver=26.08.2
-pkgrel=57
+pkgrel=58
 pkgdesc="Appareil photo de Plasma Mobile, aperçu réduit et photos en pleine résolution (Xiaomi diting)"
 arch=(aarch64)
 url="https://invent.kde.org/plasma-mobile/plasma-camera"
 license=(GPL-2.0-or-later LGPL-2.1-or-later)
 depends=(gcc-libs glibc qt6-base qt6-declarative qt6-multimedia qt6-svg qt6-sensors
-         kirigami kcoreaddons ki18n kconfig exiv2 libcamera ffmpeg libpulse opencv)
+         kirigami kcoreaddons ki18n kconfig exiv2 libcamera ffmpeg libpulse opencv libjpeg-turbo)
 makedepends=(git extra-cmake-modules qt6-tools)
 provides=(plasma-camera=${pkgver})
 conflicts=(plasma-camera)
@@ -55,10 +55,12 @@ source=("plasma-camera::git+https://github.com/KDE/plasma-camera.git#tag=${_tag}
         0037-Flash-the-lamp-for-the-exposure-then-a-real-flash-di.patch
         0038-Slow-motion-at-480-images-per-second-in-1280x720-dit.patch
         0039-HDR-videos-4K-in-10-bits-HLG-and-BT.2020-diting.patch
+        0040-Photos-of-200-MP-and-a-finer-4x-zoom-diting.patch
         72-lampe-camera.rules
+        60-grandes-photos.conf
         # réseau du mode portrait, depuis la page de ses auteurs (code en GPL-3.0)
         "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp16.onnx")
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP'
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP'
             '6a0d5ce6cc17702613be548559879b4521ed424cfe14ddc48d1acaa44d616f64')
 
 prepare() {
@@ -111,6 +113,7 @@ prepare() {
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0037-Flash-the-lamp-for-the-exposure-then-a-real-flash-di.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0038-Slow-motion-at-480-images-per-second-in-1280x720-dit.patch"
   patch -Np1 --no-backup-if-mismatch < "$srcdir/0039-HDR-videos-4K-in-10-bits-HLG-and-BT.2020-diting.patch"
+  patch -Np1 --no-backup-if-mismatch < "$srcdir/0040-Photos-of-200-MP-and-a-finer-4x-zoom-diting.patch"
 }
 
 build() {
@@ -124,5 +127,6 @@ build() {
 package() {
   DESTDIR="$pkgdir" cmake --install build
   install -Dm644 "$srcdir/72-lampe-camera.rules" "$pkgdir/usr/lib/udev/rules.d/72-lampe-camera.rules"
+  install -Dm644 "$srcdir/60-grandes-photos.conf" "$pkgdir/usr/lib/environment.d/60-grandes-photos.conf"
   install -Dm644 "$srcdir/rvm_mobilenetv3_fp16.onnx" "$pkgdir/usr/share/plasma-camera/rvm_mobilenetv3_fp16.onnx"
 }

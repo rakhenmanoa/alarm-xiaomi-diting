@@ -1,0 +1,1828 @@
+From 4a1d47ddd377c7ad4315cf1f0729977e09a23d60 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 14:28:28 +0300
+Subject: [PATCH] Photos of 200 MP and a finer 4x zoom (diting)
+
+The sensor also gives each of its 200 million pixels, in a raw image whose
+colours come in blocks of 4 x 4 that the hardware ISP cannot read. That
+image, taken just after an ordinary photo, adds its fine detail to it. The
+ordinary photo gives the rest: colours, HDR and little noise.
+
+The same with the centre of the sensor for the photos from 4x on. Only with
+enough light: up to a gain of 8. A photo of 200 MP is computed while it is
+written, as a JPEG turned by its EXIF orientation.
+---
+ src/CMakeLists.txt                            |   6 +-
+ src/camerasettings.kcfg                       |   3 +
+ .../ui/camera/CameraExtraControls.qml         |  14 +-
+ src/contents/ui/camera/CameraPage.qml         |   8 +
+ src/contents/ui/camera/ZoomSelectStrip.qml    |   2 +-
+ src/plasmacamera.cpp                          |  16 +
+ src/plasmacamera.h                            |   4 +
+ src/plasmacamera/detail.cpp                   | 812 ++++++++++++++++++
+ src/plasmacamera/detail.h                     |  97 +++
+ src/plasmacamera/fusion.cpp                   |  69 +-
+ src/plasmacamera/fusion.h                     |  11 +
+ src/plasmacamera/largejpeg.cpp                | 116 +++
+ src/plasmacamera/largejpeg.h                  |  16 +
+ src/plasmacamera/settings.cpp                 |   1 +
+ src/plasmacamera/settings.h                   |   7 +-
+ src/plasmacamera/worker.cpp                   |  99 ++-
+ src/plasmacamera/worker.h                     |   9 +-
+ src/plasmacameramanager.cpp                   |  42 +-
+ src/plasmacameramanager.h                     |   3 +-
+ 19 files changed, 1295 insertions(+), 40 deletions(-)
+ create mode 100644 src/plasmacamera/detail.cpp
+ create mode 100644 src/plasmacamera/detail.h
+ create mode 100644 src/plasmacamera/largejpeg.cpp
+ create mode 100644 src/plasmacamera/largejpeg.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index a619ba8..f956bc8 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -12,12 +12,14 @@ set(plasma-camera_SRCS
+     plasmacamera/moviewriter.cpp
+     plasmacamera/v4l2encoder.cpp
+     plasmacamera/converter.cpp
++    plasmacamera/detail.cpp
+     plasmacamera/dngwriter.cpp
+     plasmacamera/fringes.cpp
+     plasmacamera/fusion.cpp
+     plasmacamera/gyroscope.cpp
+     plasmacamera/heifwriter.cpp
+     plasmacamera/ipe.cpp
++    plasmacamera/largejpeg.cpp
+     plasmacamera/image.cpp
+     plasmacamera/opticalstabilizer.cpp
+     plasmacamera/path.cpp
+@@ -32,7 +34,7 @@ set(plasma-camera_SRCS
+ find_package(Qt6 REQUIRED COMPONENTS Multimedia)
+ 
+ # loops on 12 MP images
+-set_source_files_properties(plasmacamera/fringes.cpp plasmacamera/fusion.cpp plasmacamera/converter.cpp plasmacamera/stabilizer.cpp plasmacamera/moviewriter.cpp plasmacamera/portrait.cpp videorecorder.cpp PROPERTIES COMPILE_OPTIONS -O3)
++set_source_files_properties(plasmacamera/detail.cpp plasmacamera/fringes.cpp plasmacamera/fusion.cpp plasmacamera/converter.cpp plasmacamera/stabilizer.cpp plasmacamera/moviewriter.cpp plasmacamera/portrait.cpp videorecorder.cpp PROPERTIES COMPILE_OPTIONS -O3)
+ 
+ # only for the portraits
+ find_package(OpenCV REQUIRED COMPONENTS core imgproc dnn)
+@@ -62,6 +64,8 @@ target_link_libraries(
+         LibExiv2::LibExiv2
+ )
+ 
++find_package(JPEG REQUIRED)
++target_link_libraries(plasma-camera JPEG::JPEG)
+ find_package(PkgConfig)
+ pkg_check_modules(LIBCAMERA REQUIRED IMPORTED_TARGET libcamera)
+ pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavformat libavutil libswscale)
+diff --git a/src/camerasettings.kcfg b/src/camerasettings.kcfg
+index dec65dd..a3c61da 100644
+--- a/src/camerasettings.kcfg
++++ b/src/camerasettings.kcfg
+@@ -40,6 +40,9 @@
+         <entry key="highResolution" type="bool">
+             <default>false</default> <!-- photos of the largest size of the sensor -->
+         </entry>
++        <entry key="fullResolution" type="bool">
++            <default>false</default> <!-- photos with the detail of every pixel of the sensor (200 MP), instead of highResolution -->
++        </entry>
+         <entry key="hdrVideo" type="bool">
+             <default>false</default> <!-- 4K at 30 images per second in 10 bits, HLG: for a screen that knows it -->
+         </entry>
+diff --git a/src/contents/ui/camera/CameraExtraControls.qml b/src/contents/ui/camera/CameraExtraControls.qml
+index 8e60bbb..3be7a52 100644
+--- a/src/contents/ui/camera/CameraExtraControls.qml
++++ b/src/contents/ui/camera/CameraExtraControls.qml
+@@ -26,6 +26,7 @@ Rectangle {
+     // Megapixels, 0 when there is only one size of photo
+     required property int highResolution
+     required property int normalResolution
++    required property int fullResolution
+     // HD, 4K or 8K
+     required property bool videoSizeShown
+     required property string videoSize
+@@ -111,8 +112,10 @@ Rectangle {
+                 id: resolutionButton
+                 Layout.preferredWidth: root.buttonSize
+                 Layout.preferredHeight: root.buttonSize
+-                visible: root.highResolution > 0
+-                text: (CameraSettings.highResolution ? root.highResolution : root.normalResolution) + "M"
++                visible: root.highResolution > 0 || root.fullResolution > 0
++                readonly property bool high: CameraSettings.highResolution && root.highResolution > 0
++                readonly property bool full: CameraSettings.fullResolution && root.fullResolution > 0
++                text: (full ? root.fullResolution : high ? root.highResolution : root.normalResolution) + "M"
+                 leftPadding: 0
+                 rightPadding: 0
+                 contentItem: QQC2.Label {
+@@ -123,7 +126,12 @@ Rectangle {
+                     verticalAlignment: Text.AlignVCenter
+                 }
+                 Accessible.name: i18n("Size of the photos")
+-                onClicked: CameraSettings.highResolution = !CameraSettings.highResolution
++                // Normal, high, full, then normal again
++                onClicked: {
++                    const next = full ? 0 : high ? (root.fullResolution > 0 ? 2 : 0) : root.highResolution > 0 ? 1 : 2;
++                    CameraSettings.highResolution = next === 1;
++                    CameraSettings.fullResolution = next === 2;
++                }
+             }
+ 
+             QQC2.ToolButton {
+diff --git a/src/contents/ui/camera/CameraPage.qml b/src/contents/ui/camera/CameraPage.qml
+index 65e15b5..410cd4a 100644
+--- a/src/contents/ui/camera/CameraPage.qml
++++ b/src/contents/ui/camera/CameraPage.qml
+@@ -54,6 +54,13 @@ Kirigami.Page {
+         }
+     }
+ 
++    Connections {
++        target: root.camera
++        function onNotFine() {
++            showPassiveNotification(i18n("Not enough light or memory for 200 megapixels: ordinary photo"));
++        }
++    }
++
+     property CaptureController captureController: CaptureController {
+         id: captureController
+ 
+@@ -135,6 +142,7 @@ Kirigami.Page {
+             exposureValue: root.camera.exposureValue
+             highResolution: root.captureMode === CameraPage.CaptureMode.Photo ? root.camera.highResolution : 0
+             normalResolution: root.camera.normalResolution
++            fullResolution: root.captureMode === CameraPage.CaptureMode.Photo ? root.camera.fullResolution : 0
+             videoSizeShown: root.captureMode === CameraPage.CaptureMode.Video && root.camera.maximumVideoHeight > 1080 && !root.captureSession.isRecordingVideo && !root.captureSession.isSavingVideo
+             readonly property int maximumRate: root.camera.maximumFrameRate
+             frameRateShown: root.captureMode === CameraPage.CaptureMode.Video && videoSize !== "8K" && !root.captureSession.isRecordingVideo && !root.captureSession.isSavingVideo
+diff --git a/src/contents/ui/camera/ZoomSelectStrip.qml b/src/contents/ui/camera/ZoomSelectStrip.qml
+index db0f25f..7960708 100644
+--- a/src/contents/ui/camera/ZoomSelectStrip.qml
++++ b/src/contents/ui/camera/ZoomSelectStrip.qml
+@@ -65,7 +65,7 @@ Item {
+         }
+ 
+         Repeater {
+-            model: [1, 2, 5]
++            model: [1, 2, 4]
+ 
+             QQC2.ToolButton {
+                 id: preset
+diff --git a/src/plasmacamera.cpp b/src/plasmacamera.cpp
+index 0601755..835ab2e 100644
+--- a/src/plasmacamera.cpp
++++ b/src/plasmacamera.cpp
+@@ -84,6 +84,8 @@ PlasmaCamera::PlasmaCamera(QObject *parent) : QObject(parent)
+         Q_EMIT viewFinderFrame(frame);
+     });
+     connect(m_cameraWorker, &Worker::rawImage, this, &PlasmaCamera::rawImage);
++    connect(m_cameraWorker, &Worker::finePhoto, this, &PlasmaCamera::finePhoto);
++    connect(m_cameraWorker, &Worker::notFine, this, &PlasmaCamera::notFine);
+     connect(m_cameraWorker, &Worker::measured, this, [this](int time, float gain, int kelvin) {
+         if (time != m_measuredTime || gain != m_measuredGain || kelvin != m_measuredKelvin) {
+             m_measuredTime = time;
+@@ -425,6 +427,13 @@ int PlasmaCamera::highResolution() const
+     return static_cast<int>(std::lround(size.width * 1e-6 * size.height));
+ }
+ 
++int PlasmaCamera::fullResolution() const
++{
++    // 201: everybody calls it 200
++    const libcamera::Size size = m_settings.fullResolution();
++    return static_cast<int>(size.width * 1e-7 * size.height) * 10;
++}
++
+ int PlasmaCamera::normalResolution() const
+ {
+     return m_normalResolution;
+@@ -1000,6 +1009,13 @@ bool PlasmaCamera::acquire()
+             m_settings.setHighResolution(largest);
+         }
+     }
++    if (const auto config = m_camera->generateConfiguration({libcamera::StreamRole::Raw}); config && !config->empty()) {
++        for (const libcamera::Size &size : config->at(0).formats().sizes(config->at(0).pixelFormat)) {
++            if (size.width > 8192) {
++                m_settings.setFullResolution(size);
++            }
++        }
++    }
+     const auto side = m_camera->properties().get(libcamera::properties::Location);
+     m_settings.setFlashAvailable(side && *side == libcamera::properties::CameraLocationBack && QFileInfo(Settings::lampFile()).isWritable());
+     Q_EMIT limitsChanged();
+diff --git a/src/plasmacamera.h b/src/plasmacamera.h
+index cb69d3a..d3e1747 100644
+--- a/src/plasmacamera.h
++++ b/src/plasmacamera.h
+@@ -75,6 +75,7 @@ class PlasmaCamera : public QObject
+     Q_PROPERTY(int maximumFrameRate READ maximumFrameRate NOTIFY settingsChanged) // 60, or 240 or 480: slow motion
+     Q_PROPERTY(int maximumVideoHeight READ maximumVideoHeight NOTIFY settingsChanged) // 1080, 2160 (4K) or 4320 (8K)
+     Q_PROPERTY(int highResolution READ highResolution NOTIFY settingsChanged) // megapixels, 0 without
++    Q_PROPERTY(int fullResolution READ fullResolution NOTIFY settingsChanged) // the same, for every pixel of the sensor
+     Q_PROPERTY(int normalResolution READ normalResolution NOTIFY settingsChanged)
+     Q_PROPERTY(float zoom READ zoom WRITE setZoom NOTIFY settingsChanged)
+     Q_PROPERTY(float maximumZoom READ maximumZoom NOTIFY settingsChanged)
+@@ -222,6 +223,7 @@ public:
+     void setManualWhiteBalance(int kelvin);
+     int maximumFrameRate() const;
+     int highResolution() const;
++    int fullResolution() const;
+     int normalResolution() const;
+     float zoom() const;
+     float maximumZoom() const;
+@@ -319,6 +321,8 @@ Q_SIGNALS:
+     // Settings
+     void settingsChanged(const Settings &settings);
+     void rawImage(const std::shared_ptr<RawImage> &image); // before the photo itself
++    void finePhoto(const std::shared_ptr<Detail::Photo> &photo); // the same, larger
++    void notFine(); // too dark, or no memory left: an ordinary photo
+     void fpsChanged(float fps);
+     void measuredChanged();
+ 
+diff --git a/src/plasmacamera/detail.cpp b/src/plasmacamera/detail.cpp
+new file mode 100644
+index 0000000..3e0fe77
+--- /dev/null
++++ b/src/plasmacamera/detail.cpp
+@@ -0,0 +1,812 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "detail.h"
++
++#include "fusion.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <climits>
++#include <cmath>
++#include <mutex>
++
++namespace Detail
++{
++
++namespace
++{
++
++constexpr int kBlock = 4, kCell = 2 * kBlock; /* pixels of one colour, and the whole pattern */
++constexpr float kWhite = 870; /* above the black: some pixels no longer follow the light */
++constexpr float kSlope = 0.5f; /* of the tones, light to levels, both in relative steps */
++constexpr float kBoost = 1.4f; /* the lens gives the finest detail weaker than it is */
++constexpr float kDoubt = 1.5f; /* times the noise expected */
++constexpr float kFlatten = 0.02f;
++constexpr int kAgree = 16; /* pixels of the photo judged together */
++constexpr int kTileX = 512, kTileY = 64;
++
++constexpr float kPacked = 1000; /* the shares of the colours are kept as integers */
++
++uint16_t packed(float v)
++{
++    return static_cast<uint16_t>(std::clamp(v, 0.05f, 60.0f) * kPacked);
++}
++
++float mix(float a, float b, float t)
++{
++    return a + (b - a) * t;
++}
++
++/* Binomial over 5, both ways, edges repeated */
++void blur(std::vector<float> &p, int w, int h)
++{
++    std::vector<float> t(p.size());
++    Fusion::parallel(h, 16, [&](int a, int b) {
++        for (int y = a; y < b; y++) {
++            const float *s = &p[static_cast<size_t>(y) * w];
++            float *d = &t[static_cast<size_t>(y) * w];
++            for (int x = 0; x < w; x++) {
++                const int l1 = std::max(x - 1, 0), l2 = std::max(x - 2, 0), r1 = std::min(x + 1, w - 1), r2 = std::min(x + 2, w - 1);
++                d[x] = (s[l2] + s[r2] + 4 * (s[l1] + s[r1]) + 6 * s[x]) / 16;
++            }
++        }
++    });
++    Fusion::parallel(h, 16, [&](int a, int b) {
++        for (int y = a; y < b; y++) {
++            const auto row = [&](int j) {
++                return &t[static_cast<size_t>(std::clamp(j, 0, h - 1)) * w];
++            };
++            const float *r0 = row(y - 2), *r1 = row(y - 1), *r2 = row(y), *r3 = row(y + 1), *r4 = row(y + 2);
++            float *d = &p[static_cast<size_t>(y) * w];
++            for (int x = 0; x < w; x++) {
++                d[x] = (r0[x] + r4[x] + 4 * (r1[x] + r3[x]) + 6 * r2[x]) / 16;
++            }
++        }
++    });
++}
++
++/* Levels freed from the brightness and the contrast around, to compare two images with other tones */
++std::vector<uint8_t> flattened(const std::vector<float> &p, int w, int h)
++{
++    constexpr int kSide = 32;
++    const int cx = (w + kSide - 1) / kSide, cy = (h + kSide - 1) / kSide;
++    std::vector<float> mean(static_cast<size_t>(cx) * cy), spread(mean.size());
++    Fusion::parallel(cy, 1, [&](int a, int b) {
++        for (int j = a; j < b; j++) {
++            for (int i = 0; i < cx; i++) {
++                double sum = 0, squares = 0;
++                int n = 0;
++                for (int y = j * kSide; y < std::min(h, (j + 1) * kSide); y++) {
++                    for (int x = i * kSide; x < std::min(w, (i + 1) * kSide); x++, n++) {
++                        const float v = p[static_cast<size_t>(y) * w + x];
++                        sum += v;
++                        squares += v * v;
++                    }
++                }
++                mean[static_cast<size_t>(j) * cx + i] = static_cast<float>(sum / n);
++                spread[static_cast<size_t>(j) * cx + i] = static_cast<float>(squares / n);
++            }
++        }
++    });
++    blur(mean, cx, cy);
++    blur(spread, cx, cy);
++    for (size_t k = 0; k < mean.size(); k++) {
++        spread[k] = std::sqrt(std::max(spread[k] - mean[k] * mean[k], 0.0f));
++    }
++    std::vector<uint8_t> out(p.size());
++    Fusion::parallel(h, 16, [&](int a, int b) {
++        for (int y = a; y < b; y++) {
++            const float ty = std::clamp((y + 0.5f) / kSide - 0.5f, 0.0f, static_cast<float>(cy - 1));
++            const int j = static_cast<int>(ty), j1 = std::min(j + 1, cy - 1);
++            for (int x = 0; x < w; x++) {
++                const float tx = std::clamp((x + 0.5f) / kSide - 0.5f, 0.0f, static_cast<float>(cx - 1));
++                const int i = static_cast<int>(tx), i1 = std::min(i + 1, cx - 1);
++                const auto at = [&](const std::vector<float> &m) {
++                    return mix(mix(m[static_cast<size_t>(j) * cx + i], m[static_cast<size_t>(j) * cx + i1], tx - i),
++                               mix(m[static_cast<size_t>(j1) * cx + i], m[static_cast<size_t>(j1) * cx + i1], tx - i), ty - j);
++                };
++                const float v = (p[static_cast<size_t>(y) * w + x] - at(mean)) / (at(spread) + kFlatten);
++                out[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(std::clamp(128 + 40 * v, 0.0f, 255.0f));
++            }
++        }
++    });
++    return out;
++}
++
++/* n pixels from x, 10 bits packed by four in five bytes, without the last two bits of each */
++void unpack(const uint8_t *row, int x, int n, uint16_t *dst)
++{
++    const uint8_t *s = row + x / 4 * 5;
++    int i = -(x % 4);
++    for (; i < n; i += 4, s += 5) {
++        for (int k = 0; k < 4; k++) {
++            if (i + k >= 0 && i + k < n) {
++                dst[i + k] = static_cast<uint16_t>(s[k] << 2 | ((s[4] >> (2 * k)) & 3));
++            }
++        }
++    }
++}
++
++}
++
++Photo::Photo(std::vector<uint8_t> photo, int width, int height, RawImage raw, int scale)
++    : m_photo(std::move(photo))
++    , m_width(width)
++    , m_height(height)
++    , m_scale(scale)
++    , m_raw(std::move(raw))
++{
++    const auto start = std::chrono::steady_clock::now();
++    for (int k = 0; k < 4; k++) {
++        m_order[k] = m_raw.pattern[k];
++    }
++    mend();
++    measure();
++    balance();
++    reduce();
++    follow();
++    refine();
++    reduce();
++    m_stats.msPrepare = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
++}
++
++/* Here and there, the sensor gives nothing at all for a few tens of pixels: from the line beside, in the same blocks */
++void Photo::mend()
++{
++    const size_t groups = static_cast<size_t>(m_raw.width) / 4;
++    std::atomic<int> count{0};
++    Fusion::parallel(m_raw.height / kBlock, 16, [&](int a, int b) {
++        int found = 0;
++        for (int y = a * kBlock; y < b * kBlock; y++) {
++            uint8_t *row = &m_raw.data[static_cast<size_t>(y) * m_raw.stride];
++            for (size_t k = 0; k < groups; k++) {
++                uint8_t *p = row + 5 * k;
++                if (p[0] && p[1] && p[2] && p[3]) {
++                    continue;
++                }
++                for (int other = y / kBlock * kBlock; other < (y / kBlock + 1) * kBlock; other++) {
++                    const uint8_t *q = &m_raw.data[static_cast<size_t>(other) * m_raw.stride + 5 * k];
++                    if (q[0] && q[1] && q[2] && q[3]) {
++                        std::copy_n(q, 5, p);
++                        found += 4;
++                        break;
++                    }
++                }
++            }
++        }
++        count += found;
++    });
++    m_stats.mended = count;
++}
++
++/* The same light does not give quite the same value at each place of a block; the noise by level */
++void Photo::measure()
++{
++    constexpr int kBins = 64;
++    std::array<double, 64> sums{};
++    std::vector<std::array<uint32_t, 256>> steps(kBins);
++    double total = 0;
++    int64_t count = 0;
++    std::mutex mutex;
++    const int stepY = std::max(1, m_raw.height / 1536) * kCell;
++    Fusion::parallel(m_raw.height / stepY, 4, [&](int a, int b) {
++        std::vector<uint16_t> lines(static_cast<size_t>(m_raw.width) * kCell);
++        std::array<double, 64> sum{};
++        std::vector<std::array<uint32_t, 256>> step(kBins);
++        double all = 0;
++        int64_t n = 0;
++        for (int j = a; j < b; j++) {
++            for (int y = 0; y < kCell; y++) {
++                unpack(&m_raw.data[(static_cast<size_t>(j) * stepY + y) * m_raw.stride], 0, m_raw.width, &lines[static_cast<size_t>(y) * m_raw.width]);
++            }
++            for (int x = 0; x + kCell <= m_raw.width; x += kCell) {
++                int most = 0;
++                for (int y = 0; y < kCell; y++) {
++                    for (int i = 0; i < kCell; i++) {
++                        most = std::max<int>(most, lines[static_cast<size_t>(y) * m_raw.width + x + i]);
++                    }
++                }
++                if (most > kWhite) {
++                    continue;
++                }
++                n++;
++                for (int y = 0; y < kCell; y++) {
++                    for (int i = 0; i < kCell; i++) {
++                        const float v = lines[static_cast<size_t>(y) * m_raw.width + x + i] - static_cast<float>(m_raw.black);
++                        sum[static_cast<size_t>(y) * kCell + i] += v;
++                        all += v;
++                    }
++                }
++                /* Twice the difference that a slope does not give */
++                const auto at = [&](int i, int y) {
++                    return static_cast<int>(lines[static_cast<size_t>(y) * m_raw.width + x + i]);
++                };
++                const int d = std::abs(at(0, 0) - at(2, 0) - at(0, 2) + at(2, 2));
++                const int level = std::clamp((at(0, 0) + at(2, 0) + at(0, 2) + at(2, 2)) / 4 - m_raw.black, 0, 959) / 15;
++                step[level][std::min(d, 255)]++;
++            }
++        }
++        const std::lock_guard lock(mutex);
++        for (int k = 0; k < 64; k++) {
++            sums[k] += sum[k];
++        }
++        for (int k = 0; k < kBins; k++) {
++            for (int d = 0; d < 256; d++) {
++                steps[k][d] += step[k][d];
++            }
++        }
++        total += all;
++        count += n;
++    });
++    m_phase.fill(1);
++    m_stats.level = count ? static_cast<float>(total / count / 64) : 0;
++    for (int by = 0; by < 2 && count; by++) {
++        for (int bx = 0; bx < 2; bx++) {
++            double mean = 0;
++            for (int k = 0; k < 16; k++) {
++                mean += sums[static_cast<size_t>(by * kBlock + k / 4) * kCell + bx * kBlock + k % 4] / 16;
++            }
++            for (int k = 0; k < 16 && mean > count; k++) {
++                const size_t at = static_cast<size_t>(by * kBlock + k / 4) * kCell + bx * kBlock + k % 4;
++                m_phase[at] = static_cast<float>(std::clamp(mean / std::max(sums[at], 1.0), 0.8, 1.25));
++            }
++        }
++    }
++
++    /* Straight line through the median of each level: read-out, then the light itself */
++    double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
++    for (int k = 0; k < kBins; k++) {
++        uint64_t n = 0;
++        for (const uint32_t c : steps[k]) {
++            n += c;
++        }
++        if (n < 200) {
++            continue;
++        }
++        uint64_t seen = 0;
++        double median = 0;
++        for (int d = 0; d < 256; d++) {
++            if (seen + steps[k][d] >= n / 2) {
++                median = d - 0.5 + (n / 2.0 - seen) / steps[k][d];
++                break;
++            }
++            seen += steps[k][d];
++        }
++        const double sigma = std::max(median, 0.3) / 0.6745 / 2, x = 15 * k + 7.5, w = std::sqrt(static_cast<double>(n)) / (sigma * sigma * sigma * sigma);
++        sw += w;
++        sx += w * x;
++        sy += w * sigma * sigma;
++        sxx += w * x * x;
++        sxy += w * x * sigma * sigma;
++    }
++    const double det = sw * sxx - sx * sx;
++    const double slope = det > 0 ? std::max((sw * sxy - sx * sy) / det, 0.0) : 0, base = sw > 0 ? std::max((sy - slope * sx) / sw, 0.2) : 4;
++    m_noise = {static_cast<float>(base), static_cast<float>(slope)};
++    m_stats.noise = static_cast<float>(std::sqrt(base + slope * 200) / 200);
++}
++
++/*
++ * How far each colour is from the light, all around: what is left once a pixel
++ * is divided by it hardly depends on its colour.
++ */
++void Photo::balance()
++{
++    m_grid = kCell;
++    m_cellsX = m_raw.width / kCell;
++    m_cellsY = m_raw.height / kCell;
++    const size_t cells = static_cast<size_t>(m_cellsX) * m_cellsY;
++    std::array<std::vector<float>, 4> &blocks = m_blocks, &light = m_blockLight;
++    for (auto &b : blocks) {
++        b.resize(cells);
++    }
++    m_over.assign(cells * 4, 0);
++    const std::array<float, 3> gains{m_raw.gains[0], 1, m_raw.gains[1]};
++    Fusion::parallel(m_cellsY, 8, [&](int a, int b) {
++        std::vector<uint16_t> values(m_raw.width);
++        std::vector<float> sums(static_cast<size_t>(m_cellsX) * 4);
++        const int limit = static_cast<int>(kWhite) + m_raw.black;
++        for (int j = a; j < b; j++) {
++            std::fill(sums.begin(), sums.end(), 0.0f);
++            for (int y = 0; y < kCell; y++) {
++                unpack(&m_raw.data[(static_cast<size_t>(j) * kCell + y) * m_raw.stride], 0, m_raw.width, values.data());
++                float *s = sums.data() + (y < kBlock ? 0 : 2);
++                for (int i = 0; i < m_cellsX; i++) {
++                    const uint16_t *v = &values[static_cast<size_t>(i) * kCell];
++                    s[4 * i] += static_cast<float>(v[0] + v[1] + v[2] + v[3]);
++                    s[4 * i + 1] += static_cast<float>(v[4] + v[5] + v[6] + v[7]);
++                    uint8_t *over = &m_over[(static_cast<size_t>(j) * 2 + y / kBlock) * 2 * m_cellsX + 2 * static_cast<size_t>(i)];
++                    over[0] |= std::max({v[0], v[1], v[2], v[3]}) > limit;
++                    over[1] |= std::max({v[4], v[5], v[6], v[7]}) > limit;
++                }
++            }
++            for (int i = 0; i < m_cellsX; i++) {
++                for (int k = 0; k < 4; k++) {
++                    blocks[k][static_cast<size_t>(j) * m_cellsX + i] = std::max(sums[4 * static_cast<size_t>(i) + k] / 16 - static_cast<float>(m_raw.black), 0.5f) * gains[m_order[k]];
++                }
++            }
++        }
++    });
++
++    /*
++     * The light at each block: first from its neighbours of all colours, then
++     * better, once the colours are known a first time.
++     */
++    const int bw = 2 * m_cellsX, bh = 2 * m_cellsY;
++    const auto block = [&](int x, int y) {
++        x = x < 0 ? -x : x >= bw ? 2 * bw - 2 - x : x;
++        y = y < 0 ? -y : y >= bh ? 2 * bh - 2 - y : y;
++        return blocks[static_cast<size_t>(y % 2) * 2 + x % 2][static_cast<size_t>(y / 2) * m_cellsX + x / 2];
++    };
++    for (auto &l : light) {
++        l.resize(cells);
++    }
++    Fusion::parallel(m_cellsY, 8, [&](int a, int b) {
++        for (int j = a; j < b; j++) {
++            for (int i = 0; i < m_cellsX; i++) {
++                for (int k = 0; k < 4; k++) {
++                    const int x = 2 * i + k % 2, y = 2 * j + k / 2;
++                    light[k][static_cast<size_t>(j) * m_cellsX + i] = (4 * block(x, y) + 2 * (block(x - 1, y) + block(x + 1, y) + block(x, y - 1) + block(x, y + 1))
++                                                                      + block(x - 1, y - 1) + block(x + 1, y - 1) + block(x - 1, y + 1) + block(x + 1, y + 1))
++                        / 16;
++                }
++            }
++        }
++    });
++    for (int c = 0; c < 3; c++) {
++        std::vector<float> value(cells), of(cells);
++        for (int k = 0; k < 4; k++) {
++            if (m_order[k] == c) {
++                for (size_t n = 0; n < cells; n++) {
++                    value[n] += blocks[k][n];
++                    of[n] += light[k][n];
++                }
++            }
++        }
++        blur(value, m_cellsX, m_cellsY);
++        blur(of, m_cellsX, m_cellsY);
++        m_colours[c].resize(cells);
++        for (size_t n = 0; n < cells; n++) {
++            m_colours[c][n] = packed(of[n] / std::max(value[n], 0.1f) * gains[c]);
++        }
++    }
++}
++
++/*
++ * The photo tells the colours of much smaller parts than the blocks do. Its
++ * tones are others, but only change little by little: the raw image corrects it.
++ */
++void Photo::refine()
++{
++    const int cx = m_cellsX, cy = m_cellsY, bw = 2 * cx, bh = 2 * cy;
++    const std::array<float, 3> gains{m_raw.gains[0], 1, m_raw.gains[1]};
++    std::array<float, 256> linear;
++    for (int k = 0; k < 256; k++) {
++        linear[k] = std::pow((static_cast<float>(k) + 0.5f) / 255.5f, 2.2f);
++    }
++    /* From the colours of the screen back to those of the sensor */
++    const auto &m = m_raw.matrix;
++    std::array<float, 9> back{m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4], m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6],
++                              m[2] * m[3] - m[0] * m[5], m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3]};
++    const float det = m[0] * back[0] + m[1] * back[3] + m[2] * back[6];
++    if (std::abs(det) < 0.05f) {
++        return;
++    }
++    for (float &v : back) {
++        v /= det;
++    }
++
++    /* Share of each colour in the light, by block of the raw image */
++    std::array<std::vector<float>, 3> shares;
++    for (auto &p : shares) {
++        p.resize(static_cast<size_t>(bw) * bh);
++    }
++    const float ratio = static_cast<float>(kBlock) / static_cast<float>(m_scale); /* pixels of the photo in a block */
++    Fusion::parallel(bh, 16, [&](int a, int b) {
++        for (int y = a; y < b; y++) {
++            for (int x = 0; x < bw; x++) {
++                const float px = (static_cast<float>(x) + 0.5f) * ratio, py = (static_cast<float>(y) + 0.5f) * ratio;
++                const Shift s = shift(px, py);
++                const float qx = px - s.x / static_cast<float>(m_scale) - 0.5f, qy = py - s.y / static_cast<float>(m_scale) - 0.5f;
++                const int i = static_cast<int>(std::floor(qx)), j = static_cast<int>(std::floor(qy));
++                const float fx = qx - static_cast<float>(i), fy = qy - static_cast<float>(j);
++                std::array<float, 3> seen{};
++                for (int k = 0; k < 4; k++) {
++                    const float w = (k % 2 ? fx : 1 - fx) * (k / 2 ? fy : 1 - fy);
++                    const uint8_t *v = &m_photo[(static_cast<size_t>(std::clamp(j + k / 2, 0, m_height - 1)) * m_width + std::clamp(i + k % 2, 0, m_width - 1)) * 4];
++                    for (int c = 0; c < 3; c++) {
++                        seen[c] += w * linear[v[2 - c]];
++                    }
++                }
++                std::array<float, 3> own;
++                for (int c = 0; c < 3; c++) {
++                    own[c] = back[3 * c] * seen[0] + back[3 * c + 1] * seen[1] + back[3 * c + 2] * seen[2];
++                }
++                const float light = std::max((own[0] + 2 * own[1] + own[2]) / 4, 1e-4f);
++                for (int c = 0; c < 3; c++) {
++                    shares[c][static_cast<size_t>(y) * bw + x] = std::clamp(own[c] / light, 0.04f, 4.0f);
++                }
++            }
++        }
++    });
++    /*
++     * Where the colours change from a block to the next, no light can be told
++     * from one of them. Nor beside a place too bright for one of the colours.
++     */
++    m_sure.resize(static_cast<size_t>(bw) * bh);
++    Fusion::parallel(bh, 16, [&](int a, int b) {
++        for (int y = a; y < b; y++) {
++            for (int x = 0; x < bw; x++) {
++                float most = 0;
++                for (int c = 0; c < 3; c++) {
++                    float low = 9, high = 0;
++                    for (int j = std::max(y - 1, 0); j <= std::min(y + 1, bh - 1); j++) {
++                        for (int i = std::max(x - 1, 0); i <= std::min(x + 1, bw - 1); i++) {
++                            const float v = shares[c][static_cast<size_t>(j) * bw + i];
++                            low = std::min(low, v);
++                            high = std::max(high, v);
++                        }
++                    }
++                    most = std::max(most, (high - low) * (c == 1 ? 1 : 0.5f));
++                }
++                int over = 0;
++                for (int j = std::max(y - 2, 0); j <= std::min(y + 2, bh - 1); j++) {
++                    for (int i = std::max(x - 2, 0); i <= std::min(x + 2, bw - 1); i++) {
++                        over |= m_over[static_cast<size_t>(j) * bw + i];
++                    }
++                }
++                m_sure[static_cast<size_t>(y) * bw + x] = over ? 0 : std::clamp((0.65f - most) / 0.4f, 0.0f, 1.0f);
++            }
++        }
++    });
++    std::array<std::vector<uint16_t>, 3> colours;
++    for (int c = 0; c < 3; c++) {
++        std::vector<float> value(static_cast<size_t>(cx) * cy), of(value.size());
++        for (int k = 0; k < 4; k++) {
++            if (m_order[k] != c) {
++                continue;
++            }
++            Fusion::parallel(cy, 16, [&](int a, int b) {
++                for (int j = a; j < b; j++) {
++                    for (int i = 0; i < cx; i++) {
++                        const size_t n = static_cast<size_t>(j) * cx + i;
++                        value[n] += m_blocks[k][n];
++                        of[n] += m_blockLight[k][n] * shares[c][static_cast<size_t>(2 * j + k / 2) * bw + 2 * i + k % 2];
++                    }
++                }
++            });
++        }
++        for (int k = 0; k < 2; k++) {
++            blur(value, cx, cy);
++            blur(of, cx, cy);
++        }
++        colours[c].resize(static_cast<size_t>(bw) * bh);
++        Fusion::parallel(bh, 16, [&](int a, int b) {
++            for (int y = a; y < b; y++) {
++                const float ty = std::clamp((static_cast<float>(y) + 0.5f) / 2 - 0.5f, 0.0f, static_cast<float>(cy - 1));
++                const int j = static_cast<int>(ty), j1 = std::min(j + 1, cy - 1);
++                for (int x = 0; x < bw; x++) {
++                    const float tx = std::clamp((static_cast<float>(x) + 0.5f) / 2 - 0.5f, 0.0f, static_cast<float>(cx - 1));
++                    const int i = static_cast<int>(tx), i1 = std::min(i + 1, cx - 1);
++                    const auto at = [&](const auto &p) {
++                        return mix(mix(p[static_cast<size_t>(j) * cx + i], p[static_cast<size_t>(j) * cx + i1], tx - static_cast<float>(i)),
++                                   mix(p[static_cast<size_t>(j1) * cx + i], p[static_cast<size_t>(j1) * cx + i1], tx - static_cast<float>(i)), ty - static_cast<float>(j));
++                    };
++                    const size_t n = static_cast<size_t>(y) * bw + x;
++                    const float better = at(of) / std::max(at(value), 0.1f) / shares[c][n] * gains[c];
++                    /* Something that moved in between: only the raw image can tell */
++                    const int u = std::clamp(static_cast<int>((static_cast<float>(x) + 0.5f) * ratio / kAgree), 0, m_agreeX - 1), v = std::clamp(static_cast<int>((static_cast<float>(y) + 0.5f) * ratio / kAgree), 0, m_agreeY - 1);
++                    colours[c][n] = packed(mix(at(m_colours[c]) / kPacked, better, m_agree[static_cast<size_t>(v) * m_agreeX + u]));
++                }
++            }
++        });
++    }
++    m_colours = std::move(colours);
++    m_grid = kBlock;
++    m_cellsX = bw;
++    m_cellsY = bh;
++    m_over = {};
++    m_blocks = {};
++    m_blockLight = {};
++}
++
++/* From a place in the photo to the same thing in the raw image, in pixels of that one */
++Photo::Shift Photo::shift(float x, float y) const
++{
++    const float tx = std::clamp(x / Fusion::Motion::tile - 0.5f, 0.0f, static_cast<float>(m_tilesX - 1)), ty = std::clamp(y / Fusion::Motion::tile - 0.5f, 0.0f, static_cast<float>(m_tilesY - 1));
++    const int u = static_cast<int>(tx), u1 = std::min(u + 1, m_tilesX - 1), v = static_cast<int>(ty), v1 = std::min(v + 1, m_tilesY - 1);
++    const float fx = tx - static_cast<float>(u), fy = ty - static_cast<float>(v);
++    const Shift &p = m_shifts[static_cast<size_t>(v) * m_tilesX + u], &q = m_shifts[static_cast<size_t>(v) * m_tilesX + u1], &r = m_shifts[static_cast<size_t>(v1) * m_tilesX + u],
++                &t = m_shifts[static_cast<size_t>(v1) * m_tilesX + u1];
++    return {mix(mix(p.x, q.x, fx), mix(r.x, t.x, fx), fy), mix(mix(p.y, q.y, fx), mix(r.y, t.y, fx), fy)};
++}
++
++/* Light of the pixels x0 to x1 of a line, which ones are too bright to tell, and the variance of their noise */
++void Photo::line(int y, int x0, int x1, float *light, uint8_t *white, float *noise) const
++{
++    const int n = x1 - x0;
++    thread_local std::vector<uint16_t> values;
++    values.resize(n);
++    unpack(&m_raw.data[static_cast<size_t>(y) * m_raw.stride], x0, n, values.data());
++    const float ty = std::clamp((static_cast<float>(y) + 0.5f) / static_cast<float>(m_grid) - 0.5f, 0.0f, static_cast<float>(m_cellsY - 1));
++    const int j = static_cast<int>(ty), j1 = std::min(j + 1, m_cellsY - 1);
++    const float fy = ty - static_cast<float>(j);
++    const float black = static_cast<float>(m_raw.black);
++    for (int x = x0; x < x1;) {
++        /* The run of one colour */
++        const int end = std::min(x1, (x / (kBlock / 2) + 1) * (kBlock / 2)); /* the middle of a block is where the slope changes */
++        const std::vector<uint16_t> &m = m_colours[m_order[static_cast<size_t>(y / kBlock % 2) * 2 + x / kBlock % 2]];
++        const float tx = std::clamp((static_cast<float>(x) + 0.5f) / static_cast<float>(m_grid) - 0.5f, 0.0f, static_cast<float>(m_cellsX - 1));
++        const int i = static_cast<int>(tx), i1 = std::min(i + 1, m_cellsX - 1);
++        const float left = mix(m[static_cast<size_t>(j) * m_cellsX + i], m[static_cast<size_t>(j1) * m_cellsX + i], fy);
++        const float right = mix(m[static_cast<size_t>(j) * m_cellsX + i1], m[static_cast<size_t>(j1) * m_cellsX + i1], fy);
++        const float step = (right - left) / static_cast<float>(m_grid) / kPacked;
++        float gain = (left + (right - left) * (tx - static_cast<float>(i))) / kPacked;
++        const float *phase = &m_phase[static_cast<size_t>(y % kCell) * kCell];
++        for (; x < end; x++, gain += step) {
++            const float v = values[x - x0] - black;
++            white[x - x0] = v > kWhite;
++            light[x - x0] = v * phase[x % kCell] * gain;
++            if (noise) {
++                noise[x - x0] = (m_noise[0] + m_noise[1] * std::max(v, 0.0f)) * gain * gain;
++            }
++        }
++    }
++}
++
++/* The raw image at the size of the photo */
++void Photo::reduce()
++{
++    m_light.assign(static_cast<size_t>(m_width) * m_height, 0.0f);
++    Fusion::parallel(m_height, 16, [&](int a, int b) {
++        const int w = m_width * m_scale;
++        std::vector<float> light(w);
++        std::vector<uint8_t> white(w);
++        const float share = 1.0f / static_cast<float>(m_scale * m_scale);
++        for (int y = a; y < b; y++) {
++            float *d = &m_light[static_cast<size_t>(y) * m_width];
++            for (int k = 0; k < m_scale; k++) {
++                line(y * m_scale + k, 0, w, light.data(), white.data(), nullptr);
++                for (int x = 0; x < m_width; x++) {
++                    float sum = 0;
++                    for (int i = 0; i < m_scale; i++) {
++                        sum += light[static_cast<size_t>(x) * m_scale + i];
++                    }
++                    d[x] += sum * share;
++                }
++            }
++        }
++    });
++}
++
++/* Where the photo is in the raw image, and where it cannot be found */
++void Photo::follow()
++{
++    std::vector<uint8_t> a, b;
++    {
++        std::vector<float> levels(m_light.size());
++        Fusion::parallel(m_height, 16, [&](int ya, int yb) {
++            for (size_t k = static_cast<size_t>(ya) * m_width; k < static_cast<size_t>(yb) * m_width; k++) {
++                levels[k] = static_cast<float>(m_photo[4 * k] + 2 * m_photo[4 * k + 1] + m_photo[4 * k + 2]) / 1020;
++            }
++        });
++        a = flattened(levels, m_width, m_height);
++        Fusion::parallel(m_height, 16, [&](int ya, int yb) {
++            for (size_t k = static_cast<size_t>(ya) * m_width; k < static_cast<size_t>(yb) * m_width; k++) {
++                levels[k] = std::sqrt(std::clamp(m_light[k] / 960, 0.0f, 1.5f));
++            }
++        });
++        b = flattened(levels, m_width, m_height);
++    }
++    const Fusion::Motion motion = Fusion::follow(a, b, m_width, m_height);
++    m_tilesX = motion.tilesX;
++    m_tilesY = motion.tilesY;
++    m_shifts.resize(motion.x.size());
++    std::vector<float> xs(motion.x), ys(motion.y);
++    for (size_t k = 0; k < m_shifts.size(); k++) {
++        m_shifts[k] = {motion.x[k] * static_cast<float>(m_scale), motion.y[k] * static_cast<float>(m_scale)};
++    }
++    std::nth_element(xs.begin(), xs.begin() + xs.size() / 2, xs.end());
++    std::nth_element(ys.begin(), ys.begin() + ys.size() / 2, ys.end());
++    m_stats.moved = static_cast<int>(std::lround(std::hypot(xs[xs.size() / 2], ys[ys.size() / 2])));
++
++    m_agreeX = (m_width + kAgree - 1) / kAgree;
++    m_agreeY = (m_height + kAgree - 1) / kAgree;
++    m_agree.resize(static_cast<size_t>(m_agreeX) * m_agreeY);
++    Fusion::parallel(m_agreeY, 2, [&](int ja, int jb) {
++        for (int j = ja; j < jb; j++) {
++            for (int i = 0; i < m_agreeX; i++) {
++                const int side = motion.tile;
++                const Shift &s = m_shifts[static_cast<size_t>(std::min(j * kAgree / side, m_tilesY - 1)) * m_tilesX + std::min(i * kAgree / side, m_tilesX - 1)];
++                const int dx = static_cast<int>(std::lround(s.x / static_cast<float>(m_scale))), dy = static_cast<int>(std::lround(s.y / static_cast<float>(m_scale)));
++                int sum = 0, n = 0;
++                for (int y = std::max(j * kAgree - kAgree / 2, 0); y < std::min((j + 1) * kAgree + kAgree / 2, m_height); y++) {
++                    if (y + dy < 0 || y + dy >= m_height) {
++                        continue;
++                    }
++                    const uint8_t *p = &a[static_cast<size_t>(y) * m_width], *q = &b[static_cast<size_t>(y + dy) * m_width];
++                    for (int x = std::max({i * kAgree - kAgree / 2, 0, -dx}); x < std::min({(i + 1) * kAgree + kAgree / 2, m_width, m_width - dx}); x++, n++) {
++                        sum += std::abs(p[x] - q[x + dx]);
++                    }
++                }
++                const float apart = n > kAgree * kAgree / 2 ? static_cast<float>(sum) / static_cast<float>(n) / 40 : 10;
++                m_agree[static_cast<size_t>(j) * m_agreeX + i] = std::clamp((0.8f - apart) / 0.3f, 0.0f, 1.0f);
++            }
++        }
++    });
++    double agreed = 0;
++    for (const float v : m_agree) {
++        agreed += v;
++    }
++    m_stats.followed = static_cast<float>(agreed / static_cast<double>(m_agree.size()));
++}
++
++void Photo::render(int y, int rows, uint8_t *dst, size_t stride) const
++{
++    const int across = (width() + kTileX - 1) / kTileX, down = (rows + kTileY - 1) / kTileY;
++    Fusion::parallel(across * down, 1, [&](int a, int b) {
++        for (int k = a; k < b; k++) {
++            const int x0 = k % across * kTileX, y0 = y + k / across * kTileY;
++            tile(x0, y0, std::min(x0 + kTileX, width()), std::min({y0 + kTileY, y + rows, height()}), dst + static_cast<size_t>(y0 - y) * stride + static_cast<size_t>(x0) * 4, stride);
++        }
++    });
++}
++
++void Photo::tile(int x0, int y0, int x1, int y1, uint8_t *dst, size_t stride) const
++{
++    constexpr int kStep = 16; /* pixels that move together */
++    const int s = m_scale, w = x1 - x0, h = y1 - y0;
++    const int gx = (w + kStep - 1) / kStep, gy = (h + kStep - 1) / kStep;
++
++    /* Where each part comes from in the raw image */
++    struct Place {
++        int x, y;
++    };
++    std::vector<Place> places(static_cast<size_t>(gx) * gy);
++    int ax = INT_MAX, ay = INT_MAX, bx = INT_MIN, by = INT_MIN;
++    for (int j = 0; j < gy; j++) {
++        for (int i = 0; i < gx; i++) {
++            const Shift to = shift((static_cast<float>(x0 + i * kStep) + 0.5f * kStep) / static_cast<float>(s), (static_cast<float>(y0 + j * kStep) + 0.5f * kStep) / static_cast<float>(s));
++            const Place place{static_cast<int>(std::lround(to.x)), static_cast<int>(std::lround(to.y))};
++            places[static_cast<size_t>(j) * gx + i] = place;
++            ax = std::min(ax, place.x);
++            bx = std::max(bx, place.x);
++            ay = std::min(ay, place.y);
++            by = std::max(by, place.y);
++        }
++    }
++
++    /* Detail of that part of the raw image */
++    constexpr int kAround = 4;
++    const int rx0 = std::clamp(x0 + ax - kAround, 0, m_raw.width), rx1 = std::clamp(x1 + bx + kAround, 0, m_raw.width);
++    const int ry0 = std::clamp(y0 + ay - kAround, 0, m_raw.height), ry1 = std::clamp(y1 + by + kAround, 0, m_raw.height);
++    const int rw = rx1 - rx0, rh = ry1 - ry0;
++    std::vector<float> detail;
++    /* A tile whose motion is not to be believed would take too much */
++    const bool any = rw > 2 * kAround && rh > 2 * kAround && bx - ax < 256 && by - ay < 256;
++    if (any) {
++        const size_t area = static_cast<size_t>(rw) * rh;
++        std::vector<float> light(area), soft(area), noise(area);
++        std::vector<uint8_t> white(area);
++        for (int y = 0; y < rh; y++) {
++            line(ry0 + y, rx0, rx1, &light[static_cast<size_t>(y) * rw], &white[static_cast<size_t>(y) * rw], &noise[static_cast<size_t>(y) * rw]);
++        }
++        /* The lens has nothing as fine as a pixel: only noise is lost */
++        for (int y = 0; y < rh; y++) {
++            const float *l = &light[static_cast<size_t>(y) * rw];
++            float *d = &soft[static_cast<size_t>(y) * rw];
++            d[0] = l[0];
++            d[rw - 1] = l[rw - 1];
++            for (int x = 1; x < rw - 1; x++) {
++                d[x] = 0.25f * (l[x - 1] + l[x + 1]) + 0.5f * l[x];
++            }
++        }
++        detail.resize(area);
++        for (int y = 0; y < rh; y++) {
++            const float *p = &soft[static_cast<size_t>(std::max(y - 1, 0)) * rw], *q = &soft[static_cast<size_t>(y) * rw], *r = &soft[static_cast<size_t>(std::min(y + 1, rh - 1)) * rw];
++            float *d = &detail[static_cast<size_t>(y) * rw], *e = &noise[static_cast<size_t>(y) * rw];
++            /* What the photo already has */
++            const float ty = std::clamp((static_cast<float>(ry0 + y) + 0.5f) / static_cast<float>(s) - 0.5f, 0.0f, static_cast<float>(m_height - 1));
++            const int j = static_cast<int>(ty);
++            const float *m0 = &m_light[static_cast<size_t>(j) * m_width], *m1 = &m_light[static_cast<size_t>(std::min(j + 1, m_height - 1)) * m_width];
++            const float fy = ty - static_cast<float>(j);
++            for (int x = 0; x < rw; x++) {
++                const float tx = std::clamp((static_cast<float>(rx0 + x) + 0.5f) / static_cast<float>(s) - 0.5f, 0.0f, static_cast<float>(m_width - 1));
++                const int i = static_cast<int>(tx), i1 = std::min(i + 1, m_width - 1);
++                const float fx = tx - static_cast<float>(i);
++                const float around = std::max(mix(mix(m0[i], m0[i1], fx), mix(m1[i], m1[i1], fx), fy), 2.0f);
++                d[x] = (0.25f * (p[x] + r[x]) + 0.5f * q[x]) / around - 1;
++                /* 0.14: what the smoothing leaves of the noise */
++                e[x] *= 0.14f / (around * around);
++            }
++        }
++        /* Detail that stands out of the noise, over 5 x 5 pixels */
++        std::vector<float> power(area), sums(rw), doubts(rw);
++        for (int y = 0; y < rh; y++) {
++            float *d = &detail[static_cast<size_t>(y) * rw];
++            const uint8_t *over = &white[static_cast<size_t>(y) * rw];
++            const float *sure = m_sure.empty() ? nullptr : &m_sure[static_cast<size_t>((ry0 + y) / kBlock) * (m_raw.width / kBlock)];
++            for (int x = 0; x < rw; x++) {
++                d[x] = over[x] ? 0 : std::clamp(d[x], -0.7f, 1.5f) * (sure ? sure[(rx0 + x) / kBlock] : 1);
++                soft[static_cast<size_t>(y) * rw + x] = d[x] * d[x];
++            }
++        }
++        for (int y = 0; y < rh; y++) {
++            std::fill(sums.begin(), sums.end(), 0.0f);
++            std::fill(doubts.begin(), doubts.end(), 0.0f);
++            for (int k = -2; k <= 2; k++) {
++                const size_t at = static_cast<size_t>(std::clamp(y + k, 0, rh - 1)) * rw;
++                const float *p = &soft[at], *q = &noise[at];
++                for (int x = 0; x < rw; x++) {
++                    sums[x] += p[x];
++                    doubts[x] += q[x];
++                }
++            }
++            float *o = &power[static_cast<size_t>(y) * rw];
++            for (int x = 2; x < rw - 2; x++) {
++                const float found = (sums[x - 2] + sums[x - 1] + sums[x] + sums[x + 1] + sums[x + 2]) / 25;
++                const float doubt = (doubts[x - 2] + doubts[x - 1] + doubts[x] + doubts[x + 1] + doubts[x + 2]) / 25;
++                o[x] = std::max(found - kDoubt * doubt, 0.0f) / (found + 1e-6f);
++            }
++        }
++        for (size_t k = 0; k < area; k++) {
++            detail[k] *= power[k];
++        }
++    }
++
++    /* The photo at the full size, cubic, with that detail */
++    const int px0 = x0 / s - 2, pw = (x1 - 1) / s + 3 - px0 + 1;
++    std::vector<float> column(static_cast<size_t>(pw) * 3), out(static_cast<size_t>(w) * 3);
++    std::array<std::array<float, 4>, 4> weights{};
++    for (int k = 0; k < s; k++) {
++        const float t = (static_cast<float>(k) + 0.5f) / static_cast<float>(s) - 0.5f, f = t < 0 ? t + 1 : t;
++        weights[k] = {((-0.5f * f + 1) * f - 0.5f) * f, (1.5f * f - 2.5f) * f * f + 1, ((-1.5f * f + 2) * f + 0.5f) * f, (0.5f * f - 0.5f) * f * f};
++    }
++    for (int y = y0; y < y1; y++) {
++        const auto &wy = weights[y % s];
++        const int first = y / s - (2 * (y % s) + 1 < s ? 2 : 1);
++        std::fill(column.begin(), column.end(), 0.0f);
++        for (int k = 0; k < 4; k++) {
++            const uint8_t *row = &m_photo[static_cast<size_t>(std::clamp(first + k, 0, m_height - 1)) * m_width * 4];
++            for (int x = 0; x < pw; x++) {
++                const uint8_t *v = row + static_cast<size_t>(std::clamp(px0 + x, 0, m_width - 1)) * 4;
++                for (int c = 0; c < 3; c++) {
++                    column[static_cast<size_t>(x) * 3 + c] += wy[k] * v[c];
++                }
++            }
++        }
++        for (int x = x0; x < x1; x++) {
++            const auto &wx = weights[x % s];
++            const float *v = &column[static_cast<size_t>(x / s - (2 * (x % s) + 1 < s ? 2 : 1) - px0) * 3];
++            for (int c = 0; c < 3; c++) {
++                out[static_cast<size_t>(x - x0) * 3 + c] = wx[0] * v[c] + wx[1] * v[3 + c] + wx[2] * v[6 + c] + wx[3] * v[9 + c];
++            }
++        }
++        uint8_t *d = dst + static_cast<size_t>(y - y0) * stride;
++        const float ty = std::clamp((static_cast<float>(y) + 0.5f) / static_cast<float>(s * kAgree) - 0.5f, 0.0f, static_cast<float>(m_agreeY - 1));
++        const int j = static_cast<int>(ty), j1 = std::min(j + 1, m_agreeY - 1);
++        for (int x = x0; x < x1; x++) {
++            float gain = 1;
++            if (any) {
++                const Place &p = places[static_cast<size_t>((y - y0) / kStep) * gx + (x - x0) / kStep];
++                const int u = x + p.x - rx0, v = y + p.y - ry0;
++                if (u >= 0 && v >= 0 && u < rw && v < rh) {
++                    const float tx = std::clamp((static_cast<float>(x) + 0.5f) / static_cast<float>(s * kAgree) - 0.5f, 0.0f, static_cast<float>(m_agreeX - 1));
++                    const int i = static_cast<int>(tx), i1 = std::min(i + 1, m_agreeX - 1);
++                    const float agree = mix(mix(m_agree[static_cast<size_t>(j) * m_agreeX + i], m_agree[static_cast<size_t>(j) * m_agreeX + i1], tx - static_cast<float>(i)),
++                                            mix(m_agree[static_cast<size_t>(j1) * m_agreeX + i], m_agree[static_cast<size_t>(j1) * m_agreeX + i1], tx - static_cast<float>(i)), ty - static_cast<float>(j));
++                    gain = 1 + kSlope * kBoost * agree * detail[static_cast<size_t>(v) * rw + u];
++                }
++            }
++            const float *o = &out[static_cast<size_t>(x - x0) * 3];
++            uint8_t *q = d + static_cast<size_t>(x - x0) * 4;
++            for (int c = 0; c < 3; c++) {
++                q[c] = static_cast<uint8_t>(std::clamp(o[c] * gain + 0.5f, 0.0f, 255.0f));
++            }
++            q[3] = 255;
++        }
++    }
++}
++
++}
+diff --git a/src/plasmacamera/detail.h b/src/plasmacamera/detail.h
+new file mode 100644
+index 0000000..56b18da
+--- /dev/null
++++ b/src/plasmacamera/detail.h
+@@ -0,0 +1,97 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++/*
++ * Photos finer than what the hardware ISP takes (diting): one raw image of
++ * each pixel of the sensor, whose colours come in blocks of 4 x 4, adds its
++ * fine detail to an ordinary photo. That one gives everything else: colours,
++ * tones, HDR, and little noise.
++ */
++
++#pragma once
++
++#include "dngwriter.h"
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace Detail
++{
++
++struct Stats {
++    float level = 0; /* mean of the raw image above the black, 0 to 959 */
++    float noise = 0; /* of a raw pixel, in share of its value, mid-tones */
++    float followed = 0; /* share of the image where both agree */
++    int mended = 0; /* pixels without a value */
++    int moved = 0; /* pixels of the ordinary photo between the two */
++    int msPrepare = 0;
++};
++
++class Photo
++{
++public:
++    /*
++     * Ordinary photo of the same part of the scene, bytes B G R X without
++     * padding, scale times smaller than the raw image (2 or 4).
++     */
++    Photo(std::vector<uint8_t> photo, int width, int height, RawImage raw, int scale);
++
++    int width() const
++    {
++        return m_width * m_scale;
++    }
++    int height() const
++    {
++        return m_height * m_scale;
++    }
++
++    /* Lines y to y + rows, from all the cores */
++    void render(int y, int rows, uint8_t *dst, size_t stride) const;
++
++    const Stats &stats() const
++    {
++        return m_stats;
++    }
++
++    int rotation = 0; /* clockwise, for the viewer */
++    bool mirror = false;
++    std::array<float, 2> from{0, 0}, size{1, 1}; /* part that is wanted, for a zoom */
++
++private:
++    struct Shift {
++        float x = 0, y = 0; /* pixels of the raw image */
++    };
++
++    void mend();
++    void measure();
++    void balance();
++    void reduce();
++    void follow();
++    void refine();
++    Shift shift(float x, float y) const;
++    void line(int y, int x0, int x1, float *light, uint8_t *white, float *noise) const;
++    void tile(int x0, int y0, int x1, int y1, uint8_t *dst, size_t stride) const;
++
++    std::vector<uint8_t> m_photo;
++    int m_width, m_height, m_scale;
++    RawImage m_raw;
++    Stats m_stats;
++
++    std::array<int, 4> m_order{}; /* colour of the four blocks */
++    std::array<float, 64> m_phase{}; /* gain of each place in the pattern */
++    int m_grid = 8, m_cellsX = 0, m_cellsY = 0; /* side of the cells in pixels, and how many */
++    std::array<std::vector<uint16_t>, 3> m_colours; /* from each colour to the light, x 1000 */
++    std::vector<float> m_sure; /* by block */
++    std::vector<uint8_t> m_over;
++    std::array<std::vector<float>, 4> m_blocks, m_blockLight;
++    std::vector<float> m_light; /* the raw image at the size of the photo */
++    std::array<float, 2> m_noise{}; /* variance of a pixel: at no light, then by level */
++    int m_tilesX = 0, m_tilesY = 0;
++    std::vector<Shift> m_shifts; /* from the photo to the raw image */
++    int m_agreeX = 0, m_agreeY = 0;
++    std::vector<float> m_agree;
++};
++
++}
+diff --git a/src/plasmacamera/fusion.cpp b/src/plasmacamera/fusion.cpp
+index ad94884..bc0ed7f 100644
+--- a/src/plasmacamera/fusion.cpp
++++ b/src/plasmacamera/fusion.cpp
+@@ -23,25 +23,7 @@
+ namespace Fusion
+ {
+ 
+-namespace
+-{
+-
+-/* Side of the blocks that move as one */
+-constexpr int kTile = 64;
+-/* Weight of an image that agrees with the reference */
+-constexpr int kFull = 16;
+-constexpr int kLumaBins = 16;
+-
+-using Clock = std::chrono::steady_clock;
+-
+-int msSince(Clock::time_point t)
+-{
+-    return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count());
+-}
+-
+-/* Calls f(begin, end) on slices of [0, n) from all the cores */
+-template<typename F>
+-void parallel(int n, int grain, F f)
++void parallel(int n, int grain, const std::function<void(int, int)> &f)
+ {
+     std::atomic<int> next{0};
+     auto run = [&]() {
+@@ -67,6 +49,22 @@ void parallel(int n, int grain, F f)
+     }
+ }
+ 
++namespace
++{
++
++/* Side of the blocks that move as one */
++constexpr int kTile = 64;
++/* Weight of an image that agrees with the reference */
++constexpr int kFull = 16;
++constexpr int kLumaBins = 16;
++
++using Clock = std::chrono::steady_clock;
++
++int msSince(Clock::time_point t)
++{
++    return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count());
++}
++
+ struct Plane {
+     int width = 0;
+     int height = 0;
+@@ -488,6 +486,39 @@ std::array<float, 256> darkTable(float stops, bool plain)
+ 
+ } // namespace
+ 
++Motion follow(const std::vector<uint8_t> &image, const std::vector<uint8_t> &other, int width, int height)
++{
++    Frame a, b;
++    a.width = b.width = width;
++    a.height = b.height = height;
++    a.y = image;
++    b.y = other;
++    const Pyramid pa = pyramid(a), pb = pyramid(b);
++    Motion m;
++    m.tilesX = (width + kTile - 1) / kTile;
++    m.tilesY = (height + kTile - 1) / kTile;
++    const std::vector<Vec> moves = align(a, pa, b, pb, m.tilesX, m.tilesY);
++    m.x.resize(moves.size());
++    m.y.resize(moves.size());
++    parallel(m.tilesY, 1, [&](int first, int last) {
++        for (int k = first * m.tilesX; k < last * m.tilesX; k++) {
++            const int x0 = k % m.tilesX * kTile - kTile / 4, y0 = k / m.tilesX * kTile - kTile / 4;
++            const auto far = [&](int dx, int dy) {
++                return static_cast<float>(distance(a.y.data(), b.y.data(), width, height, x0, y0, kTile * 3 / 2, kTile * 3 / 2, moves[k].x + dx, moves[k].y + dy, 2));
++            };
++            /* Between the pixels: the differences go up in a straight line on each side */
++            const auto between = [&](float before, float at, float after) {
++                const float steep = std::max(before, after) - at;
++                return steep > 0 && before >= at && after >= at && before < kOutside && after < kOutside ? std::clamp((before - after) / (2 * steep), -0.5f, 0.5f) : 0.0f;
++            };
++            const float at = far(0, 0);
++            m.x[k] = static_cast<float>(moves[k].x) + between(far(-1, 0), at, far(1, 0));
++            m.y[k] = static_cast<float>(moves[k].y) + between(far(0, -1), at, far(0, 1));
++        }
++    });
++    return m;
++}
++
+ Frame fromNV12(const uint8_t *y, size_t yStride, const uint8_t *uv, size_t uvStride, int width, int height)
+ {
+     Frame f;
+diff --git a/src/plasmacamera/fusion.h b/src/plasmacamera/fusion.h
+index 0361f46..abe6d8c 100644
+--- a/src/plasmacamera/fusion.h
++++ b/src/plasmacamera/fusion.h
+@@ -82,6 +82,17 @@ float movement(const Thumbnail &before, const Thumbnail &after);
+ /* Share of the image near white, on a grid */
+ float clippedShare(const uint8_t *y, size_t stride, int width, int height, int step = 1);
+ 
++/* Calls f(begin, end) on slices of [0, n) from all the cores */
++void parallel(int n, int grain, const std::function<void(int, int)> &f);
++
++/* How far each block of an image has moved in another one of the same scene, 8 bits, in pixels and parts of them */
++struct Motion {
++    static constexpr int tile = 64; /* side of the blocks */
++    int tilesX = 0, tilesY = 0;
++    std::vector<float> x, y;
++};
++Motion follow(const std::vector<uint8_t> &image, const std::vector<uint8_t> &other, int width, int height);
++
+ /* Fuse the images (at least one) into dst, bytes B G R X */
+ Stats merge(const std::vector<Frame> &frames, uint8_t *dst, size_t dstStride, const Options &options = Options());
+ 
+diff --git a/src/plasmacamera/largejpeg.cpp b/src/plasmacamera/largejpeg.cpp
+new file mode 100644
+index 0000000..8c0ca73
+--- /dev/null
++++ b/src/plasmacamera/largejpeg.cpp
+@@ -0,0 +1,116 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "largejpeg.h"
++
++#include <algorithm>
++#include <csetjmp>
++#include <cstdio>
++#include <future>
++#include <vector>
++
++#include <jpeglib.h>
++
++namespace
++{
++
++struct Errors {
++    jpeg_error_mgr manager;
++    jmp_buf back;
++    char message[JMSG_LENGTH_MAX];
++};
++
++void failed(j_common_ptr info)
++{
++    auto *errors = reinterpret_cast<Errors *>(info->err);
++    errors->manager.format_message(info, errors->message);
++    longjmp(errors->back, 1);
++}
++
++/* No object with a destructor in there: longjmp would skip it */
++bool begin(jpeg_compress_struct &info, Errors &errors, FILE *file, int width, int height, int quality)
++{
++    if (setjmp(errors.back)) {
++        return false;
++    }
++    jpeg_create_compress(&info);
++    jpeg_stdio_dest(&info, file);
++    info.image_width = static_cast<JDIMENSION>(width);
++    info.image_height = static_cast<JDIMENSION>(height);
++    info.input_components = 4;
++    info.in_color_space = JCS_EXT_BGRX;
++    jpeg_set_defaults(&info);
++    jpeg_set_quality(&info, quality, TRUE);
++    jpeg_start_compress(&info, TRUE);
++    return true;
++}
++
++bool lines(jpeg_compress_struct &info, Errors &errors, uint8_t *data, size_t stride, int count)
++{
++    if (setjmp(errors.back)) {
++        return false;
++    }
++    for (int y = 0; y < count; y++) {
++        JSAMPROW row = data + static_cast<size_t>(y) * stride;
++        jpeg_write_scanlines(&info, &row, 1);
++    }
++    return true;
++}
++
++bool finish(jpeg_compress_struct &info, Errors &errors)
++{
++    if (setjmp(errors.back)) {
++        return false;
++    }
++    jpeg_finish_compress(&info);
++    return true;
++}
++
++}
++
++bool LargeJpeg::write(const std::string &fileName, const Detail::Photo &photo, int quality, std::string &error)
++{
++    constexpr int kRows = 384;
++    const int x0 = static_cast<int>(photo.from[0] * static_cast<float>(photo.width())) / 2 * 2, y0 = static_cast<int>(photo.from[1] * static_cast<float>(photo.height())) / 2 * 2;
++    const int width = std::min(static_cast<int>(photo.size[0] * static_cast<float>(photo.width())) / 2 * 2, photo.width() - x0);
++    const int height = std::min(static_cast<int>(photo.size[1] * static_cast<float>(photo.height())) / 2 * 2, photo.height() - y0);
++    const size_t stride = static_cast<size_t>(photo.width()) * 4;
++
++    FILE *file = fopen(fileName.c_str(), "wb");
++    if (!file) {
++        error = "cannot write " + fileName;
++        return false;
++    }
++    jpeg_compress_struct info{};
++    Errors errors{};
++    info.err = jpeg_std_error(&errors.manager);
++    errors.manager.error_exit = failed;
++    bool good = begin(info, errors, file, width, height, quality);
++
++    /* The next lines are computed while these are compressed */
++    std::vector<uint8_t> now(stride * kRows), next(stride * kRows);
++    const auto compute = [&](std::vector<uint8_t> &to, int y) {
++        if (y < height) {
++            photo.render(y0 + y, std::min(kRows, height - y), to.data(), stride);
++        }
++    };
++    if (good) {
++        compute(now, 0);
++    }
++    for (int y = 0; good && y < height; y += kRows) {
++        auto ready = std::async(std::launch::async, compute, std::ref(next), y + kRows);
++        good = lines(info, errors, now.data() + static_cast<size_t>(x0) * 4, stride, std::min(kRows, height - y));
++        ready.get();
++        now.swap(next);
++    }
++    good = good && finish(info, errors);
++    if (!good) {
++        error = errors.message;
++    }
++    jpeg_destroy_compress(&info);
++    if (fclose(file) != 0 && good) {
++        error = "disk full?";
++        good = false;
++    }
++    return good;
++}
+diff --git a/src/plasmacamera/largejpeg.h b/src/plasmacamera/largejpeg.h
+new file mode 100644
+index 0000000..213650b
+--- /dev/null
++++ b/src/plasmacamera/largejpeg.h
+@@ -0,0 +1,16 @@
++// SPDX-FileCopyrightText: 2026 alarm-xiaomi-diting
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++/* JPEG of a photo of 200 MP, computed while it is written: it is never whole in the memory (diting) */
++
++#pragma once
++
++#include "detail.h"
++
++#include <string>
++
++namespace LargeJpeg
++{
++/* false with the reason in error; the file may be there, incomplete */
++bool write(const std::string &fileName, const Detail::Photo &photo, int quality, std::string &error);
++}
+diff --git a/src/plasmacamera/settings.cpp b/src/plasmacamera/settings.cpp
+index 7e8a460..6c54bcd 100644
+--- a/src/plasmacamera/settings.cpp
++++ b/src/plasmacamera/settings.cpp
+@@ -197,6 +197,7 @@ void Settings::reset()
+ {
+     m_zoomAvailable = false;
+     m_highResolution = {};
++    m_fullResolution = {};
+     m_zoom = 1;
+     m_sensorZoom = false;
+     m_afZoom = 1;
+diff --git a/src/plasmacamera/settings.h b/src/plasmacamera/settings.h
+index 74166fd..590920f 100644
+--- a/src/plasmacamera/settings.h
++++ b/src/plasmacamera/settings.h
+@@ -108,6 +108,11 @@ public:
+     libcamera::Size highResolution() const { return m_highResolution; }
+     void setHighResolution(const libcamera::Size &size) { m_highResolution = size; }
+ 
++    /* Every pixel of the sensor (200 MP), or those of its middle for a 4x zoom, in raw images only */
++    static constexpr float kFineZoom = 4;
++    libcamera::Size fullResolution() const { return m_fullResolution; }
++    void setFullResolution(const libcamera::Size &size) { m_fullResolution = size; }
++
+     bool trySetManualFocus(float position);
+     void unSetManualFocus();
+     bool manualFocusSet() const;
+@@ -240,7 +245,7 @@ private:
+     bool m_flashAvailable = false;
+ 
+     bool m_zoomAvailable = false;
+-    libcamera::Size m_highResolution;
++    libcamera::Size m_highResolution, m_fullResolution;
+     float m_zoom = 1;
+     bool m_sensorZoom = false;
+     bool m_zoomLocked = false;
+diff --git a/src/plasmacamera/worker.cpp b/src/plasmacamera/worker.cpp
+index 5ea9af2..688109b 100644
+--- a/src/plasmacamera/worker.cpp
++++ b/src/plasmacamera/worker.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "camerasettings.h"
+ 
++#include <utility>
+ #include <sys/resource.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
+@@ -147,6 +148,12 @@ static bool searching(const libcamera::Request *request)
+  * many of 75, and the fusion needs about 1.6 GB with kHighBurst images.
+  */
+ static constexpr int kHighBurst = 5;
++/*
++ * Finer photos: a raw image of every pixel (252 MB, three of them in the
++ * camera), up to this share of the largest sensor gain (8x).
++ */
++static constexpr float kFineGain = 0.13f;
++static constexpr int kFineMemoryMB = 2200, kFineZoomMemoryMB = 900;
+ static constexpr int kHighMemoryMB = 2600;
+ 
+ static int availableMemoryMB()
+@@ -287,6 +294,8 @@ void Worker::capture()
+     m_stillFrame = 0;
+     m_burst = CameraSettings::self()->burstFusion();
+     m_raw = CameraSettings::self()->rawPhotos();
++    m_finer = 0;
++    m_fine.reset();
+     m_burstLength = 0;
+     m_burstMean = -1;
+     m_burstFrames.clear();
+@@ -312,6 +321,7 @@ void Worker::capture()
+         m_lampStable = 0;
+     }
+     planNight();
++    m_finer = finerScale();
+ 
+     // From the second stream: the viewfinder already has the exposure and the
+     // focus (a search in progress is waited for)
+@@ -354,6 +364,28 @@ void Worker::capture()
+     lightLamp();
+ }
+ 
++int Worker::finerScale()
++{
++    if (m_portrait || m_settings.fullResolution().isNull()) {
++        return 0;
++    }
++    const bool zoomed = m_settings.sensorZoom() && m_settings.zoom() >= Settings::kFineZoom - 0.01f;
++    if (!zoomed && (!CameraSettings::self()->fullResolution() || m_settings.sensorZoom())) {
++        return 0;
++    }
++    // The pixels alone need light, and the phone has to be free
++    const int memory = availableMemoryMB();
++    const bool dark = (m_nightTime || gainShare() > kFineGain) && !qEnvironmentVariableIsSet("PLASMA_CAMERA_FINE"); // for the tests
++    if (m_lamp || dark || !m_burst || memory < (zoomed ? kFineZoomMemoryMB : kFineMemoryMB) || (!zoomed && m_fusionPool.activeThreadCount())) {
++        qInfo() << "No finer photo: gain" << m_viewGain << "lamp" << m_lamp << "memory" << memory << "MB";
++        if (!zoomed) {
++            Q_EMIT notFine();
++        }
++        return 0;
++    }
++    return zoomed ? 2 : 4;
++}
++
+ bool Worker::wantsHighResolution() const
+ {
+     // The 2x mode of the sensor has the same pixels, for its part of the image
+@@ -760,9 +792,21 @@ int Worker::lengthOfBurst(float mean) const
+  * One image of the sensor as it is, with the exposure of the photo: libcamera
+  * keeps it from one configuration to the next.
+  */
+-void Worker::takeRaw()
++void Worker::takeRawImages()
+ {
+-    m_raw = false;
++    if (m_raw) {
++        takeRaw();
++    }
++    if (const int finer = std::exchange(m_finer, 0)) {
++        takeRaw(finer);
++    }
++}
++
++void Worker::takeRaw(int finer)
++{
++    if (!finer) {
++        m_raw = false;
++    }
+     m_captureWatch->stop();
+     stopViewFinder(false);
+ 
+@@ -775,18 +819,26 @@ void Worker::takeRaw()
+     // As large as the normal photos
+     libcamera::Size best;
+     for (const libcamera::Size &size : raw.formats().sizes(raw.pixelFormat)) {
+-        if (size.width <= 4096 && size.width * size.height > best.width * best.height) {
++        if (size.width <= (finer == 4 ? 16384 : 4096) && size.width * size.height > best.width * best.height) {
+             best = size;
+         }
+     }
+     if (!best.isNull()) {
+         raw.size = best;
+     }
++    if (finer == 4) {
++        raw.bufferCount = 3;
++    }
+     if (m_settings.sensorZoom()) {
+         libcamera::SensorConfiguration sensor;
+         sensor.bitDepth = 10;
+         sensor.analogCrop = m_settings.zoomCrop();
+         sensor.binning = {2, 2};
++        if (finer) {
++            const libcamera::Rectangle &crop = sensor.analogCrop;
++            sensor.analogCrop = libcamera::Rectangle(crop.x + static_cast<int>(crop.width / 4), crop.y + static_cast<int>(crop.height / 4), crop.width / 2, crop.height / 2);
++            sensor.binning = {1, 1};
++        }
+         sensor.outputSize = raw.size;
+         config->sensorConfig = sensor;
+     }
+@@ -809,7 +861,7 @@ void Worker::takeRaw()
+     }
+ 
+     // The first ones may be from before the exposure
+-    constexpr int kWanted = 4;
++    const int kWanted = finer ? 2 : 4;
+     QMutex mutex;
+     QWaitCondition arrived;
+     int count = 0;
+@@ -858,7 +910,7 @@ void Worker::takeRaw()
+     }
+     m_camera->requestCompleted.disconnect(this);
+     if (image->data.empty()) {
+-        qWarning() << "The sensor gave no raw image";
++        qWarning() << "The sensor gave no raw image" << raw.toString();
+         return;
+     }
+     image->width = static_cast<int>(raw.size.width);
+@@ -871,6 +923,10 @@ void Worker::takeRaw()
+     image->matrix = m_seenMatrix;
+     image->model = m_camera->properties().get(libcamera::properties::Model).value_or("");
+     qInfo() << "Raw image:" << raw.toString() << "at" << m_captureTime.elapsed() << "ms";
++    if (finer) {
++        m_fine = std::move(*image);
++        return;
++    }
+     Q_EMIT rawImage(image);
+ }
+ 
+@@ -1477,16 +1533,14 @@ bool Worker::collectBurst()
+ 
+     if (complete) {
+         m_dark = false;
+-        if (m_direct && !m_raw) {
++        if (m_direct && !m_raw && !m_finer) {
+             // The viewfinder goes on during the fusion
+             fuseBurst();
+             endDirect();
+             return true;
+         }
+         setMode(CaptureMode::None);
+-        if (m_raw) {
+-            takeRaw();
+-        }
++        takeRawImages();
+         fuseBurst();
+         QMetaObject::invokeMethod(this, [this]() {
+             switchConfiguration(false);
+@@ -1507,7 +1561,8 @@ void Worker::fuseBurst()
+         return Ipe::sharpen(nv12, luma, width, height);
+     };
+     qInfo() << "Burst captured in" << m_captureTime.elapsed() << "ms, lamp" << m_lamp;
+-    m_fusionPool.start([this, options, zoom = m_settings.digitalZoom(), frames = std::move(m_burstFrames)]() {
++    m_fusionPool.start([this, options, zoom = m_settings.digitalZoom(), frames = std::move(m_burstFrames), fine = std::exchange(m_fine, std::nullopt),
++                        scale = m_settings.sensorZoom() ? 2 : 4]() mutable {
+         // After the interface and the viewfinder, that go on meanwhile
+         setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+         setSmallCores(true); // a new thread has the affinity of its parent
+@@ -1515,6 +1570,30 @@ void Worker::fuseBurst()
+         const Fusion::Stats s = Fusion::merge(frames, image.bits(), image.bytesPerLine(), options);
+         qInfo().nospace() << "Burst fusion: " << s.frames << " images, " << s.used << " used per pixel, mean " << s.mean << ", noise " << s.noise
+                           << ", shadows x" << s.lift << ", HDR " << options.darkFrames << " images, " << 100 * s.recovered << " % recovered, white " << s.white << (s.sharpened ? ", sharpened by the IPE, " : ", ") << s.msAlign << " + " << s.msMerge << " + " << s.msTone << " ms";
++        frames = {};
++        if (fine) {
++            const QImage part = scale == 2 ? image.copy(zoomRect(image.size(), 2)) : image;
++            if (part.width() * scale == fine->width && part.height() * scale == fine->height) {
++                const auto finer = std::make_shared<Detail::Photo>(std::vector<uint8_t>(part.constBits(), part.constBits() + part.sizeInBytes()), part.width(), part.height(),
++                                                                   std::move(*fine), scale);
++                const Detail::Stats &d = finer->stats();
++                qInfo().nospace() << "Finer photo: " << finer->width() << " x " << finer->height() << ", raw level " << d.level << ", noise " << 100 * d.noise << " %, moved by "
++                                  << d.moved << ", followed " << 100 * d.followed << " %, " << d.msPrepare << " ms";
++                if (scale == 4) {
++                    const QRect kept = zoomRect(image.size(), zoom);
++                    const auto width = static_cast<float>(image.width()), height = static_cast<float>(image.height());
++                    finer->from = {static_cast<float>(kept.x()) / width, static_cast<float>(kept.y()) / height};
++                    finer->size = {static_cast<float>(kept.width()) / width, static_cast<float>(kept.height()) / height};
++                    Q_EMIT finePhoto(finer);
++                } else {
++                    image = QImage(finer->width(), finer->height(), QImage::Format_RGB32);
++                    finer->render(0, image.height(), image.bits(), static_cast<size_t>(image.bytesPerLine()));
++                    zoom /= 2;
++                }
++            } else {
++                qWarning() << "Finer photo: sizes that do not go together" << part.size() << fine->width << fine->height;
++            }
++        }
+         QQueue<QImage> result;
+         // On the whole image until there: the noise, and the sizes the IPE knows
+         result.enqueue(zoomed(std::move(image), zoom));
+diff --git a/src/plasmacamera/worker.h b/src/plasmacamera/worker.h
+index 1557150..d74ba70 100644
+--- a/src/plasmacamera/worker.h
++++ b/src/plasmacamera/worker.h
+@@ -21,6 +21,7 @@
+ #include <libcamera/libcamera.h>
+ #include <libcamera/framebuffer.h>
+ 
++#include "detail.h"
+ #include "dngwriter.h"
+ #include "converter.h"
+ 
+@@ -70,6 +71,8 @@ Q_SIGNALS:
+     void longExposure(int milliseconds); // hold still for that long; 0: done
+     void imagesTaken(); // the camera is free again, the photo comes later
+     void rawImage(const std::shared_ptr<RawImage> &image); // before the photo itself
++    void finePhoto(const std::shared_ptr<Detail::Photo> &photo); // the same, larger
++    void notFine(); // too dark, or no memory left: an ordinary photo
+     void captureFailed(); // no image will come for the capture
+ 
+ public:
+@@ -197,7 +200,11 @@ private:
+     void endDirect();
+     void freeBuffers();
+     void setControls(libcamera::Request *request);
+-    void takeRaw(); // stops the images: switchConfiguration() afterwards
++    void takeRaw(int finer = 0); // stops the images: switchConfiguration() afterwards
++    void takeRawImages(); // those that this photo needs
++    int finerScale(); // of the detail to add to this photo: 4 for 200 MP, 2 for the 4x zoom, 0: none
++    int m_finer = 0;
++    std::optional<RawImage> m_fine;
+     bool m_raw = false; // this photo needs one
+     std::array<float, 2> m_seenGains{1, 1}; // white balance and colour matrix of the viewfinder
+     std::array<float, 9> m_seenMatrix{1, 0, 0, 0, 1, 0, 0, 0, 1};
+diff --git a/src/plasmacameramanager.cpp b/src/plasmacameramanager.cpp
+index fea1ae9..5880cbf 100644
+--- a/src/plasmacameramanager.cpp
++++ b/src/plasmacameramanager.cpp
+@@ -13,6 +13,8 @@
+ #include "plasmacamera/portrait.h"
+ #include "plasmacameramanager.h"
+ 
++#include "plasmacamera/largejpeg.h"
++
+ #include <exiv2/exiv2.hpp>
+ #include <memory>
+ 
+@@ -21,6 +23,7 @@ namespace
+ 
+ // Of the HEVC encoder, 1 to 51: 50 MP has less in each pixel
+ constexpr int kHeifQp = 14, kHeifQpLarge = 18;
++constexpr int kFineQuality = 90; // JPEG of 200 MP
+ 
+ }
+ 
+@@ -396,6 +399,12 @@ void PlasmaCameraManager::setPlasmaCamera(PlasmaCamera *plasmaCamera)
+                     m_photos.last().raw = raw;
+                 }
+             });
++            connect(plasmaCamera, &PlasmaCamera::finePhoto, this, [this](const std::shared_ptr<Detail::Photo> &fine) {
++                // Its smaller image comes just after
++                if (!m_photos.isEmpty()) {
++                    m_photos.head().fine = fine;
++                }
++            });
+             connect(plasmaCamera, &PlasmaCamera::captureFailed, this, [this]() {
+                 if (!m_photos.isEmpty()) {
+                     m_photos.removeLast();
+@@ -568,7 +577,7 @@ void PlasmaCameraManager::processCaptureImage(const QQueue<QImage> &frames)
+ 
+     // 12 MP take about half a second: not in the thread of the interface
+     m_savePool.start([this, image = frames.head(), id = photo.id, requested = m_imageCaptureFileName, pattern = m_filenamePattern,
+-                      path = m_outputPath, mirror = photo.mirror, degrees = photo.degrees, time = photo.time, heif = fileFormat() == HEIF, portrait = photo.portrait, raw = photo.raw]() mutable {
++                      path = m_outputPath, mirror = photo.mirror, degrees = photo.degrees, time = photo.time, heif = fileFormat() == HEIF, portrait = photo.portrait, raw = photo.raw, fine = photo.fine]() mutable {
+         const auto newFile = [&](const QString &extension) {
+             QString name = PlasmaLibcameraUtils::generateFileName(requested, extension, pattern, path);
+             // Two photos in the same second
+@@ -578,7 +587,7 @@ void PlasmaCameraManager::processCaptureImage(const QQueue<QImage> &frames)
+             }
+             return name;
+         };
+-        QString fileName = newFile(heif ? QStringLiteral("heic") : QStringLiteral("jpg"));
++        QString fileName = newFile(heif && !fine ? QStringLiteral("heic") : QStringLiteral("jpg"));
+ 
+         if (raw) {
+             raw->rotation = (qRound(degrees) % 360 + 360) % 360;
+@@ -592,6 +601,30 @@ void PlasmaCameraManager::processCaptureImage(const QQueue<QImage> &frames)
+             raw.reset();
+         }
+ 
++        if (fine) {
++            // 200 MP: no encoder takes them but this one, turned by the viewer
++            QElapsedTimer timer;
++            timer.start();
++            std::string error;
++            const bool saved = LargeJpeg::write(fileName.toStdString(), *fine, kFineQuality, error);
++            fine.reset();
++            if (saved) {
++                writeExifData(fileName, time, (qRound(degrees) % 360 + 360) % 360);
++                qInfo() << "Fine photo:" << QFileInfo(fileName).size() << "bytes in" << timer.elapsed() << "ms";
++            } else {
++                qWarning() << "Fine photo not saved:" << error.c_str();
++                QFile::remove(fileName);
++            }
++            QMetaObject::invokeMethod(this, [this, saved, id, fileName]() {
++                if (saved) {
++                    Q_EMIT imageSaved(id, fileName);
++                } else {
++                    setError(id, ResourceError, QStringLiteral("Could not save to file: %1").arg(fileName));
++                }
++            }, Qt::QueuedConnection);
++            return;
++        }
++
+         // Flip image if requested
+         if (mirror) {
+             image = image.mirrored(); // Deprecated, replace with image.flipped() once we are on Qt 6.9
+@@ -721,7 +754,7 @@ void PlasmaCameraManager::setExifData(Exiv2::ExifData &exifData, const QDateTime
+     exifData["Exif.Photo.OffsetTimeDigitized"] = exifOffset;
+ }
+ 
+-void PlasmaCameraManager::writeExifData(const QString &fileName, const QDateTime &time)
++void PlasmaCameraManager::writeExifData(const QString &fileName, const QDateTime &time, int rotation)
+ {
+     try {
+         Exiv2::Image::UniquePtr image = Exiv2::ImageFactory::open(fileName.toStdString());
+@@ -734,6 +767,9 @@ void PlasmaCameraManager::writeExifData(const QString &fileName, const QDateTime
+         Exiv2::ExifData &exifData = image->exifData();
+ 
+         setExifData(exifData, time);
++        if (rotation) {
++            exifData["Exif.Image.Orientation"] = static_cast<uint16_t>(rotation == 90 ? 6 : rotation == 180 ? 3 : 8);
++        }
+ 
+         image->setExifData(exifData);
+         image->writeMetadata();
+diff --git a/src/plasmacameramanager.h b/src/plasmacameramanager.h
+index d205ed8..77438f0 100644
+--- a/src/plasmacameramanager.h
++++ b/src/plasmacameramanager.h
+@@ -259,7 +259,7 @@ private:
+      * Writes EXIF data based on the current camera state to the given fileName.
+      */
+     static void setExifData(Exiv2::ExifData &exifData, const QDateTime &time);
+-    static void writeExifData(const QString &fileName, const QDateTime &time);
++    static void writeExifData(const QString &fileName, const QDateTime &time, int rotation = 0);
+     static bool saveHeif(QFile &file, const QImage &image, const QDateTime &time);
+ 
+     void setAudioRecordingEnabledInternal(bool enabled);
+@@ -320,6 +320,7 @@ private:
+         bool mirror;
+         int portrait; // blur, 0 to 100; -1: ordinary photo
+         std::shared_ptr<RawImage> raw; // as well
++        std::shared_ptr<Detail::Photo> fine{}; // instead of the image
+     };
+     QQueue<Photo> m_photos;
+ 
+-- 
+2.43.0
+

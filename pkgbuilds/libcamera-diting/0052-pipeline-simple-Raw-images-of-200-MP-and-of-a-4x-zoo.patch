@@ -1,0 +1,100 @@
+From 4e5a35acdb8fa6de9734e9aa2cff622a6264db53 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 14:16:38 +0300
+Subject: [PATCH] pipeline: simple: Raw images of 200 MP and of a 4x zoom
+ (diting)
+
+The S5KHP1 also gives its whole resolution, 16384x12288, and the centre
+quarter of it, in raw images only: wider than what the BPS takes, or with
+the colours in blocks of 4x4 pixels.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 35 ++++++++++++++++++++----
+ 1 file changed, 29 insertions(+), 6 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index eb8ed5b..11a72e8 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -292,6 +292,9 @@ bool isRaw(const StreamConfiguration &cfg)
+ 
+ } /* namespace */
+ 
++/* Widest image of the Qualcomm BPS */
++constexpr unsigned int kBpsMaxWidth = 8192;
++
+ class SimpleCameraData : public Camera::Private
+ {
+ public:
+@@ -1118,7 +1121,9 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
+ 	 * Qualcomm BPS: the largest modes (50 MP) only with a parameter block
+ 	 * of their own, the default one does not fit them.
+ 	 */
+-	if (bps_ && static_cast<uint64_t>(size.width) * size.height > 4096 * 3072 &&
++	const bool rawOnly = bps_ && size.width > kBpsMaxWidth;
++	if (bps_ && !rawOnly &&
++	    static_cast<uint64_t>(size.width) * size.height > 4096 * 3072 &&
+ 	    bpsFile("bps-params", &size).empty())
+ 		return;
+ 
+@@ -1164,7 +1169,9 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
+ 		config.captureFormat = pixelFormat;
+ 		config.captureSize = format.size;
+ 
+-		if (converter_) {
++		if (rawOnly) {
++			/* Wider than the BPS takes (200 MP): raw images only */
++		} else if (converter_) {
+ 			config.outputFormats = converter_->formats(pixelFormat);
+ 			/* 10 bits: only for a second stream that asks for it */
+ 			if (bps_) {
+@@ -1636,12 +1643,23 @@ void SimpleCameraData::setSensorCrop(const CameraConfiguration &config, const Si
+ 	    config.sensorConfig->analogCrop.width > sensorZoomCrop_.width)
+ 		return;
+ 
+-	Rectangle crop = sensorZoomCrop_;
++	/*
++	 * 4x zoom: raw images only, the colours come in blocks of 4x4 pixels
++	 * that the BPS cannot read.
++	 */
++	Rectangle wanted = sensorZoomCrop_;
++	if (config.sensorConfig->analogCrop.width <= wanted.width / 2 &&
++	    config.size() == 1 && isRaw(config.at(0)))
++		wanted = Rectangle(wanted.x + wanted.width / 4, wanted.y + wanted.height / 4,
++				   wanted.width / 2, wanted.height / 2);
++
++	Rectangle crop = wanted;
+ 	V4L2Subdevice *subdev = sensor_->device();
+ 	int ret = subdev->setSelection(0, V4L2_SEL_TGT_CROP, &crop);
+-	if (ret || crop != sensorZoomCrop_) {
++	if (ret || crop != wanted) {
+ 		LOG(SimplePipeline, Warning)
+-			<< "The sensor driver has no 2x zoom mode, whole array used";
++			<< "The sensor driver has no zoom mode for " << wanted
++			<< ", " << crop << " used";
+ 		return;
+ 	}
+ 
+@@ -4035,6 +4053,10 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+ 		if (!sensorConfig && captureSize == Size(1280, 720) &&
+ 		    sensor->model() == "s5khp1")
+ 			continue;
++		/* Raw images of the whole resolution: the same */
++		if (data_->bps_ && captureSize.width > kBpsMaxWidth &&
++		    maxRawStreamSize != captureSize)
++			continue;
+ 
+ 		if (maxOutputSize.width >= maxProcessedStreamSize.width &&
+ 		    maxOutputSize.height >= maxProcessedStreamSize.height &&
+@@ -4358,7 +4380,8 @@ SimplePipelineHandler::generateConfiguration(Camera *camera, Span<const StreamRo
+ 		 */
+ 		for (const SizeRange &range : formats.begin()->second) {
+ 			if (static_cast<uint64_t>(range.max.width) * range.max.height >
+-			    static_cast<uint64_t>(cfg.size.width) * cfg.size.height)
++			    static_cast<uint64_t>(cfg.size.width) * cfg.size.height &&
++			    !(data->bps_ && range.max.width > kBpsMaxWidth))
+ 				cfg.size = range.max;
+ 		}
+ 		/*
+-- 
+2.43.0
+

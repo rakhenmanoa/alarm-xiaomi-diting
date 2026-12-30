@@ -1236,3 +1236,23 @@ principale, 4K à 30 images/s, sans le zoom 2× du capteur (zoom numérique seul
   0,88 à 0,89 contre 0,82 à 0,85), saturation un peu plus faible. 60 s sans image perdue.
 - **Limites** : une seule pose par image, donc plus de bruit dans les ombres (non mesuré) ; pas de nettoyage du bruit de couleur
   comme en vidéo ordinaire ; pas encore vu sur un écran HDR.
+
+## Photo 200 Mpx et zoom 4× (30 déc. 2026)
+
+`plasma-camera-diting` 0040, libcamera 0052, noyau 0962. Bouton 12M / 50M / 200M en photo ; zoom 4× du capteur pour les photos dès 4×.
+
+- **Capteur** : `mode0`, 16384 × 12288 à 6,5 images/s, 252 Mo par image ; ou ses 4096 × 3072 pixels du centre. Brut seulement :
+  couleurs par blocs de 4 × 4 (ordre G B / R G), plus large que ce que prend le BPS.
+- **Principe** : la photo ordinaire (rafale, HDR, couleurs) est prise d'abord, puis une image brute. Celle-ci ne donne que le détail
+  fin, le reste vient de la photo agrandie. Les blocs sont ramenés à la lumière avec les couleurs de la photo, le calage se fait
+  par carrés de 64 pixels. Pas de détail là où une couleur sature, où les couleurs changent d'un bloc au suivant, où les deux images
+  ne se ressemblent pas, ou sous le bruit (modèle tiré de l'image elle-même).
+- **Pixels vides** : le capteur rend parfois 0 sur quelques dizaines de pixels d'une rangée ; remplacés par la rangée voisine.
+- **Durées** : environ 1 s de prise en plus, puis 1,5 s de calcul et 3 s d'écriture pour 200 Mpx ; 0,2 s pour le 4×. L'image de
+  200 Mpx est calculée par bandes pendant la compression, jamais entière en mémoire (JPEG, 14 Mo, tournée par l'EXIF).
+- **Conditions** : gain de 8 au plus, ni flash ni pose de nuit, 2,2 Go libres ; sinon photo ordinaire, avec un message pour 200 Mpx.
+  `PLASMA_CAMERA_FINE=1` ne tient pas compte de la lumière (essais).
+- **Ouverture** : Qt refuse les images de plus de 256 Mo décodées ; `/usr/lib/environment.d/60-grandes-photos.conf` monte la limite à
+  1 Go (à la prochaine session). Koko : pointe à 1,6 Go.
+- **Limites** : l'objectif ne donne presque rien de plus fin que le 50 Mpx ou le zoom 2× (mesures plus haut). Essayé en intérieur sombre
+  et téléphone posé seulement ; pas encore dehors, ni à la main.

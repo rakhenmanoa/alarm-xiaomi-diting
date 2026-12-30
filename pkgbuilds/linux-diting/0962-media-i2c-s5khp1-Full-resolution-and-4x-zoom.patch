@@ -1,0 +1,160 @@
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 14:55:00 +0300
+Subject: [PATCH] media: i2c: s5khp1: Add the full resolution and a 4x zoom
+
+16384x12288 at 6.5 fps, and the 4096x3072 pixels of its middle at 23 fps,
+selected with the crop. Raw images for photos: the colours come in blocks
+of 4x4 pixels, not as a Bayer pattern.
+---
+--- a/drivers/media/i2c/s5khp1.c
++++ b/drivers/media/i2c/s5khp1.c
+@@ -78,6 +78,17 @@
+ #define S5KHP1_REG_VTS			CCI_REG16(0x0340)
+ #define S5KHP1_VTS_MAX			0xffff
+ 
++/* Part of the array that is read, with a margin around the image */
++#define S5KHP1_REG_X_START		CCI_REG16(0x0344)
++#define S5KHP1_REG_Y_START		CCI_REG16(0x0346)
++#define S5KHP1_REG_X_END		CCI_REG16(0x0348)
++#define S5KHP1_REG_Y_END		CCI_REG16(0x034a)
++#define S5KHP1_REG_X_SIZE		CCI_REG16(0x034c)
++#define S5KHP1_REG_Y_SIZE		CCI_REG16(0x034e)
++#define S5KHP1_REG_X_OFFSET		CCI_REG16(0x0350)
++#define S5KHP1_REG_Y_OFFSET		CCI_REG16(0x0352)
++#define S5KHP1_WINDOW_MARGIN		16
++
+ #define S5KHP1_REG_TEST_PATTERN		CCI_REG16(0x0600)
+ 
+ #define S5KHP1_FW_DEFAULT		"s5khp1.camregs"
+@@ -126,6 +137,7 @@
+ 	unsigned int link_freq_index;
+ 	struct v4l2_rect crop;		/* Analogue crop in native pixels */
+ 	const char *table;		/* Register table in the firmware */
++	bool window;			/* Only the crop, unlike the table */
+ };
+ 
+ static const char * const s5khp1_test_pattern_menu[] = {
+@@ -143,9 +155,9 @@
+ 	"vddd",		/* digital core */
+ };
+ 
+-#define S5KHP1_NUM_MODES		7
+-/* Modes set by size; the last one is set by its crop */
+-#define S5KHP1_NUM_SIZES		6
++#define S5KHP1_NUM_MODES		9
++/* Modes set by size; the last ones are set by their crop */
++#define S5KHP1_NUM_SIZES		7
+ 
+ struct s5khp1 {
+ 	struct device *dev;
+@@ -207,13 +219,6 @@
+ 		.crop = { 0, 0, 16384, 12288 },
+ 		.table = "mode1",
+ 	},
+-	/*
+-	 * The full resolution mode (16384x12288, "mode0", 6.5 fps) is left
+-	 * out: its frame is wider than the GPU software ISP can take as a
+-	 * texture (20480 bytes per line) and its RGB output (800 MB) is of no
+-	 * use; it would also become the default of applications asking for
+-	 * the largest size.
+-	 */
+ 	{
+ 		/* 4x4 binned 16:9, 60 fps */
+ 		.width = 4096,
+@@ -272,6 +277,22 @@
+ 	},
+ 	{
+ 		/*
++		 * Full resolution, 6.5 fps: raw images for photos only. The
++		 * colours come in blocks of 4x4 pixels, not as a Bayer pattern.
++		 */
++		.width = 16384,
++		.height = 12288,
++		.hts = 19200,
++		.vts = 12698,
++		.exposure = 12000,
++		.pixel_rate = 1584710400,
++		.again_max = S5KHP1_AGAIN_MAX_FULL,
++		.link_freq_index = 2,
++		.crop = { 0, 0, 16384, 12288 },
++		.table = "mode0",
++	},
++	{
++		/*
+ 		 * 2x2 binned, centre half of the array, 30 fps: 2x zoom with
+ 		 * the size of the first mode, selected with the crop.
+ 		 */
+@@ -286,6 +307,23 @@
+ 		.crop = { 4096, 3072, 8192, 6144 },
+ 		.table = "mode10",
+ 	},
++	{
++		/*
++		 * Full resolution, centre quarter of the array, 23 fps: 4x
++		 * zoom, selected with the crop. Same blocks of 4x4 pixels.
++		 */
++		.width = 4096,
++		.height = 3072,
++		.hts = 19200,
++		.vts = 3580,
++		.exposure = 3500,
++		.pixel_rate = 1584710400,
++		.again_max = S5KHP1_AGAIN_MAX_FULL,
++		.link_freq_index = 2,
++		.crop = { 6144, 4608, 4096, 3072 },
++		.table = "mode0",
++		.window = true,
++	},
+ };
+ 
+ /*
+@@ -528,6 +566,27 @@
+ 	return ret;
+ }
+ 
++static int s5khp1_write_window(struct s5khp1 *s5khp1,
++			       const struct s5khp1_mode *mode)
++{
++	const struct v4l2_rect *r = &mode->crop;
++	const unsigned int m = S5KHP1_WINDOW_MARGIN;
++	int ret = 0;
++
++	cci_write(s5khp1->regmap, S5KHP1_REG_X_START, r->left - m, &ret);
++	cci_write(s5khp1->regmap, S5KHP1_REG_Y_START, r->top - m, &ret);
++	cci_write(s5khp1->regmap, S5KHP1_REG_X_END,
++		  r->left + r->width + m - 1, &ret);
++	cci_write(s5khp1->regmap, S5KHP1_REG_Y_END,
++		  r->top + r->height + m - 1, &ret);
++	cci_write(s5khp1->regmap, S5KHP1_REG_X_SIZE, mode->width, &ret);
++	cci_write(s5khp1->regmap, S5KHP1_REG_Y_SIZE, mode->height, &ret);
++	cci_write(s5khp1->regmap, S5KHP1_REG_X_OFFSET, m, &ret);
++	cci_write(s5khp1->regmap, S5KHP1_REG_Y_OFFSET, m, &ret);
++
++	return ret;
++}
++
+ static int s5khp1_enable_streams(struct v4l2_subdev *sd,
+ 				 struct v4l2_subdev_state *state, u32 pad,
+ 				 u64 streams_mask)
+@@ -559,6 +618,12 @@
+ 	if (ret)
+ 		goto error;
+ 
++	if (s5khp1->mode->window) {
++		ret = s5khp1_write_window(s5khp1, s5khp1->mode);
++		if (ret)
++			goto error;
++	}
++
+ 	/* Also writes the orientation register */
+ 	ret = __v4l2_ctrl_handler_setup(s5khp1->sd.ctrl_handler);
+ 
+@@ -725,7 +790,7 @@
+ 
+ /*
+  * Among the modes of the current size, the one with the smallest crop that
+- * holds the requested width: whole array or 2x zoom. Setting the format goes
++ * holds the requested width: whole array, 2x or 4x zoom. Setting the format goes
+  * back to the whole array.
+  */
+ static int s5khp1_set_selection(struct v4l2_subdev *sd,
