@@ -1156,6 +1156,18 @@ capteur depuis l'espace utilisateur, puis la fenêtre par les registres standard
 - **Détail réel** : spectre croisé de deux moyennes de 16 images (le bruit s'annule), moins celui d'une image floue (bruit fixe).
   Dans une pièce peu éclairée, le signal tombe d'un facteur 4 par bande et rejoint le bruit fixe vers 0,25 cycle par pixel de
   0,64 µm, la limite du mode 2×. Le 4× n'y apporterait presque rien. À refaire sur un texte imprimé en plein jour.
+- Refait le 30 déc. 2026, moyennes de 32 images, mise au point cherchée à chaque fois, signal net moins signal flou rapporté au
+  flou, par cycles par pixel natif :
+
+  | Scène | 0,125-0,18 | 0,18-0,25 | 0,25-0,32 | 0,32-0,40 | 0,40-0,50 |
+  |---|---|---|---|---|---|
+  | intérieur, gain 17× (32× en 4×) | 6,75 | 5,15 | 0,26 | 0,74 | 0,43 |
+  | points très lumineux, gain 1× | 2,70 | 1,03 | -0,02 | 0,08 | 0,03 |
+
+  Le signal s'effondre à 0,25, là où s'arrête déjà le 2×. Côte à côte sur trois détails contrastés de la première scène, le 2× agrandi
+  et le 4× montrent les mêmes contours, même en moyennant 32 images. Le bord en biais n'a rien donné (pas de bord exploitable).
+- À gain et pose égaux, le `mode0` est au moins aussi lumineux que le 2× : ne pas multiplier le gain par 4.
+- Conclusion provisoire : ni zoom 4× du capteur ni photo 200 Mpx pour l'instant. Reste à voir une mire ou une page imprimée bien éclairée.
 
 ## Flash (29 déc. 2026)
 

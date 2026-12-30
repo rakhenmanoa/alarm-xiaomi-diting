@@ -92,7 +92,7 @@ oublier. Sources en bas de page.
 | Fonction | État | Ce qu'il faudrait sous Linux |
 |---|:---:|---|
 | Regroupement de pixels HP1 (ChameleonCell : 16 en 1 → 12,5 Mpx, 4 en 1 → 50 Mpx, plein 200 Mpx) | 🟡 | modes 12,5 et 50 Mpx exposés par le pilote ; 200 Mpx (16384 × 12288) : patch `0908` côté CSI, à vérifier (remosaïquage dans le capteur ?) |
-| Zoom dans le capteur (recadrage 2×/4× sans perte, « in-sensor zoom ») | 🟡 | 2× ✅ sur la principale : `mode10`, patch noyau 0944, libcamera 0035, bouton 1× / 2× de `plasma-camera-diting` -11 ; 4× : fenêtre 4096 × 3072 du `mode0` essayée, couleurs par blocs de 4 × 4 à remettre en Bayer ; intérêt à confirmer en plein jour |
+| Zoom dans le capteur (recadrage 2×/4× sans perte, « in-sensor zoom ») | 🟡 | 2× ✅ sur la principale : `mode10`, patch noyau 0944, libcamera 0035, bouton 1× / 2× de `plasma-camera-diting` -11 ; 4× : fenêtre 4096 × 3072 du `mode0` essayée, couleurs par blocs de 4 × 4 à remettre en Bayer ; pas de détail mesurable de plus que le 2× sur trois scènes (30 déc. 2026, docs/isp-materiel.md), pas encore essayé sur une mire ou une page imprimée bien éclairée |
 | HDR décalé (Staggered HDR, 3 expositions, 100 dB) | ⬜ | trames multiples par canaux virtuels CSI, fusion (BPS/IFE HDR ou logiciel) |
 | Smart-ISO / Smart-ISO Pro (double gain de conversion) | ⬜ | registres du capteur ; Smart-ISO Pro = HDR vidéo par fusion des deux gains |
 | Multi-échantillonnage (lectures multiples moyennées) | ⬜ | registres du capteur, basse lumière |
