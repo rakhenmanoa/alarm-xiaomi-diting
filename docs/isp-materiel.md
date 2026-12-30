@@ -1250,7 +1250,8 @@ principale, 4K à 30 images/s, sans le zoom 2× du capteur (zoom numérique seul
 - **Pixels vides** : le capteur rend parfois 0 sur quelques dizaines de pixels d'une rangée ; remplacés par la rangée voisine.
 - **Durées** : environ 1 s de prise en plus, puis 1,5 s de calcul et 3 s d'écriture pour 200 Mpx ; 0,2 s pour le 4×. L'image de
   200 Mpx est calculée par bandes pendant la compression, jamais entière en mémoire (JPEG, 14 Mo, tournée par l'EXIF).
-- **Conditions** : gain de 8 au plus, ni flash ni pose de nuit, 2,2 Go libres ; sinon photo ordinaire, avec un message pour 200 Mpx.
+- **Conditions** : gain de 8 au plus et 2,2 Go libres ; sinon photo ordinaire, avec un message pour 200 Mpx. Avec assez de lumière, le flash
+  reste éteint, même réglé sur « toujours ».
   `PLASMA_CAMERA_FINE=1` ne tient pas compte de la lumière (essais).
 - **Ouverture** : Qt refuse les images de plus de 256 Mo décodées ; `/usr/lib/environment.d/60-grandes-photos.conf` monte la limite à
   1 Go (à la prochaine session). Koko : pointe à 1,6 Go.
