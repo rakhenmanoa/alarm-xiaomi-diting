@@ -1,3 +1,8 @@
-pre_remove() {
-  systemctl disable --now charge-diting.service
+post_install() {
+  # l'ancienne version s'activait au besoin dans /etc
+  rm -f /etc/systemd/system/multi-user.target.wants/charge-diting.service
+  systemctl daemon-reload
+  systemctl restart charge-diting.service || :
 }
+post_upgrade() { post_install; }
+pre_remove() { systemctl stop charge-diting.service || :; }

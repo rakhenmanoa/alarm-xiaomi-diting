@@ -8,6 +8,7 @@ BAT = PSY + "/qcom-battmgr-bat/"
 USB = PSY + "/qcom-battmgr-usb/"
 CONF = os.environ.get("CHARGE_DITING_CONF", "/etc/charge-diting.conf")
 DONNEES = os.environ.get("CHARGE_DITING_DATA", "/usr/share/charge-diting")
+PALIER = os.environ.get("CHARGE_DITING_ETAT", "/run/charge-diting/palier")
 AIDE = "/usr/lib/charge-diting/aide"
 
 # Types de chargeur du firmware (qti_battery_charger.c de Xiaomi)
@@ -63,6 +64,7 @@ def etat():
         "statut": STATUTS.get(statut, statut), "niveau": nombre(BAT + "capacity"),
         "puissance": None if u is None or i is None else u * i,
         "ubat": u, "ibat": i, "temp": div(BAT + "temp", 10),
+        "palier": nombre(PALIER),
         "cycles": nombre(BAT + "cycle_count"),
         "branche": nombre(USB + "online") == 1,
         "uin": div(USB + "voltage_now", 1e6), "iin": div(USB + "current_now", 1e6),

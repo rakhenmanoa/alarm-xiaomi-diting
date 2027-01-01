@@ -27,13 +27,7 @@ appliquer() {
 	printf 'LIMITE=%s\nCOURANT=%s\n' "$LIMITE" "$COURANT" > "$CONF.tmp"
 	chmod 644 "$CONF.tmp"
 	mv "$CONF.tmp" "$CONF"
-	# L'arrêt du service rétablit la charge et retire la limite de courant
-	if [ "$LIMITE" = 0 ] && [ "$COURANT" = -1 ]; then
-		systemctl disable --now "$SERVICE"
-	else
-		systemctl enable "$SERVICE"
-		systemctl restart "$SERVICE"
-	fi
+	systemctl restart "$SERVICE"
 }
 
 # Arrête la charge 10 s et compare le courant de la batterie, avant et pendant

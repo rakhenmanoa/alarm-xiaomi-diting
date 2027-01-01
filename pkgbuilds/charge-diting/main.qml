@@ -50,10 +50,15 @@ ApplicationWindow {
                 x: 20; width: parent.width - 40; spacing: 12
                 Label { Layout.topMargin: 20; font.pixelSize: 56; font.weight: Font.Light
                         text: win.f(win.s.puissance, 1, "W") }
-                Texte { text: (win.s.niveau ?? "?") + " %, " + (win.s.arretee ? "limite atteinte, charge arrêtée" : (win.s.statut || "état inconnu")) }
+                Texte { text: (win.s.niveau ?? "?") + " %, " + (win.s.arretee ? (win.s.palier >= 4 ? "charge arrêtée" : "limite atteinte, charge arrêtée") : (win.s.statut || "état inconnu")) }
                 ProgressBar { Layout.fillWidth: true; from: 0; to: 100; value: win.s.niveau ?? 0 }
                 Texte { color: "#e5484d"; visible: win.s.temp >= 45
                         text: "Batterie chaude : débranche le chargeur." }
+                Texte { color: "#d97706"; visible: win.s.branche === true && win.s.palier > 0
+                        text: win.s.palier >= 4 ? "Batterie chaude : charge arrêtée, elle reprendra une fois refroidie."
+                            : "Batterie tiède : courant réduit à " + [0, 1.5, 1, 0.5][win.s.palier] + " A au plus." }
+                Texte { visible: win.s.pilote === true && win.s.palier === null
+                        color: "#e5484d"; text: "Protection thermique arrêtée." }
                 Ligne { nom: "Température"; valeur: win.f(win.s.temp, 1, "°C") }
                 Ligne { nom: "Batterie"; valeur: win.vaw(win.s.ubat, win.s.ibat, 2) }
                 Ligne { nom: "Cycles"; valeur: win.s.cycles ?? "indisponible" }

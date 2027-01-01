@@ -3,8 +3,8 @@
 # Réglages : patch noyau 0963 (voir docs/charge.md).
 pkgname=charge-diting
 pkgver=0.1.0
-pkgrel=2
-pkgdesc="Xiaomi diting : suivi de la charge, limite de charge, courant maximal"
+pkgrel=3
+pkgdesc="Xiaomi diting : suivi de la charge, protection thermique, limite de charge, courant maximal"
 arch=(any)
 url="https://github.com/rakhenmanoa/alarm-xiaomi-diting"
 license=(MIT)
@@ -21,6 +21,9 @@ package() {
   install -Dm755 -t "$pkgdir/usr/lib/charge-diting" aide service
   install -Dm644 -t "$pkgdir/usr/share/charge-diting" main.qml Conso.qml
   install -Dm644 -t "$pkgdir/usr/lib/systemd/system" charge-diting.service
+  # toujours actif : c'est la protection thermique
+  install -d "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
+  ln -s ../charge-diting.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/"
   install -Dm644 -t "$pkgdir/etc" charge-diting.conf
   install -Dm644 -t "$pkgdir/usr/share/polkit-1/actions" fr.diting.charge.policy
   install -Dm644 -t "$pkgdir/usr/share/applications" charge-diting.desktop

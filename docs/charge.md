@@ -74,8 +74,25 @@ dépend que de bibliothèques Android courantes et de `/sys/class/qcom-battery/`
 Piste propre : lui fournir ces fichiers depuis le pilote et l'exécuter tel quel, depuis la sauvegarde de
 l'utilisateur. La vérification reste réelle ; ni le programme ni sa clé n'entrent dans le dépôt.
 
-**Préalable : une régulation thermique.** HyperOS réduit le courant selon la température ; Linux ne le fait pas
-encore. Ne pas dépasser 2 A sans elle.
+## Protection thermique
+
+`charge-diting.service` est toujours actif et réduit le courant selon la température de la batterie :
+
+| Température | Courant maximal |
+|---|---|
+| moins de 40 °C | réglage de l'appli, ou celui du firmware |
+| 40 °C | 1,5 A |
+| 42 °C | 1 A |
+| 43,5 °C | 0,5 A |
+| 45 °C | charge arrêtée, le chargeur alimente le téléphone |
+
+Il remonte d'un palier une fois 2 °C sous le seuil. Température illisible trois fois de suite : 0,5 A. Ces seuils sont
+un choix prudent, pas ceux d'HyperOS. Le palier en cours est dans `/run/charge-diting/palier`.
+
+Essayé sur le téléphone le 1er janv. 2027 avec des seuils abaissés (`CHARGE_DITING_SEUILS`) : 1,48 A, 0,99 A,
+0,48 A puis 0 mA mesurés. À 2 A, la batterie se stabilise à 38,5 °C. Pas encore vu : un vrai échauffement à 40 °C.
+
+Limite : endormi, le téléphone garde le dernier palier et ne réagit plus.
 
 ## Appli `charge-diting`
 
@@ -92,8 +109,7 @@ Différences avec la version OnePlus : sur le diting le courant d'entrée est n�
 le courant **de la batterie**, et seulement à la baisse. Les options « chargeur non reconnu » et 2,5 / 3 A en
 entrée n'ont pas d'équivalent.
 
-Les réglages sont dans `/etc/charge-diting.conf`, appliqués par `charge-diting.service` (actif seulement si un
-réglage l'est). Au seuil, la charge s'arrête et le chargeur alimente le téléphone, sans cycler la batterie ; elle
+Les réglages sont dans `/etc/charge-diting.conf`, appliqués par `charge-diting.service`. Au seuil, la charge s'arrête et le chargeur alimente le téléphone, sans cycler la batterie ; elle
 reprend 5 points plus bas. Elle reprend aussi si le câble est retiré, si le niveau est illisible, si le service
 s'arrête ou à l'extinction.
 

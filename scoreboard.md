@@ -60,4 +60,4 @@ même noyau, pas encore revérifiées ici.
 | Encodage matériel | ❌ | le firmware se bloque au démarrage du flux |
 | **Divers** | | |
 | Vibreur | ✅ | patch `0904` |
-| Batterie, charge | 🟡 | niveau, courant, état de charge dans UPower ; limite de charge et courant maximal marchent (patch `0963`, appli `charge-diting`) ; pas de charge rapide : [docs/charge.md](docs/charge.md) |
+| Batterie, charge | 🟡 | niveau, courant, état de charge dans UPower ; limite de charge, courant maximal et protection thermique de la charge marchent, Power Delivery aussi (9 V) (patch `0963`, appli `charge-diting`) ; pas de charge rapide : [docs/charge.md](docs/charge.md) |

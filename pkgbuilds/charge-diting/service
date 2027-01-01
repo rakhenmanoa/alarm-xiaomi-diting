@@ -1,22 +1,29 @@
 #!/bin/bash
+# Protection thermique : moins de courant quand la batterie chauffe, arrêt à 45 °C.
 # Limite de charge : arrête la charge au seuil, la reprend 5 points plus bas.
 # Arrêtée, la batterie ne débite rien : le chargeur continue d'alimenter le téléphone.
 # Le firmware du diting ignore les seuils standard, d'où ce service.
 set -u
 P=${CHARGE_DITING_PSY:-/sys/class/power_supply}
 CONF=${CHARGE_DITING_CONF:-/etc/charge-diting.conf}
-PAUSE=${CHARGE_DITING_PAUSE:-30}
+PAUSE=${CHARGE_DITING_PAUSE:-10}            # chargeur branché
+REPOS=${CHARGE_DITING_REPOS:-30}            # sur batterie
+ETAT=${CHARGE_DITING_ETAT:-/run/charge-diting/palier}
+# Seuils en dixièmes de degré, et courant maximal (µA) à chaque palier ; 0 : arrêt
+read -ra SEUILS <<< "${CHARGE_DITING_SEUILS:-400 420 435 450}"
+PALIERS=(-1 1500000 1000000 500000 0)
+MARGE=20
 B=$P/qcom-battmgr-bat
 U=$P/qcom-battmgr-usb
 ECART=5
-LIMITE=0 COURANT=-1 veille=
+LIMITE=0 COURANT=-1 veille= palier=0 rates=0 plein=
 
 while IFS='=' read -r cle val; do
 	case "$cle=$val" in
 		LIMITE=0|LIMITE=[6-9]0|LIMITE=[6-9]5) LIMITE=$val ;;
 		COURANT=-1|COURANT=500000|COURANT=[1-4]000000) COURANT=$val ;;
 	esac
-done < "$CONF"
+done 2>/dev/null < "$CONF"
 
 lire() { local v=; read -r v 2>/dev/null < "$1"; printf %s "$v"; }
 
@@ -27,6 +34,28 @@ arreter() {
 		echo inhibit-charge > "$B/charge_behaviour"
 }
 reprendre() { ! arretee || echo auto > "$B/charge_behaviour"; }
+
+# Monte aussitôt, redescend d'un palier à la fois, 2 °C sous le seuil
+mesurer_palier() {
+	local t; t=$(lire "$B/temp")
+	if ! [[ $t =~ ^-?[0-9]+$ ]]; then
+		# température illisible plusieurs fois : prudence
+		[ $((++rates)) -lt 3 ] || [ "$palier" -ge 3 ] || palier=3
+		return
+	fi
+	rates=0
+	while [ "$palier" -lt 4 ] && [ "$t" -ge "${SEUILS[palier]}" ]; do palier=$((palier + 1)); done
+	if [ "$palier" -gt 0 ] && [ "$t" -lt $((SEUILS[palier - 1] - MARGE)) ]; then palier=$((palier - 1)); fi
+}
+
+# Le plus petit du réglage et du palier (-1 : pas de limite)
+regler_courant() {
+	local c=$COURANT p=${PALIERS[palier]} a
+	[ "$p" != 0 ] || p=${PALIERS[3]}
+	if [ "$p" != -1 ] && { [ "$c" = -1 ] || [ "$p" -lt "$c" ]; }; then c=$p; fi
+	a=$(lire "$B/constant_charge_current")
+	[ "${a:--1}" = "$c" ] || echo "$c" > "$B/constant_charge_current"
+}
 
 # Endormi pendant la charge, le téléphone dépasserait le seuil
 bloquer_veille() {
@@ -41,7 +70,8 @@ bloquer_veille() {
 fin() {
 	trap - EXIT
 	reprendre
-	[ "$COURANT" = -1 ] || echo -1 > "$B/constant_charge_current"
+	echo -1 > "$B/constant_charge_current"
+	rm -f "$ETAT"
 	bloquer_veille 0
 	exit 0
 }
@@ -49,28 +79,29 @@ trap fin EXIT INT TERM HUP
 
 [ -e "$B/charge_behaviour" ] || { echo "noyau sans le patch 0963" >&2; exit 0; }
 
+dernier=
 while :; do
-	# perdu quand le firmware de charge (ADSP) redémarre
-	if [ "$COURANT" != -1 ] && [ "$(lire "$B/constant_charge_current")" != "$COURANT" ]; then
-		echo "$COURANT" > "$B/constant_charge_current"
+	mesurer_palier
+	if [ "$palier" != "$dernier" ]; then
+		[ -z "$dernier" ] || echo "palier thermique $palier ($(lire "$B/temp") dixièmes de degré)"
+		dernier=$palier
+		echo "$palier" 2>/dev/null > "$ETAT"
 	fi
-	if [ "$LIMITE" != 0 ]; then
-		n=$(lire "$B/capacity")
-		if ! [[ $n =~ ^[0-9]+$ ]] || [ "$(lire "$U/online")" != 1 ]; then
-			reprendre
-		elif [ "$n" -ge "$LIMITE" ]; then
-			arreter
-		elif [ "$n" -le $((LIMITE - ECART)) ]; then
-			reprendre
-		elif arretee; then
-			arreter
-		fi
-		if arretee || [ "$(lire "$U/online")" != 1 ]; then
-			bloquer_veille 0
-		else
-			bloquer_veille 1
-		fi
+	regler_courant
+
+	n=$(lire "$B/capacity"); branche=$(lire "$U/online")
+	if [ "$LIMITE" = 0 ] || [ "$branche" != 1 ] || ! [[ $n =~ ^[0-9]+$ ]]; then plein=
+	elif [ "$n" -ge "$LIMITE" ]; then plein=1
+	elif [ "$n" -le $((LIMITE - ECART)) ]; then plein=
 	fi
-	sleep "$PAUSE" &
+
+	if [ "$branche" = 1 ] && { [ -n "$plein" ] || [ "$palier" = 4 ]; }; then arreter
+	else reprendre
+	fi
+	if [ "$LIMITE" != 0 ] && [ "$branche" = 1 ] && [ -z "$plein" ]; then bloquer_veille 1
+	else bloquer_veille 0
+	fi
+
+	if [ "$branche" = 1 ]; then sleep "$PAUSE" & else sleep "$REPOS" & fi
 	wait $!
 done
