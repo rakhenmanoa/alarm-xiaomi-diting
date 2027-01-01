@@ -5,7 +5,7 @@ Retour au [README principal](../README.md).
 **État : pilote, service et appli marchent sur le téléphone (1er janv. 2027).** Limite à 60 % : charge arrêtée au
 passage à 60 %, batterie à 0 mA ensuite. Service tué brutalement : la charge reprend, puis systemd le relance et la
 limite revient. Pas encore essayés : les boutons au doigt avec la demande de mot de passe, la reprise 5 points plus
-bas, le débranchement, une charge de plus de 1 A, la veille.
+bas, le débranchement, la veille.
 
 Le module est installé à la main dans `/usr/lib/modules/7.4.0-diting/updates/`. **À supprimer** (puis
 `sudo depmod -a`) dès qu'un paquet `linux-diting` contenant le patch `0963` est installé : il masquerait celui du paquet.
@@ -50,6 +50,32 @@ Laissés de côté volontairement : les propriétés qui déclarent la batterie 
 limites de courant sans contrôle. Idem pour les fausses mesures (`FAKE_TEMP`…) et le mode transport.
 
 `charge_counter` est en mAh dans ce firmware, pas en µAh.
+
+## Power Delivery
+
+Négocié par l'ADSP, sans intervention de Linux. Mesuré le 1er janv. 2027, batterie à 64 % :
+
+| Chargeur | Contrat | Entrée | Batterie |
+|---|---|---|---|
+| mural simple (DCP) | 5 V, 1 A | 5 W | 0,45 A |
+| Power Delivery | 9 V, 2 A | environ 13 W | **1,98 A**, 38 °C |
+
+Le plafond est alors le courant de la batterie, fixé à 2 A par le firmware (`xiaomi/charge_current`).
+
+`xiaomi/apdo_max` vaut 33 avec les deux chargeurs, même sans PD : ce n'est pas la puissance du chargeur branché.
+
+### Plafond de 2 A : piste de l'authentification (non prouvée)
+
+`xiaomi/authentic` vaut 0. Sous HyperOS, c'est le programme `/vendor/bin/batterysecret` qui l'écrit : il envoie un
+nombre aléatoire à la jauge (`VERIFY_DIGEST`, n° 1), compare sa réponse à son propre calcul, puis écrit
+`authentic`. Il fait de même avec le chargeur par messages USB-PD (`pd_verifed`). Il n'utilise pas TrustZone et ne
+dépend que de bibliothèques Android courantes et de `/sys/class/qcom-battery/`.
+
+Piste propre : lui fournir ces fichiers depuis le pilote et l'exécuter tel quel, depuis la sauvegarde de
+l'utilisateur. La vérification reste réelle ; ni le programme ni sa clé n'entrent dans le dépôt.
+
+**Préalable : une régulation thermique.** HyperOS réduit le courant selon la température ; Linux ne le fait pas
+encore. Ne pas dépasser 2 A sans elle.
 
 ## Appli `charge-diting`
 

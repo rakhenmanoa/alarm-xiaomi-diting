@@ -3,7 +3,7 @@
 # Réglages : patch noyau 0963 (voir docs/charge.md).
 pkgname=charge-diting
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Xiaomi diting : suivi de la charge, limite de charge, courant maximal"
 arch=(any)
 url="https://github.com/rakhenmanoa/alarm-xiaomi-diting"

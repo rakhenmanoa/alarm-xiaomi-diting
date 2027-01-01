@@ -13,6 +13,10 @@ ApplicationWindow {
         if (typeof u !== "number" || typeof i !== "number") return "indisponible"
         return u.toFixed(n) + " V / " + i.toFixed(2) + " A ≈ " + (u * i).toFixed(1) + " W"
     }
+    function contrat(u, i) {
+        if (typeof u !== "number" || typeof i !== "number") return "indisponible"
+        return Number(u.toFixed(1)) + " V, " + Number(i.toFixed(1)) + " A, " + (u * i).toFixed(0) + " W"
+    }
     function ouiNon(v) { return typeof v !== "number" ? "indisponible" : v ? "oui" : "non" }
     function maj() { s = pont.etat() }
     function regler(quoi, valeur, attente) { message = attente || ""; occupe = true; pont.regler(quoi, valeur) }
@@ -58,7 +62,7 @@ ApplicationWindow {
                 Ligne { nom: "Branché"; valeur: win.s.branche ? "oui" : "non" }
                 Ligne { nom: "Entrée"; valeur: win.vaw(win.s.uin, win.s.iin, 2) }
                 Ligne { visible: win.s.pilote === true; nom: "Type"; valeur: win.s.type ?? "indisponible" }
-                Ligne { visible: win.s.pilote === true; nom: "Puissance annoncée"; valeur: win.f(win.s.apdo, 0, "W") }
+                Ligne { nom: "Maximum négocié"; valeur: win.s.branche ? win.contrat(win.s.umax, win.s.imax) : "aucun" }
                 Ligne { visible: win.s.pilote === true; nom: "Charge rapide"; valeur: win.ouiNon(win.s.rapide) }
                 Ligne { visible: win.s.pilote === true; nom: "Batterie authentifiée"; valeur: win.ouiNon(win.s.authentique) }
                 Ligne { visible: win.s.pilote === true; nom: "Chargeur Xiaomi vérifié"; valeur: win.ouiNon(win.s.verifie) }
