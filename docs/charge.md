@@ -85,7 +85,7 @@ Le plafond a été lu avec l'entrée du chargeur coupée (`force-discharge`), do
 - Le message `VERIFY_DIGEST` fait 52 octets ; la réponse à l'écriture aussi.
 - **Ne jamais écrire 0 dans `authentic`.** Le plafond reste à 6 A, et après cette écriture la jauge ne répondait plus :
   le firmware renvoyait le défi tel quel, avec l'ancien comme le nouveau pilote. Le pilote ignore donc le 0. Un
-  redémarrage devrait rétablir la réponse (à vérifier).
+  redémarrage a rétabli la réponse.
 - La vérification du chargeur (`pd_verifed`) n'est pas faite : pas de charge 120 W.
 
 Ni le programme ni sa clé n'entrent dans le dépôt.
@@ -96,8 +96,8 @@ Installation, avec `bubblewrap` et Waydroid présents (`DOSSIER` : le `vendor` d
 sudo /usr/lib/charge-diting/importer DOSSIER
 ```
 
-Le service fait ensuite vérifier la batterie à chaque démarrage (trois essais au plus). **Enchaînement automatique
-pas encore validé sur le téléphone** : il attend un redémarrage.
+Le service fait ensuite vérifier la batterie à chaque démarrage (trois essais au plus). Validé au
+démarrage du 1er janv. 2027 : batterie authentifiée 40 s après le lancement du noyau, du premier coup.
 
 ## Protection thermique
 
