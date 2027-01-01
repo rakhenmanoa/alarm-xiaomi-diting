@@ -56,3 +56,4 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0955** : BPS à 600 MHz, tension comprise, pour les images de plus de 30 Mpx (8K : 29 ms par image à 480 MHz sans charge, trop avec)
 - **0956** : mode 1080p du HP1 jusqu'à 240 i/s (VBLANK plus court)
 - **0957** : BPS à 600 MHz aussi au-delà de 450 Mpx/s, cadence annoncée par `VIDIOC_S_PARM` (1080p à 240 i/s)
+- **0963** : charge : arrêt de la charge (`inhibit-charge`), coupure du chargeur, courant maximal et propriétés Xiaomi du firmware (voir docs/charge.md) ; essayé sur le téléphone

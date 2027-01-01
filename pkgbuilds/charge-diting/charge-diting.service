@@ -1,0 +1,13 @@
+[Unit]
+Description=Limite de charge du diting
+ConditionPathExists=/etc/charge-diting.conf
+
+[Service]
+ExecStart=/usr/lib/charge-diting/service
+# Même tué brutalement, le service ne laisse pas la charge arrêtée
+ExecStopPost=-/bin/sh -c 'echo auto > /sys/class/power_supply/qcom-battmgr-bat/charge_behaviour'
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

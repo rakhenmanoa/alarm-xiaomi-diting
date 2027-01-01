@@ -1,0 +1,28 @@
+# Suivi et réglage de la charge. Adapté de charge-oneplus (OnePlus 8) :
+# https://github.com/rakmahefa/charge-oneplus
+# Réglages : patch noyau 0963 (voir docs/charge.md).
+pkgname=charge-diting
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Xiaomi diting : suivi de la charge, limite de charge, courant maximal"
+arch=(any)
+url="https://github.com/rakhenmanoa/alarm-xiaomi-diting"
+license=(MIT)
+depends=(bash python python-pyqt6 qt6-declarative qt6-svg polkit polkit-kde-agent systemd)
+backup=(etc/charge-diting.conf)
+install=charge-diting.install
+source=(charge-diting aide service main.qml Conso.qml charge-diting.service
+        charge-diting.conf fr.diting.charge.policy charge-diting.desktop charge-diting.svg)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+package() {
+  cd "$srcdir"
+  install -Dm755 charge-diting "$pkgdir/usr/bin/charge-diting"
+  install -Dm755 -t "$pkgdir/usr/lib/charge-diting" aide service
+  install -Dm644 -t "$pkgdir/usr/share/charge-diting" main.qml Conso.qml
+  install -Dm644 -t "$pkgdir/usr/lib/systemd/system" charge-diting.service
+  install -Dm644 -t "$pkgdir/etc" charge-diting.conf
+  install -Dm644 -t "$pkgdir/usr/share/polkit-1/actions" fr.diting.charge.policy
+  install -Dm644 -t "$pkgdir/usr/share/applications" charge-diting.desktop
+  install -Dm644 -t "$pkgdir/usr/share/icons/hicolor/scalable/apps" charge-diting.svg
+}

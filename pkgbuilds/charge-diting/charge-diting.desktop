@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Charge
+Comment=Suivi et réglage de la charge
+Exec=charge-diting
+Icon=charge-diting
+Categories=System;Settings;

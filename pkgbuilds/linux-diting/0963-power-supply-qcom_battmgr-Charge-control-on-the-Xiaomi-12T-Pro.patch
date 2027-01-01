@@ -1,0 +1,506 @@
+From a7e24e95a6e31b2aadfe5c19ce05eda5f1914ae4 Mon Sep 17 00:00:00 2001
+From: Fanasina RANDRIATSARAFARA <m.randriatsarafara.f@gmail.com>
+Date: Fri, 1 Jan 2027 09:14:56 +0300
+Subject: [PATCH] power: supply: qcom_battmgr: Charge control on the Xiaomi 12T
+ Pro
+
+The charger firmware of the Xiaomi 12T Pro ignores the standard charge
+thresholds. Use what Xiaomi's driver uses instead (qti_battery_charger.c,
+branch bsp-diting-s-oss of MiCode/Xiaomi_Kernel_OpenSource):
+
+- charge_behaviour: inhibit-charge sets the battery charging current to 0
+  (BATT_CONSTANT_CURRENT), the charger keeps powering the phone;
+  force-discharge suspends the charger input (XM_PROP_INPUT_SUSPEND).
+  Both are undone when the driver goes away and at shutdown.
+- constant_charge_current: charging current limit in uA, -1 to remove it.
+- xiaomi/: raw values of the firmware, read on demand.
+
+The published sources date from Android 12. Some property numbers have
+changed since: those used here are the ones of the HyperOS 2 module.
+
+The reply to a write does not always carry the property that was written,
+so only its opcode is checked, as Xiaomi's driver does. Properties that
+authenticate the battery or the charger, or fake a measurement, are left
+out on purpose.
+
+Tested on the phone with a 5 V, 1 A charge: 0 mA in the battery when
+inhibited, -0.7 A with the input suspended, 0.18 A with a 0.2 A limit.
+---
+ drivers/power/supply/qcom_battmgr.c | 371 +++++++++++++++++++++++++++-
+ 1 file changed, 369 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 080b9e15f..a907f2a39 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -101,8 +101,26 @@ enum qcom_battmgr_variant {
+ 
+ #define BATTMGR_CHG_CTRL_LIMIT_EN	0x48
+ 
+-/* Unsolicited vendor status broadcast of the Xiaomi charger firmware */
++/*
++ * Vendor properties of the Xiaomi charger firmware (BC_XM_STATUS_GET/SET in
++ * Xiaomi's qti_battery_charger.c, bsp-diting-s-oss). The numbers are those of
++ * the HyperOS 2 module (OS2.0.204): the published Android 12 sources have the
++ * same ones up to 39, and lower ones after that.
++ * The firmware also sends BATTMGR_XIAOMI_STATUS on its own every few minutes.
++ */
+ #define BATTMGR_XIAOMI_STATUS		0x50
++#define BATTMGR_XIAOMI_STATUS_SET	0x51
++#define XM_CONNECTOR_TEMP		2
++#define XM_AUTHENTIC			3
++#define XM_REAL_TYPE			6
++#define XM_PD_VERIFIED			19
++#define XM_CC_ORIENTATION		36
++#define XM_INPUT_SUSPEND		37
++#define XM_FAST_CHARGE			38
++#define XM_APDO_MAX			45
++#define XM_TYPEC_MODE			84
++#define XM_FG_FULL_CHARGE		124
++#define XM_FG_CYCLE_COUNT		127
+ #define CHARGE_CTRL_START_THR_MIN	50
+ #define CHARGE_CTRL_START_THR_MAX	95
+ #define CHARGE_CTRL_END_THR_MIN		55
+@@ -323,6 +341,17 @@ struct qcom_battmgr {
+ 	 */
+ 	bool bat_prop_constant_current;
+ 
++	/* Xiaomi charger firmware: request in flight, and what was asked for */
++	struct {
++		bool present;
++		bool get_pending;
++		unsigned int get_opcode;
++		u32 get_property;
++		u32 value;
++		int behaviour;
++		int current_limit;
++	} xiaomi;
++
+ 	struct power_supply *ac_psy;
+ 	struct power_supply *bat_psy;
+ 	struct power_supply *usb_psy;
+@@ -406,6 +435,61 @@ static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcod
+ 	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+ }
+ 
++/*
++ * Send a request with the property number of the firmware, without the
++ * translation of qcom_battmgr_request_property(). The firmware reports a
++ * refusal as a positive number.
++ */
++static int qcom_battmgr_xiaomi_request(struct qcom_battmgr *battmgr, int opcode,
++				       u32 property, u32 value)
++{
++	struct qcom_battmgr_property_request request = {
++		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
++		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
++		.hdr.opcode = cpu_to_le32(opcode),
++		.battery = cpu_to_le32(0),
++		.property = cpu_to_le32(property),
++		.value = cpu_to_le32(value),
++	};
++	int ret;
++
++	lockdep_assert_held(&battmgr->lock);
++
++	ret = qcom_battmgr_request(battmgr, &request, sizeof(request));
++
++	return ret > 0 ? -EIO : ret;
++}
++
++static int qcom_battmgr_xiaomi_set(struct qcom_battmgr *battmgr, int opcode,
++				   u32 property, u32 value)
++{
++	guard(mutex)(&battmgr->lock);
++
++	return qcom_battmgr_xiaomi_request(battmgr, opcode, property, value);
++}
++
++/* @opcode is BATTMGR_XIAOMI_STATUS or BATTMGR_BAT_PROPERTY_GET */
++static int qcom_battmgr_xiaomi_get(struct qcom_battmgr *battmgr, int opcode,
++				   u32 property, u32 *value)
++{
++	int ret;
++
++	guard(mutex)(&battmgr->lock);
++
++	battmgr->xiaomi.get_opcode = opcode;
++	battmgr->xiaomi.get_property = property;
++	smp_store_release(&battmgr->xiaomi.get_pending, true);
++	ret = qcom_battmgr_xiaomi_request(battmgr, opcode, property, 0);
++	/* Still pending: another message completed the request */
++	if (READ_ONCE(battmgr->xiaomi.get_pending) && !ret)
++		ret = -EIO;
++	WRITE_ONCE(battmgr->xiaomi.get_pending, false);
++	if (!ret)
++		*value = battmgr->xiaomi.value;
++
++	return ret;
++}
++
+ static int qcom_battmgr_update_status(struct qcom_battmgr *battmgr)
+ {
+ 	struct qcom_battmgr_update_request request = {
+@@ -547,6 +631,25 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 	enum qcom_battmgr_unit unit = battmgr->unit;
+ 	int ret;
+ 
++	/*
++	 * What was asked for, without a request: an error here would drop the
++	 * whole uevent, and upower would lose the battery.
++	 */
++	if (battmgr->xiaomi.present) {
++		switch (psp) {
++		case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++			val->intval = battmgr->xiaomi.behaviour;
++			return 0;
++		case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++			if (battmgr->xiaomi.current_limit < 0)
++				return -ENODATA;
++			val->intval = battmgr->xiaomi.current_limit;
++			return 0;
++		default:
++			break;
++		}
++	}
++
+ 	if (!battmgr->service_up)
+ 		return -EAGAIN;
+ 
+@@ -926,6 +1029,205 @@ static const struct power_supply_desc sm8350_bat_psy_desc = {
+ 	.get_property = qcom_battmgr_bat_get_property,
+ };
+ 
++static const enum power_supply_property xiaomi_bat_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_VOLTAGE_OCV,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_CHARGE_COUNTER,
++	POWER_SUPPLY_PROP_CYCLE_COUNT,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
++	POWER_SUPPLY_PROP_MODEL_NAME,
++	POWER_SUPPLY_PROP_TIME_TO_FULL_AVG,
++	POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG,
++	POWER_SUPPLY_PROP_INTERNAL_RESISTANCE,
++	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
++	POWER_SUPPLY_PROP_POWER_NOW,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++};
++
++/*
++ * inhibit-charge: no battery current, the charger still powers the phone.
++ * force-discharge: charger input suspended, the phone runs on the battery.
++ */
++static int qcom_battmgr_xiaomi_set_behaviour(struct qcom_battmgr *battmgr, int behaviour)
++{
++	bool inhibit = behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
++	bool suspend = behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE;
++	int ret;
++
++	if (!inhibit && !suspend && behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO)
++		return -EINVAL;
++
++	/* A request that failed may still have been applied: remember to undo it */
++	if (inhibit || suspend)
++		battmgr->xiaomi.behaviour = behaviour;
++
++	ret = qcom_battmgr_xiaomi_set(battmgr, BATTMGR_XIAOMI_STATUS_SET,
++				      XM_INPUT_SUSPEND, suspend);
++	if (ret)
++		return ret;
++
++	ret = qcom_battmgr_xiaomi_set(battmgr, BATTMGR_BAT_PROPERTY_SET,
++				      BATT_FW_CONSTANT_CURRENT,
++				      inhibit ? 0 : battmgr->xiaomi.current_limit);
++	if (!ret)
++		battmgr->xiaomi.behaviour = behaviour;
++
++	return ret;
++}
++
++static int qcom_battmgr_xiaomi_set_property(struct power_supply *psy,
++					    enum power_supply_property psp,
++					    const union power_supply_propval *pval)
++{
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++	int val = pval->intval;
++	int ret = 0;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return qcom_battmgr_xiaomi_set_behaviour(battmgr, val);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		/* -1 removes the limit, as in Xiaomi's driver */
++		if (val < -1)
++			return -EINVAL;
++		/* While charging is inhibited, only applied afterwards */
++		if (battmgr->xiaomi.behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
++			ret = qcom_battmgr_xiaomi_set(battmgr, BATTMGR_BAT_PROPERTY_SET,
++						      BATT_FW_CONSTANT_CURRENT, val);
++		if (!ret)
++			battmgr->xiaomi.current_limit = val;
++		return ret;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int qcom_battmgr_xiaomi_is_writeable(struct power_supply *psy,
++					    enum power_supply_property psp)
++{
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		return 1;
++	default:
++		return 0;
++	}
++}
++
++static const struct power_supply_desc xiaomi_bat_psy_desc = {
++	.name = "qcom-battmgr-bat",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = xiaomi_bat_props,
++	.num_properties = ARRAY_SIZE(xiaomi_bat_props),
++	.get_property = qcom_battmgr_bat_get_property,
++	.set_property = qcom_battmgr_xiaomi_set_property,
++	.property_is_writeable = qcom_battmgr_xiaomi_is_writeable,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE),
++};
++
++/* /sys/class/power_supply/qcom-battmgr-bat/xiaomi/: raw firmware values */
++struct qcom_battmgr_xiaomi_attr {
++	struct device_attribute attr;
++	int opcode;
++	u32 property;
++};
++
++static ssize_t qcom_battmgr_xiaomi_show(struct device *dev,
++					struct device_attribute *attr, char *buf)
++{
++	struct qcom_battmgr_xiaomi_attr *xa =
++		container_of(attr, struct qcom_battmgr_xiaomi_attr, attr);
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(to_power_supply(dev));
++	u32 value;
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	ret = qcom_battmgr_xiaomi_get(battmgr, xa->opcode, xa->property, &value);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%d\n", (int)value);
++}
++
++#define XIAOMI_ATTR(_name, _opcode, _property)				\
++	static struct qcom_battmgr_xiaomi_attr xiaomi_attr_##_name = {		\
++		.attr = __ATTR(_name, 0444, qcom_battmgr_xiaomi_show, NULL),	\
++		.opcode = _opcode,						\
++		.property = _property,						\
++	}
++#define XIAOMI_ATTR_RO(_name, _property)					\
++	XIAOMI_ATTR(_name, BATTMGR_XIAOMI_STATUS, _property)
++
++XIAOMI_ATTR_RO(connector_temp, XM_CONNECTOR_TEMP);
++XIAOMI_ATTR_RO(authentic, XM_AUTHENTIC);
++XIAOMI_ATTR_RO(real_type, XM_REAL_TYPE);
++XIAOMI_ATTR_RO(pd_verified, XM_PD_VERIFIED);
++XIAOMI_ATTR_RO(cc_orientation, XM_CC_ORIENTATION);
++XIAOMI_ATTR_RO(input_suspend, XM_INPUT_SUSPEND);
++XIAOMI_ATTR_RO(fast_charge, XM_FAST_CHARGE);
++XIAOMI_ATTR_RO(apdo_max, XM_APDO_MAX);
++XIAOMI_ATTR_RO(typec_mode, XM_TYPEC_MODE);
++XIAOMI_ATTR_RO(fg_full_charge, XM_FG_FULL_CHARGE);
++XIAOMI_ATTR_RO(fg_cycle_count, XM_FG_CYCLE_COUNT);
++XIAOMI_ATTR(charge_current, BATTMGR_BAT_PROPERTY_GET, BATT_FW_CONSTANT_CURRENT);
++
++static struct attribute *qcom_battmgr_xiaomi_attrs[] = {
++	&xiaomi_attr_connector_temp.attr.attr,
++	&xiaomi_attr_authentic.attr.attr,
++	&xiaomi_attr_real_type.attr.attr,
++	&xiaomi_attr_pd_verified.attr.attr,
++	&xiaomi_attr_cc_orientation.attr.attr,
++	&xiaomi_attr_input_suspend.attr.attr,
++	&xiaomi_attr_fast_charge.attr.attr,
++	&xiaomi_attr_apdo_max.attr.attr,
++	&xiaomi_attr_typec_mode.attr.attr,
++	&xiaomi_attr_fg_full_charge.attr.attr,
++	&xiaomi_attr_fg_cycle_count.attr.attr,
++	&xiaomi_attr_charge_current.attr.attr,
++	NULL
++};
++
++static const struct attribute_group qcom_battmgr_xiaomi_group = {
++	.name = "xiaomi",
++	.attrs = qcom_battmgr_xiaomi_attrs,
++};
++
++static const struct attribute_group *qcom_battmgr_xiaomi_groups[] = {
++	&qcom_battmgr_xiaomi_group,
++	NULL
++};
++
++/* Never leave the charger cut off behind the driver */
++static void qcom_battmgr_xiaomi_restore(void *data)
++{
++	struct qcom_battmgr *battmgr = data;
++
++	if (battmgr->xiaomi.behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO ||
++	    !battmgr->service_up)
++		return;
++
++	if (qcom_battmgr_xiaomi_set_behaviour(battmgr, POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO))
++		dev_err(battmgr->dev, "failed to restore charging\n");
++}
++
+ static const enum power_supply_property sm8550_bat_props[] = {
+ 	POWER_SUPPLY_PROP_STATUS,
+ 	POWER_SUPPLY_PROP_HEALTH,
+@@ -1249,7 +1551,7 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+ 		power_supply_changed(battmgr->wls_psy);
+ 		break;
+ 	case BATTMGR_XIAOMI_STATUS:
+-		/* Xiaomi vendor properties changed; none of them are exported */
++		/* Xiaomi vendor properties changed; read on demand in xiaomi/ */
+ 		break;
+ 	default:
+ 		dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
+@@ -1635,12 +1937,53 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 	complete(&battmgr->ack);
+ }
+ 
++/*
++ * Returns true when the message was the reply to a raw property request. The
++ * property number of a reply to a write is not reliable, so only the opcode of
++ * those is checked, like in Xiaomi's driver.
++ */
++static bool qcom_battmgr_xiaomi_callback(struct qcom_battmgr *battmgr,
++					 const struct qcom_battmgr_message *resp,
++					 size_t len)
++{
++	unsigned int opcode = le32_to_cpu(resp->hdr.opcode);
++
++	if (len != sizeof(resp->hdr) + sizeof(resp->intval))
++		return false;
++
++	switch (opcode) {
++	case BATTMGR_BAT_PROPERTY_GET:
++	case BATTMGR_XIAOMI_STATUS:
++		if (!smp_load_acquire(&battmgr->xiaomi.get_pending) ||
++		    opcode != battmgr->xiaomi.get_opcode ||
++		    le32_to_cpu(resp->intval.property) != battmgr->xiaomi.get_property)
++			return false;
++		battmgr->xiaomi.value = le32_to_cpu(resp->intval.value);
++		WRITE_ONCE(battmgr->xiaomi.get_pending, false);
++		break;
++	case BATTMGR_BAT_PROPERTY_SET:
++	case BATTMGR_XIAOMI_STATUS_SET:
++		break;
++	default:
++		return false;
++	}
++
++	battmgr->error = le32_to_cpu(resp->intval.result);
++	complete(&battmgr->ack);
++
++	return true;
++}
++
+ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+ {
+ 	const struct pmic_glink_hdr *hdr = data;
+ 	struct qcom_battmgr *battmgr = priv;
+ 	unsigned int opcode = le32_to_cpu(hdr->opcode);
+ 
++	if (battmgr->xiaomi.present &&
++	    qcom_battmgr_xiaomi_callback(battmgr, data, len))
++		return;
++
+ 	/*
+ 	 * Xiaomi firmware broadcasts its own status block every few minutes.
+ 	 * It is not a reply to a request, so it must not complete the ack of
+@@ -1682,6 +2025,9 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
+ 		schedule_work(&battmgr->enable_work);
+ 	} else {
+ 		battmgr->service_up = false;
++		/* The firmware starts again with its own defaults */
++		battmgr->xiaomi.behaviour = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++		battmgr->xiaomi.current_limit = -1;
+ 	}
+ }
+ 
+@@ -1728,6 +2074,10 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 
+ 	/* Xiaomi 12T Pro ADSP firmware (BSP enum with BATT_CONSTANT_CURRENT) */
+ 	battmgr->bat_prop_constant_current = of_machine_is_compatible("xiaomi,diting");
++	battmgr->xiaomi.present = battmgr->bat_prop_constant_current;
++	battmgr->xiaomi.behaviour = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++	battmgr->xiaomi.current_limit = -1;
++	dev_set_drvdata(dev, battmgr);
+ 
+ 	match = of_match_device(qcom_battmgr_of_variants, dev->parent);
+ 	if (match)
+@@ -1769,9 +2119,14 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 	} else {
+ 		if (battmgr->variant == QCOM_BATTMGR_SM8550)
+ 			psy_desc = &sm8550_bat_psy_desc;
++		else if (battmgr->xiaomi.present)
++			psy_desc = &xiaomi_bat_psy_desc;
+ 		else
+ 			psy_desc = &sm8350_bat_psy_desc;
+ 
++		if (battmgr->xiaomi.present)
++			psy_cfg.attr_grp = qcom_battmgr_xiaomi_groups;
++
+ 		battmgr->bat_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg);
+ 		if (IS_ERR(battmgr->bat_psy))
+ 			return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
+@@ -1802,9 +2157,20 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 
+ 	pmic_glink_client_register(battmgr->client);
+ 
++	if (battmgr->xiaomi.present)
++		return devm_add_action_or_reset(dev, qcom_battmgr_xiaomi_restore, battmgr);
++
+ 	return 0;
+ }
+ 
++static void qcom_battmgr_shutdown(struct auxiliary_device *adev)
++{
++	struct qcom_battmgr *battmgr = auxiliary_get_drvdata(adev);
++
++	if (battmgr && battmgr->xiaomi.present)
++		qcom_battmgr_xiaomi_restore(battmgr);
++}
++
+ static const struct auxiliary_device_id qcom_battmgr_id_table[] = {
+ 	{ .name = "pmic_glink.power-supply", },
+ 	{},
+@@ -1814,6 +2180,7 @@ MODULE_DEVICE_TABLE(auxiliary, qcom_battmgr_id_table);
+ static struct auxiliary_driver qcom_battmgr_driver = {
+ 	.name = "pmic_glink_power_supply",
+ 	.probe = qcom_battmgr_probe,
++	.shutdown = qcom_battmgr_shutdown,
+ 	.id_table = qcom_battmgr_id_table,
+ };
+ 
+-- 
+2.43.0
+

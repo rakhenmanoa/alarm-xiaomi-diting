@@ -1,0 +1,72 @@
+# Charge de la batterie
+
+Retour au [README principal](../README.md).
+
+**État : pilote, service et aide essayés sur le téléphone le 1er janv. 2027.** Limite à 60 % : charge arrêtée au
+passage à 60 %, batterie à 0 mA ensuite, charge reprise à l'arrêt du service. Pas encore essayés : l'interface de
+l'appli sur le téléphone, la reprise 5 points plus bas, le débranchement, une charge de plus de 1 A, la veille.
+
+Sur le diting, la charge est gérée par l'ADSP. Linux ne parle ni au chargeur ni aux pompes de charge : il
+envoie des demandes au firmware (PMIC GLINK). Les pilotes de pompes publiés par Xiaomi (`ln8000`, `sc8551a`,
+`bq27z561`) ne sont pas activés dans la configuration du diting (`diting_GKI.config`) : rien à porter de ce côté.
+
+## Les demandes qui marchent
+
+Sources : `drivers/power/supply/qti_battery_charger.c`, branche
+[`bsp-diting-s-oss`](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/bsp-diting-s-oss), et le module
+compilé d'HyperOS 2 (`vendor_dlkm` de la ROM OS2.0.204), désassemblé pour vérifier les numéros.
+
+| Demande | N° | Fichier dans `/sys/class/power_supply/qcom-battmgr-bat/` |
+|---|---|---|
+| `BATT_CONSTANT_CURRENT` (codes `0x30` / `0x31`) | 12 | `constant_charge_current` en µA (`-1` : pas de limite) ; `charge_behaviour` = `inhibit-charge` le met à 0 |
+| `XM_PROP_INPUT_SUSPEND` (`0x50` / `0x51`) | 37 | `charge_behaviour` = `force-discharge` |
+| type de chargeur, charge rapide, puissance annoncée… | | `xiaomi/*`, lecture seule |
+
+**Piège : les sources publiées datent d'Android 12 et la numérotation a changé depuis.** Les numéros sont
+identiques jusqu'à 39. Deux propriétés ont été ajoutées en 40 et 41, d'autres plus haut : `APDO_MAX` est passé de
+43 à 45, `FG1_FCC` de 120 à 124, `FG1_CYCLE` de 123 à 127. Avant d'en utiliser une autre, lire son numéro dans le
+module d'HyperOS, pas dans les sources.
+
+## Mesures (1er janv. 2027, batterie à 58 %, chargeur à 5 V, 1 A)
+
+| Réglage | Courant de la batterie | Entrée USB |
+|---|---|---|
+| normal | +0,45 à +0,52 A | 1,0 A |
+| `inhibit-charge` (courant à 0) | **0 mA** | 0,5 à 0,7 A : le chargeur alimente le téléphone |
+| `constant_charge_current` à 0,2 A | +0,18 A | 0,7 à 0,85 A |
+| `force-discharge` | −0,63 à −0,76 A | 0 A, `online` passe à 0 |
+
+Chaque réglage agit en 3 à 6 secondes et s'annule complètement.
+
+Sans effet constaté dans ces conditions, donc pas exposés : `BATT_CHG_CTRL_LIM` au niveau 15 (le courant d'entrée
+était déjà limité à 1 A, essai à refaire avec une charge plus forte) et `XM_PROP_NIGHT_CHARGING` (à 58 %).
+
+Laissés de côté volontairement : les propriétés qui déclarent la batterie ou le chargeur authentiques
+(`AUTHENTIC`, `PD_VERIFIED`). Android ne les écrit qu'après un vrai échange chiffré ; les forcer pourrait lever des
+limites de courant sans contrôle. Idem pour les fausses mesures (`FAKE_TEMP`…) et le mode transport.
+
+`charge_counter` est en mAh dans ce firmware, pas en µAh.
+
+## Appli `charge-diting`
+
+Adaptée de [charge-oneplus](https://github.com/rakmahefa/charge-oneplus) :
+
+```sh
+cd pkgbuilds/charge-diting && makepkg -si
+```
+
+- **Charge** : puissance, température, type de chargeur, limite de charge, essai de coupure, courant maximal.
+- **Consommation** : courbe, processus les plus actifs, perte écran éteint.
+
+Différences avec la version OnePlus : sur le diting le courant d'entrée est négocié par l'ADSP, donc l'appli règle
+le courant **de la batterie**, et seulement à la baisse. Les options « chargeur non reconnu » et 2,5 / 3 A en
+entrée n'ont pas d'équivalent.
+
+Les réglages sont dans `/etc/charge-diting.conf`, appliqués par `charge-diting.service` (actif seulement si un
+réglage l'est). Au seuil, la charge s'arrête et le chargeur alimente le téléphone, sans cycler la batterie ; elle
+reprend 5 points plus bas. Elle reprend aussi si le câble est retiré, si le niveau est illisible, si le service
+s'arrête ou à l'extinction.
+
+**Veille** : tant que la charge n'a pas atteint le seuil, le téléphone ne s'endort pas (l'écran s'éteint
+normalement), sinon il dépasserait la limite. Au seuil, il peut s'endormir. Cas restant : débranché puis rebranché
+sans jamais se réveiller, il serait alimenté mais ne reprendrait la charge qu'au réveil.

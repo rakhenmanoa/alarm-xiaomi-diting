@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+# Suivi et réglage de la charge du Xiaomi 12T Pro (diting).
+# Adapté de charge-oneplus (https://github.com/rakmahefa/charge-oneplus), licence MIT.
+import glob, os, sys, time
+
+PSY = os.environ.get("CHARGE_DITING_PSY", "/sys/class/power_supply")
+BAT = PSY + "/qcom-battmgr-bat/"
+USB = PSY + "/qcom-battmgr-usb/"
+CONF = os.environ.get("CHARGE_DITING_CONF", "/etc/charge-diting.conf")
+DONNEES = os.environ.get("CHARGE_DITING_DATA", "/usr/share/charge-diting")
+AIDE = "/usr/lib/charge-diting/aide"
+
+# Types de chargeur du firmware (qti_battery_charger.c de Xiaomi)
+TYPES = {0: "inconnu", 1: "port USB (SDP)", 2: "chargeur mural (DCP)", 3: "port de charge (CDP)",
+         4: "ACA", 5: "USB-C", 6: "Power Delivery", 7: "Power Delivery (DRP)",
+         8: "Power Delivery PPS", 9: "Apple", 10: "non identifié",
+         0x80: "Quick Charge 2", 0x81: "Quick Charge 3", 0x82: "Quick Charge 3+",
+         0x83: "non identifié", 0x84: "Quick Charge 3 (classe B)"}
+STATUTS = {"Charging": "en charge", "Discharging": "en décharge", "Full": "pleine",
+           "Not charging": "pas de charge", "Unknown": "état inconnu"}
+
+
+def lire(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def nombre(path):
+    try:
+        return int(lire(path))
+    except ValueError:
+        return None
+
+
+def div(path, d):
+    v = nombre(path)
+    return None if v is None else v / d
+
+
+def reglages():
+    r = {"LIMITE": 0, "COURANT": -1}
+    for ligne in lire(CONF).splitlines():
+        cle, _, val = ligne.partition("=")
+        if cle in r:
+            try:
+                r[cle] = int(val)
+            except ValueError:
+                pass
+    return r
+
+
+def etat():
+    u, i = div(BAT + "voltage_now", 1e6), div(BAT + "current_now", 1e6)
+    t = nombre(BAT + "xiaomi/real_type")
+    r = reglages()
+    statut = lire(BAT + "status")
+    return {
+        "pilote": os.path.exists(BAT + "charge_behaviour"),
+        "arretee": "[inhibit-charge]" in lire(BAT + "charge_behaviour"),
+        "statut": STATUTS.get(statut, statut), "niveau": nombre(BAT + "capacity"),
+        "puissance": None if u is None or i is None else u * i,
+        "ubat": u, "ibat": i, "temp": div(BAT + "temp", 10),
+        "cycles": nombre(BAT + "cycle_count"),
+        "branche": nombre(USB + "online") == 1,
+        "uin": div(USB + "voltage_now", 1e6), "iin": div(USB + "current_now", 1e6),
+        "type": None if t is None else TYPES.get(t, f"type {t}"),
+        "rapide": nombre(BAT + "xiaomi/fast_charge"),
+        "apdo": nombre(BAT + "xiaomi/apdo_max"),
+        "authentique": nombre(BAT + "xiaomi/authentic"),
+        "verifie": nombre(BAT + "xiaomi/pd_verified"),
+        "limite": r["LIMITE"], "courant": r["COURANT"],
+    }
+
+
+class Conso:
+    def __init__(self):
+        self.avant = ({}, time.monotonic())
+
+    def mesure(self):
+        u, i, q = (nombre(BAT + n) for n in ("voltage_now", "current_now", "charge_counter"))
+        lum = None
+        for d in glob.glob("/sys/class/backlight/*/"):
+            v, m = nombre(d + "brightness"), nombre(d + "max_brightness")
+            if v is not None and m:
+                lum = round(100 * v / m)
+        freqs = [nombre(p) for p in sorted(glob.glob(
+            "/sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq"))]
+        # Temps CPU par processus depuis la lecture précédente
+        now, hz, actuel = time.monotonic(), os.sysconf("SC_CLK_TCK"), {}
+        for p in glob.glob("/proc/[0-9]*/stat"):
+            s = lire(p)
+            if s:
+                nom = s[s.index("(") + 1:s.rindex(")")]
+                c = s[s.rindex(")") + 2:].split()
+                actuel[(p, nom)] = int(c[11]) + int(c[12])
+        avant, t = self.avant
+        self.avant = (actuel, now)
+        top = sorted(((100 * (v - avant[k]) / hz / (now - t), k[1])
+                      for k, v in actuel.items() if k in avant and now > t), reverse=True)[:5]
+        return {
+            "w": None if u is None or i is None else u * i / 1e12,
+            # ce firmware compte en mAh, pas en µAh
+            "mah": None if q is None else q if q < 100000 else q / 1000, "t": time.time(), "lum": lum,
+            "freqs": " / ".join(str(v // 1000) for v in freqs if v),
+            "top": [f"{n} : {c:.1f} %" for c, n in top if c >= 0.1],
+        }
+
+
+def main():
+    from PyQt6.QtCore import QObject, QProcess, QUrl, pyqtSignal, pyqtSlot
+    from PyQt6.QtGui import QGuiApplication, QIcon
+    from PyQt6.QtQml import QQmlApplicationEngine
+
+    class Pont(QObject):
+        fini = pyqtSignal(str)
+
+        def __init__(self):
+            super().__init__()
+            self.c = Conso()
+            self.p = QProcess(self)
+            self.p.finished.connect(self._fin)
+
+        def _fin(self, code, _):
+            sortie = bytes(self.p.readAllStandardOutput()).decode(errors="replace").strip()
+            err = bytes(self.p.readAllStandardError()).decode(errors="replace").strip()
+            self.fini.emit((sortie or "Réglage appliqué.") if code == 0 else
+                           "Réglage non appliqué. " + (err or "Mot de passe refusé ou annulé."))
+
+        @pyqtSlot(result="QVariant")
+        def etat(self):
+            return etat()
+
+        @pyqtSlot(result="QVariant")
+        def conso(self):
+            return self.c.mesure()
+
+        @pyqtSlot(str, str)
+        def regler(self, quoi, valeur):
+            if self.p.state() == QProcess.ProcessState.NotRunning:
+                self.p.start("pkexec", [AIDE, quoi, valeur])
+
+    app = QGuiApplication(sys.argv)
+    app.setDesktopFileName("charge-diting")
+    app.setWindowIcon(QIcon.fromTheme("charge-diting"))
+    pont = Pont()
+    moteur = QQmlApplicationEngine()
+    moteur.rootContext().setContextProperty("pont", pont)
+    moteur.load(QUrl.fromLocalFile(DONNEES + "/main.qml"))
+    return app.exec() if moteur.rootObjects() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

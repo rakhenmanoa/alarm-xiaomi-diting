@@ -1,0 +1,69 @@
+#!/bin/sh
+# Exécuté en root par pkexec : n'accepte que des valeurs fixes.
+set -eu
+B=${CHARGE_DITING_PSY:-/sys/class/power_supply}/qcom-battmgr-bat
+U=${CHARGE_DITING_PSY:-/sys/class/power_supply}/qcom-battmgr-usb
+CONF=${CHARGE_DITING_CONF:-/etc/charge-diting.conf}
+SERVICE=charge-diting.service
+
+[ -e "$B/charge_behaviour" ] || {
+	echo "Ce noyau n'a pas le patch 0963 : réglages indisponibles." >&2
+	exit 1
+}
+
+LIMITE=0
+COURANT=-1
+lire_conf() {
+	[ -r "$CONF" ] || return 0
+	while IFS='=' read -r cle val; do
+		case "$cle=$val" in
+			LIMITE=0|LIMITE=[6-9]0|LIMITE=[6-9]5) LIMITE=$val ;;
+			COURANT=-1|COURANT=500000|COURANT=[1-4]000000) COURANT=$val ;;
+		esac
+	done < "$CONF"
+}
+
+appliquer() {
+	printf 'LIMITE=%s\nCOURANT=%s\n' "$LIMITE" "$COURANT" > "$CONF.tmp"
+	chmod 644 "$CONF.tmp"
+	mv "$CONF.tmp" "$CONF"
+	# L'arrêt du service rétablit la charge et retire la limite de courant
+	if [ "$LIMITE" = 0 ] && [ "$COURANT" = -1 ]; then
+		systemctl disable --now "$SERVICE"
+	else
+		systemctl enable "$SERVICE"
+		systemctl restart "$SERVICE"
+	fi
+}
+
+# Arrête la charge 10 s et compare le courant de la batterie, avant et pendant
+essai() {
+	[ "$(cat "$U/online")" = 1 ] || { echo "Branche d'abord un chargeur." >&2; exit 1; }
+	case "$(cat "$B/charge_behaviour")" in
+		"[auto]"*) ;;
+		*) echo "La limite de charge a déjà arrêté la charge : rien à essayer." >&2; exit 1 ;;
+	esac
+	trap 'echo auto > "$B/charge_behaviour"' EXIT
+	trap 'exit 1' INT TERM HUP
+	avant=$(cat "$B/current_now")
+	echo inhibit-charge > "$B/charge_behaviour"
+	sleep "${CHARGE_DITING_ATTENTE:-10}"
+	pendant=$(cat "$B/current_now")
+	mesure="$((avant / 1000)) mA avant, $((pendant / 1000)) mA pendant l'arrêt"
+	if [ "$avant" -le 100000 ]; then
+		echo "Essai non concluant, la batterie chargeait à peine : $mesure."
+	elif [ "$pendant" -le 50000 ]; then
+		echo "L'arrêt de la charge marche : $mesure."
+	else
+		echo "L'arrêt n'a pas d'effet : $mesure."
+	fi
+}
+
+case "${1-} ${2-}" in
+	"limite 0"|"limite 60"|"limite 65"|"limite 70"|"limite 75"|"limite 80"|"limite 85"|"limite 90"|"limite 95")
+		lire_conf; LIMITE=$2; appliquer ;;
+	"courant -1"|"courant 500000"|"courant 1000000"|"courant 2000000"|"courant 3000000"|"courant 4000000")
+		lire_conf; COURANT=$2; appliquer ;;
+	"essai arret") essai ;;
+	*) echo "Commande refusée." >&2; exit 2 ;;
+esac

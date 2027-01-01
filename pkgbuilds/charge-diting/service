@@ -1,0 +1,76 @@
+#!/bin/bash
+# Limite de charge : arrête la charge au seuil, la reprend 5 points plus bas.
+# Arrêtée, la batterie ne débite rien : le chargeur continue d'alimenter le téléphone.
+# Le firmware du diting ignore les seuils standard, d'où ce service.
+set -u
+P=${CHARGE_DITING_PSY:-/sys/class/power_supply}
+CONF=${CHARGE_DITING_CONF:-/etc/charge-diting.conf}
+PAUSE=${CHARGE_DITING_PAUSE:-30}
+B=$P/qcom-battmgr-bat
+U=$P/qcom-battmgr-usb
+ECART=5
+LIMITE=0 COURANT=-1 veille=
+
+while IFS='=' read -r cle val; do
+	case "$cle=$val" in
+		LIMITE=0|LIMITE=[6-9]0|LIMITE=[6-9]5) LIMITE=$val ;;
+		COURANT=-1|COURANT=500000|COURANT=[1-4]000000) COURANT=$val ;;
+	esac
+done < "$CONF"
+
+lire() { local v=; read -r v 2>/dev/null < "$1"; printf %s "$v"; }
+
+arretee() { [[ $(lire "$B/charge_behaviour") == *"[inhibit-charge]"* ]]; }
+# Redemandé si le firmware l'a oublié de son côté
+arreter() {
+	arretee && [ "$(lire "$B/xiaomi/charge_current")" = 0 ] ||
+		echo inhibit-charge > "$B/charge_behaviour"
+}
+reprendre() { ! arretee || echo auto > "$B/charge_behaviour"; }
+
+# Endormi pendant la charge, le téléphone dépasserait le seuil
+bloquer_veille() {
+	if [ "$1" = 1 ] && [ -z "$veille" ]; then
+		systemd-inhibit --what=sleep --mode=block --who="Limite de charge" \
+			--why="Charge en cours jusqu'au seuil" sleep infinity & veille=$!
+	elif [ "$1" = 0 ] && [ -n "$veille" ]; then
+		kill "$veille" 2>/dev/null; veille=
+	fi
+}
+
+fin() {
+	trap - EXIT
+	reprendre
+	[ "$COURANT" = -1 ] || echo -1 > "$B/constant_charge_current"
+	bloquer_veille 0
+	exit 0
+}
+trap fin EXIT INT TERM HUP
+
+[ -e "$B/charge_behaviour" ] || { echo "noyau sans le patch 0963" >&2; exit 0; }
+
+while :; do
+	# perdu quand le firmware de charge (ADSP) redémarre
+	if [ "$COURANT" != -1 ] && [ "$(lire "$B/constant_charge_current")" != "$COURANT" ]; then
+		echo "$COURANT" > "$B/constant_charge_current"
+	fi
+	if [ "$LIMITE" != 0 ]; then
+		n=$(lire "$B/capacity")
+		if ! [[ $n =~ ^[0-9]+$ ]] || [ "$(lire "$U/online")" != 1 ]; then
+			reprendre
+		elif [ "$n" -ge "$LIMITE" ]; then
+			arreter
+		elif [ "$n" -le $((LIMITE - ECART)) ]; then
+			reprendre
+		elif arretee; then
+			arreter
+		fi
+		if arretee || [ "$(lire "$U/online")" != 1 ]; then
+			bloquer_veille 0
+		else
+			bloquer_veille 1
+		fi
+	fi
+	sleep "$PAUSE" &
+	wait $!
+done

@@ -73,3 +73,13 @@ echo "set 25 0" > $P; cat $P  # couper la charge
 cat /sys/class/power_supply/qcom-battmgr-bat/status
 echo "set 25 1" > $P          # la rétablir
 ```
+
+## Résultat du patch 0002, et suite
+
+- Propriété 25 : refusée (`result=514`).
+- Propriété 10 : le test ne pouvait rien montrer. Le pilote de Xiaomi indique que c'est un **niveau de bridage**
+  de 0 à 15, pas un courant : `set 10 0` demandait « aucun bridage ». La bonne propriété était la 12 : un courant
+  de 0 y arrête la charge.
+
+Ces deux patches sont remplacés par le patch `0963` du paquet noyau, qui passe par les propriétés propres à
+Xiaomi : voir [docs/charge.md](../../docs/charge.md). Ne pas appliquer `0001` et `0002` par-dessus `0963`.

@@ -49,6 +49,7 @@ Certains partent du travail d'autres personnes :
 | Paquet | Origine |
 |---|---|
 | `diting-rtc`, `diting-lever-reveil`, `diting-qseecomd`, `diting-waydroid-ram`, `plasma-mobile-diting-addons` | ce dépôt |
+| `charge-diting` | adapté de [charge-oneplus](https://github.com/rakmahefa/charge-oneplus) (OnePlus 8, MIT) ; propriétés du firmware tirées du pilote `qti_battery_charger.c` de [Xiaomi](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/bsp-diting-s-oss) (GPL-2.0) |
 | `libcamera-diting` | [libcamera](https://libcamera.org), patches de diting-ubuntu, et 25 patches de ce dépôt (`0005` à `0029`) |
 | `plasma-camera-diting`, `plasma-mobile-diting` | KDE, avec des patches de ce dépôt |
 | `diting-device`, `firmware-xiaomi-diting` | diting-ubuntu, adaptés à Arch |
