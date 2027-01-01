@@ -2,9 +2,13 @@
 
 Retour au [README principal](../README.md).
 
-**État : pilote, service et aide essayés sur le téléphone le 1er janv. 2027.** Limite à 60 % : charge arrêtée au
-passage à 60 %, batterie à 0 mA ensuite, charge reprise à l'arrêt du service. Pas encore essayés : l'interface de
-l'appli sur le téléphone, la reprise 5 points plus bas, le débranchement, une charge de plus de 1 A, la veille.
+**État : pilote, service et appli marchent sur le téléphone (1er janv. 2027).** Limite à 60 % : charge arrêtée au
+passage à 60 %, batterie à 0 mA ensuite. Service tué brutalement : la charge reprend, puis systemd le relance et la
+limite revient. Pas encore essayés : les boutons au doigt avec la demande de mot de passe, la reprise 5 points plus
+bas, le débranchement, une charge de plus de 1 A, la veille.
+
+Le module est installé à la main dans `/usr/lib/modules/7.4.0-diting/updates/`. **À supprimer** (puis
+`sudo depmod -a`) dès qu'un paquet `linux-diting` contenant le patch `0963` est installé : il masquerait celui du paquet.
 
 Sur le diting, la charge est gérée par l'ADSP. Linux ne parle ni au chargeur ni aux pompes de charge : il
 envoie des demandes au firmware (PMIC GLINK). Les pilotes de pompes publiés par Xiaomi (`ln8000`, `sc8551a`,
