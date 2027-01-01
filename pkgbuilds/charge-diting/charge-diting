@@ -42,12 +42,12 @@ def div(path, d):
 
 
 def reglages():
-    r = {"LIMITE": 0, "COURANT": -1}
+    r = {"LIMITE": 0, "COURANT": 3000000}
     for ligne in lire(CONF).splitlines():
         cle, _, val = ligne.partition("=")
         if cle in r:
             try:
-                r[cle] = int(val)
+                r[cle] = int(val) if int(val) >= 0 else r[cle]
             except ValueError:
                 pass
     return r

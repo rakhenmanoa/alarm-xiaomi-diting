@@ -1,0 +1,33 @@
+#!/bin/bash
+# Copie batterysecret (depuis VOTRE sauvegarde de vendor) et les bibliothèques Android
+# dont il a besoin (image système de Waydroid) dans /var/lib/charge-diting.
+# sudo /usr/lib/charge-diting/importer DOSSIER [system.img]
+# DOSSIER : vendor de la sauvegarde, ou dossier contenant directement les trois fichiers.
+set -euo pipefail
+S=${1:?dossier de la sauvegarde}; I=${2:-/var/lib/waydroid/images/system.img}; D=/var/lib/charge-diting
+[ "$(id -u)" = 0 ] || { echo "à lancer avec sudo" >&2; exit 1; }
+command -v readelf >/dev/null || { echo "binutils manquant" >&2; exit 1; }
+N=$(mktemp -d); M=$(mktemp -d)
+trap 'mountpoint -q "$M" && umount "$M"; rmdir "$M"; rm -rf "$N"' EXIT
+for f in bin/batterysecret lib64/libhidltransport.so lib64/android.hardware.health@1.0.so; do
+	if [ -f "$S/$f" ]; then cp "$S/$f" "$N/"; elif [ -f "$S/${f##*/}" ]; then cp "$S/${f##*/}" "$N/"
+	else echo "introuvable : $f" >&2; exit 1; fi
+done
+mount -o ro,loop "$I" "$M"
+R=$M/system/apex/com.android.runtime
+cp "$R/bin/linker64" "$N/"; cp "$R"/lib64/bionic/lib{c,m,dl}.so "$N/"
+while :; do
+	n=0
+	for l in $(readelf -d "$N"/* 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort -u); do
+		[ -e "$N/$l" ] && continue
+		for d in "$M/system/lib64" "$R/lib64/bionic" "$R/lib64"; do
+			[ -f "$d/$l" ] && { cp -L "$d/$l" "$N/"; n=1; break; }
+		done
+		[ -e "$N/$l" ] || { echo "bibliothèque absente : $l" >&2; exit 1; }
+	done
+	[ $n = 1 ] || break
+done
+install -d -m755 "$D"; rm -rf "$D/batterie"; install -d -m755 "$D/batterie"
+install -m755 "$N"/* "$D/batterie/"
+echo "importé dans $D/batterie ($(du -sh "$D/batterie" | cut -f1))"
+systemctl try-restart charge-diting.service

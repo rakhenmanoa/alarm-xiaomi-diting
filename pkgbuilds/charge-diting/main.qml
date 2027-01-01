@@ -50,13 +50,13 @@ ApplicationWindow {
                 x: 20; width: parent.width - 40; spacing: 12
                 Label { Layout.topMargin: 20; font.pixelSize: 56; font.weight: Font.Light
                         text: win.f(win.s.puissance, 1, "W") }
-                Texte { text: (win.s.niveau ?? "?") + " %, " + (win.s.arretee ? (win.s.palier >= 4 ? "charge arrêtée" : "limite atteinte, charge arrêtée") : (win.s.statut || "état inconnu")) }
+                Texte { text: (win.s.niveau ?? "?") + " %, " + (win.s.arretee ? (win.s.palier >= 5 ? "charge arrêtée" : "limite atteinte, charge arrêtée") : (win.s.statut || "état inconnu")) }
                 ProgressBar { Layout.fillWidth: true; from: 0; to: 100; value: win.s.niveau ?? 0 }
                 Texte { color: "#e5484d"; visible: win.s.temp >= 45
                         text: "Batterie chaude : débranche le chargeur." }
                 Texte { color: "#d97706"; visible: win.s.branche === true && win.s.palier > 0
-                        text: win.s.palier >= 4 ? "Batterie chaude : charge arrêtée, elle reprendra une fois refroidie."
-                            : "Batterie tiède : courant réduit à " + [0, 1.5, 1, 0.5][win.s.palier] + " A au plus." }
+                        text: win.s.palier >= 5 ? "Batterie chaude : charge arrêtée, elle reprendra une fois refroidie."
+                            : "Batterie tiède : courant réduit à " + [0, 2, 1.5, 1, 0.5][win.s.palier] + " A au plus." }
                 Texte { visible: win.s.pilote === true && win.s.palier === null
                         color: "#e5484d"; text: "Protection thermique arrêtée." }
                 Ligne { nom: "Température"; valeur: win.f(win.s.temp, 1, "°C") }
@@ -71,6 +71,9 @@ ApplicationWindow {
                 Ligne { visible: win.s.pilote === true; nom: "Charge rapide"; valeur: win.ouiNon(win.s.rapide) }
                 Ligne { visible: win.s.pilote === true; nom: "Batterie authentifiée"; valeur: win.ouiNon(win.s.authentique) }
                 Ligne { visible: win.s.pilote === true; nom: "Chargeur Xiaomi vérifié"; valeur: win.ouiNon(win.s.verifie) }
+
+                Texte { visible: win.s.authentique === 0 && win.s.courant > 2000000; opacity: 0.7
+                        text: "Batterie non authentifiée : le firmware s'arrête à 2 A." }
 
                 Texte { Layout.topMargin: 16; visible: win.s.pilote === false
                         text: "Les réglages demandent un noyau linux-diting avec le patch 0963." }
@@ -101,16 +104,16 @@ ApplicationWindow {
 
                 Titre { visible: win.s.pilote === true; text: "Courant de charge maximal" }
                 Texte { visible: win.s.pilote === true; opacity: 0.7
-                        text: "Moins de courant chauffe et use moins la batterie. Ce réglage ne peut pas accélérer la charge." }
+                        text: "Le chargeur et la chaleur peuvent le réduire. Moins de courant chauffe et use moins la batterie." }
                 GridLayout {
                     visible: win.s.pilote === true
                     Layout.fillWidth: true; Layout.bottomMargin: 20; columns: 3
                     Repeater {
-                        model: [-1, 500000, 1000000, 2000000, 3000000, 4000000]
+                        model: [500000, 1000000, 2000000, 3000000, 4000000]
                         Button {
                             required property int modelData
                             Layout.fillWidth: true; enabled: !win.occupe
-                            text: modelData < 0 ? "Auto" : modelData / 1000000 + " A"
+                            text: modelData / 1000000 + " A"
                             highlighted: win.s.courant === modelData
                             onClicked: win.regler("courant", String(modelData))
                         }

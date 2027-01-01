@@ -2,23 +2,34 @@
 # https://github.com/rakmahefa/charge-oneplus
 # Réglages : patch noyau 0963 (voir docs/charge.md).
 pkgname=charge-diting
-pkgver=0.1.0
-pkgrel=3
+pkgver=0.2.0
+pkgrel=1
 pkgdesc="Xiaomi diting : suivi de la charge, protection thermique, limite de charge, courant maximal"
-arch=(any)
+arch=(aarch64)
 url="https://github.com/rakhenmanoa/alarm-xiaomi-diting"
 license=(MIT)
+options=(!debug)
 depends=(bash python python-pyqt6 qt6-declarative qt6-svg polkit polkit-kde-agent systemd)
+optdepends=('bubblewrap: authentification de la batterie, charge à plus de 2 A'
+            'waydroid: bibliothèques Android pour cette authentification'
+            'binutils: importer batterysecret')
 backup=(etc/charge-diting.conf)
 install=charge-diting.install
-source=(charge-diting aide service main.qml Conso.qml charge-diting.service
+source=(charge-diting aide service importer authentifier veille cale.c main.qml Conso.qml charge-diting.service
         charge-diting.conf fr.diting.charge.policy charge-diting.desktop charge-diting.svg)
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+build() {
+  # bibliothèque pour l'éditeur de liens d'Android : sans la libc de Linux ni les options de makepkg
+  gcc -O1 -fPIC -fno-stack-protector -shared -nostdlib -Wl,-soname,cale.so -o cale.so cale.c
+}
 
 package() {
   cd "$srcdir"
   install -Dm755 charge-diting "$pkgdir/usr/bin/charge-diting"
-  install -Dm755 -t "$pkgdir/usr/lib/charge-diting" aide service
+  install -Dm755 -t "$pkgdir/usr/lib/charge-diting" aide service importer authentifier
+  install -Dm644 -t "$pkgdir/usr/lib/charge-diting" cale.so
+  install -Dm755 veille "$pkgdir/usr/lib/systemd/system-sleep/charge-diting"
   install -Dm644 -t "$pkgdir/usr/share/charge-diting" main.qml Conso.qml
   install -Dm644 -t "$pkgdir/usr/lib/systemd/system" charge-diting.service
   # toujours actif : c'est la protection thermique

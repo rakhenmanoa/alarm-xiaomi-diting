@@ -80,14 +80,24 @@ Le plafond a été lu avec l'entrée du chargeur coupée (`force-discharge`), do
 
 - Exécution isolée par `bwrap` (ni réseau, ni capacités, `/sys` réduit à la batterie) avec les bibliothèques de
   `system.img` de Waydroid. `property_get` (`ro.product.device` = `diting`) et `klog_write` passent par une petite cale.
-- Il faut un `/sys/class/qcom-battery` avec `verify_digest`, `authentic`, `verify_process` et `real_type`. Fourni par
-  un module d'essai, pas encore par le patch `0963`.
+- Le patch `0963` fournit `xiaomi/verify_digest` et `xiaomi/authentic` ; le pilote n'accepte `1` qu'après un défi
+  auquel la jauge a répondu.
 - Le message `VERIFY_DIGEST` fait 52 octets ; la réponse à l'écriture aussi.
-- **Remettre `authentic` à 0 ne rabaisse pas le plafond** : il reste à 6 A, sans doute jusqu'au redémarrage de l'ADSP
-  (non vérifié). Garder une limite dans l'appli.
+- **Ne jamais écrire 0 dans `authentic`.** Le plafond reste à 6 A, et après cette écriture la jauge ne répondait plus :
+  le firmware renvoyait le défi tel quel, avec l'ancien comme le nouveau pilote. Le pilote ignore donc le 0. Un
+  redémarrage devrait rétablir la réponse (à vérifier).
 - La vérification du chargeur (`pd_verifed`) n'est pas faite : pas de charge 120 W.
 
 Ni le programme ni sa clé n'entrent dans le dépôt.
+
+Installation, avec `bubblewrap` et Waydroid présents (`DOSSIER` : le `vendor` de votre sauvegarde) :
+
+```sh
+sudo /usr/lib/charge-diting/importer DOSSIER
+```
+
+Le service fait ensuite vérifier la batterie à chaque démarrage (trois essais au plus). **Enchaînement automatique
+pas encore validé sur le téléphone** : il attend un redémarrage.
 
 ## Protection thermique
 
@@ -95,8 +105,9 @@ Ni le programme ni sa clé n'entrent dans le dépôt.
 
 | Température | Courant maximal |
 |---|---|
-| moins de 40 °C | réglage de l'appli, ou celui du firmware |
-| 40 °C | 1,5 A |
+| moins de 40 °C | réglage de l'appli, **3 A** par défaut |
+| 40 °C | 2 A |
+| 41 °C | 1,5 A |
 | 42 °C | 1 A |
 | 43,5 °C | 0,5 A |
 | 45 °C | charge arrêtée, le chargeur alimente le téléphone |
@@ -105,9 +116,11 @@ Il remonte d'un palier une fois 2 °C sous le seuil. Température illisible troi
 un choix prudent, pas ceux d'HyperOS. Le palier en cours est dans `/run/charge-diting/palier`.
 
 Essayé sur le téléphone le 1er janv. 2027 avec des seuils abaissés (`CHARGE_DITING_SEUILS`) : 1,48 A, 0,99 A,
-0,48 A puis 0 mA mesurés. À 2 A, la batterie se stabilise à 38,5 °C. Pas encore vu : un vrai échauffement à 40 °C.
+0,48 A puis 0 mA mesurés. Vrai échauffement le même jour : la batterie
+a dépassé 40 °C puis 42 °C en charge à 2 A, et le courant est descendu à 1 A.
 
-Limite : endormi, le téléphone garde le dernier palier et ne réagit plus.
+En veille, le service ne surveille plus rien : le courant est limité à 1 A (`system-sleep/charge-diting`). Service
+arrêté : 2 A.
 
 ## Appli `charge-diting`
 

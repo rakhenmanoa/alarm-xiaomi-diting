@@ -1,0 +1,25 @@
+#!/bin/bash
+# Fait vérifier la batterie par batterysecret (voir « importer »), isolé : ni réseau, ni
+# capacités, et seulement les fichiers de la batterie. Code 0 si elle est authentifiée.
+X=/sys/class/power_supply/qcom-battmgr-bat/xiaomi; D=/var/lib/charge-diting/batterie
+[ -x "$D/batterysecret" ] && [ -e "$X/verify_digest" ] && command -v bwrap >/dev/null || exit 2
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; chmod 755 "$T"
+# sans chargeur annoncé, le programme s'en tient à la batterie
+echo Unknown > "$T/type"; echo 0 > "$T/online"; chmod 644 "$T"/*
+Q=/sys/class/qcom-battery
+timeout -k 2 15 bwrap --unshare-all --cap-drop ALL --die-with-parent --new-session \
+	--ro-bind "$D" /batterie --ro-bind /usr/lib/charge-diting/cale.so /cale.so \
+	--ro-bind "$D/linker64" /system/bin/linker64 --dev /dev --proc /proc --tmpfs /sys \
+	--bind "$X/verify_digest" $Q/verify_digest --bind "$X/authentic" $Q/authentic \
+	--ro-bind "$X/verify_process" $Q/verify_process --ro-bind "$T/type" $Q/real_type \
+	--ro-bind "$T/online" /sys/class/power_supply/usb/online \
+	--chdir / --clearenv --setenv LD_LIBRARY_PATH /batterie --setenv LD_PRELOAD /cale.so \
+	/batterie/batterysecret > /dev/null 2>&1 & p=$!
+# il ne s'arrête jamais de lui-même
+for _ in $(seq 28); do
+	sleep .5
+	[ "$(cat "$X/authentic" 2>/dev/null)" = 1 ] && break
+	kill -0 $p 2>/dev/null || break
+done
+{ kill $p; wait $p; } 2>/dev/null
+[ "$(cat "$X/authentic" 2>/dev/null)" = 1 ]

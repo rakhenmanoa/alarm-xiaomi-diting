@@ -1,4 +1,4 @@
-From a7e24e95a6e31b2aadfe5c19ce05eda5f1914ae4 Mon Sep 17 00:00:00 2001
+From 92fd00119274502f1898593dec8b6e8322ccba73 Mon Sep 17 00:00:00 2001
 From: Fanasina RANDRIATSARAFARA <m.randriatsarafara.f@gmail.com>
 Date: Fri, 1 Jan 2027 09:14:56 +0300
 Subject: [PATCH] power: supply: qcom_battmgr: Charge control on the Xiaomi 12T
@@ -20,20 +20,34 @@ changed since: those used here are the ones of the HyperOS 2 module.
 
 The reply to a write does not always carry the property that was written,
 so only its opcode is checked, as Xiaomi's driver does. Properties that
-authenticate the battery or the charger, or fake a measurement, are left
-out on purpose.
+authenticate the charger or fake a measurement are left out on purpose.
+
+Without an authenticated battery the firmware limits the charging current
+to 2 A. xiaomi/verify_digest carries the challenge of Xiaomi's user space
+program and the answer of the fuel gauge; xiaomi/authentic accepts a
+success only after an answered challenge. The limit then goes to 6 A.
 
 Tested on the phone with a 5 V, 1 A charge: 0 mA in the battery when
 inhibited, -0.7 A with the input suspended, 0.18 A with a 0.2 A limit.
 ---
- drivers/power/supply/qcom_battmgr.c | 371 +++++++++++++++++++++++++++-
- 1 file changed, 369 insertions(+), 2 deletions(-)
+ drivers/power/supply/qcom_battmgr.c | 535 +++++++++++++++++++++++++++-
+ 1 file changed, 533 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
-index 080b9e15f..a907f2a39 100644
+index 080b9e15f..1e33e92e5 100644
 --- a/drivers/power/supply/qcom_battmgr.c
 +++ b/drivers/power/supply/qcom_battmgr.c
-@@ -101,8 +101,26 @@ enum qcom_battmgr_variant {
+@@ -5,7 +5,9 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ #include <linux/auxiliary_bus.h>
++#include <linux/ctype.h>
+ #include <linux/devm-helpers.h>
++#include <linux/hex.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/mutex.h>
+@@ -101,8 +103,30 @@ enum qcom_battmgr_variant {
  
  #define BATTMGR_CHG_CTRL_LIMIT_EN	0x48
  
@@ -47,9 +61,11 @@ index 080b9e15f..a907f2a39 100644
 + */
  #define BATTMGR_XIAOMI_STATUS		0x50
 +#define BATTMGR_XIAOMI_STATUS_SET	0x51
++#define XM_VERIFY_DIGEST		1
 +#define XM_CONNECTOR_TEMP		2
 +#define XM_AUTHENTIC			3
 +#define XM_REAL_TYPE			6
++#define XM_VERIFY_PROCESS		7
 +#define XM_PD_VERIFIED			19
 +#define XM_CC_ORIENTATION		36
 +#define XM_INPUT_SUSPEND		37
@@ -58,10 +74,28 @@ index 080b9e15f..a907f2a39 100644
 +#define XM_TYPEC_MODE			84
 +#define XM_FG_FULL_CHARGE		124
 +#define XM_FG_CYCLE_COUNT		127
++
++#define XM_DIGEST_LEN			32
  #define CHARGE_CTRL_START_THR_MIN	50
  #define CHARGE_CTRL_START_THR_MAX	95
  #define CHARGE_CTRL_END_THR_MIN		55
-@@ -323,6 +341,17 @@ struct qcom_battmgr {
+@@ -124,6 +148,15 @@ struct qcom_battmgr_property_request {
+ 	__le32 value;
+ };
+ 
++/* XM_VERIFY_DIGEST, both ways: challenge for the fuel gauge, and its answer */
++struct qcom_battmgr_xiaomi_digest {
++	struct pmic_glink_hdr hdr;
++	__le32 property;
++	u8 digest[XM_DIGEST_LEN];
++	u8 second_gauge;
++	u8 pad[3];
++};
++
+ struct qcom_battmgr_update_request {
+ 	struct pmic_glink_hdr hdr;
+ 	__le32 battery_id;
+@@ -323,6 +356,21 @@ struct qcom_battmgr {
  	 */
  	bool bat_prop_constant_current;
  
@@ -72,6 +106,10 @@ index 080b9e15f..a907f2a39 100644
 +		unsigned int get_opcode;
 +		u32 get_property;
 +		u32 value;
++		bool digest_pending;
++		bool digest_answered;
++		u8 digest[XM_DIGEST_LEN];
++		u8 challenge[XM_DIGEST_LEN];
 +		int behaviour;
 +		int current_limit;
 +	} xiaomi;
@@ -79,7 +117,7 @@ index 080b9e15f..a907f2a39 100644
  	struct power_supply *ac_psy;
  	struct power_supply *bat_psy;
  	struct power_supply *usb_psy;
-@@ -406,6 +435,61 @@ static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcod
+@@ -406,6 +454,61 @@ static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcod
  	return qcom_battmgr_request(battmgr, &request, sizeof(request));
  }
  
@@ -141,7 +179,7 @@ index 080b9e15f..a907f2a39 100644
  static int qcom_battmgr_update_status(struct qcom_battmgr *battmgr)
  {
  	struct qcom_battmgr_update_request request = {
-@@ -547,6 +631,25 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+@@ -547,6 +650,25 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
  	enum qcom_battmgr_unit unit = battmgr->unit;
  	int ret;
  
@@ -167,7 +205,7 @@ index 080b9e15f..a907f2a39 100644
  	if (!battmgr->service_up)
  		return -EAGAIN;
  
-@@ -926,6 +1029,205 @@ static const struct power_supply_desc sm8350_bat_psy_desc = {
+@@ -926,6 +1048,333 @@ static const struct power_supply_desc sm8350_bat_psy_desc = {
  	.get_property = qcom_battmgr_bat_get_property,
  };
  
@@ -309,6 +347,126 @@ index 080b9e15f..a907f2a39 100644
 +	return sysfs_emit(buf, "%d\n", (int)value);
 +}
 +
++/*
++ * Battery authentication. Xiaomi's user space sends a random challenge to the
++ * fuel gauge, compares the answer with its own computation and reports the
++ * result. Without it the firmware limits the charging current to 2 A. The
++ * driver only carries the messages, in the format of Xiaomi's sysfs files.
++ */
++static int qcom_battmgr_xiaomi_digest(struct qcom_battmgr *battmgr, int opcode, u8 *digest)
++{
++	struct qcom_battmgr_xiaomi_digest request = {
++		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
++		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
++		.hdr.opcode = cpu_to_le32(opcode),
++		.property = cpu_to_le32(XM_VERIFY_DIGEST),
++	};
++	bool get = opcode == BATTMGR_XIAOMI_STATUS;
++	int ret;
++
++	guard(mutex)(&battmgr->lock);
++
++	if (get)
++		WRITE_ONCE(battmgr->xiaomi.digest_pending, true);
++	else
++		memcpy(request.digest, digest, XM_DIGEST_LEN);
++
++	ret = qcom_battmgr_request(battmgr, &request, sizeof(request));
++	if (!ret && READ_ONCE(battmgr->xiaomi.digest_pending))
++		ret = -EIO;
++	WRITE_ONCE(battmgr->xiaomi.digest_pending, false);
++	if (ret)
++		return ret > 0 ? -EIO : ret;
++
++	battmgr->xiaomi.digest_answered = false;
++	if (!get) {
++		memcpy(battmgr->xiaomi.challenge, digest, XM_DIGEST_LEN);
++		return 0;
++	}
++
++	/* The firmware sometimes stops asking the gauge until it restarts */
++	if (!memcmp(battmgr->xiaomi.digest, battmgr->xiaomi.challenge, XM_DIGEST_LEN)) {
++		dev_warn_once(battmgr->dev, "battery challenge returned unanswered\n");
++		return -EIO;
++	}
++
++	memcpy(digest, battmgr->xiaomi.digest, XM_DIGEST_LEN);
++	battmgr->xiaomi.digest_answered = true;
++
++	return 0;
++}
++
++static ssize_t verify_digest_store(struct device *dev, struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(to_power_supply(dev));
++	u8 digest[XM_DIGEST_LEN] = {};
++	size_t digits = 0;
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	while (digits < count && digits < 2 * XM_DIGEST_LEN && isxdigit(buf[digits]))
++		digits++;
++	if (!digits || hex2bin(digest, buf, digits / 2))
++		return -EINVAL;
++
++	ret = qcom_battmgr_xiaomi_digest(battmgr, BATTMGR_XIAOMI_STATUS_SET, digest);
++
++	return ret ? ret : count;
++}
++
++static ssize_t verify_digest_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(to_power_supply(dev));
++	u8 digest[XM_DIGEST_LEN];
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	ret = qcom_battmgr_xiaomi_digest(battmgr, BATTMGR_XIAOMI_STATUS, digest);
++
++	/* Xiaomi's program expects the final NUL and no newline */
++	return ret ? ret : sysfs_emit(buf, "%*phN", XM_DIGEST_LEN, digest) + 1;
++}
++
++static ssize_t qcom_battmgr_xiaomi_authentic_store(struct device *dev,
++						   struct device_attribute *attr,
++						   const char *buf, size_t count)
++{
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(to_power_supply(dev));
++	bool authentic;
++	int ret;
++
++	ret = kstrtobool(buf, &authentic);
++	if (ret)
++		return ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	/*
++	 * A failure is not reported: it is the state at start, it does not
++	 * bring the 2 A limit back, and challenges were no longer answered
++	 * after it.
++	 */
++	if (!authentic)
++		return count;
++
++	/* Only as the outcome of a challenge that the gauge has answered */
++	if (!battmgr->xiaomi.digest_answered)
++		return -EPERM;
++	battmgr->xiaomi.digest_answered = false;
++
++	ret = qcom_battmgr_xiaomi_set(battmgr, BATTMGR_XIAOMI_STATUS_SET, XM_AUTHENTIC, 1);
++
++	return ret ? ret : count;
++}
++
++static DEVICE_ATTR_RW(verify_digest);
++
 +#define XIAOMI_ATTR(_name, _opcode, _property)				\
 +	static struct qcom_battmgr_xiaomi_attr xiaomi_attr_##_name = {		\
 +		.attr = __ATTR(_name, 0444, qcom_battmgr_xiaomi_show, NULL),	\
@@ -319,7 +477,13 @@ index 080b9e15f..a907f2a39 100644
 +	XIAOMI_ATTR(_name, BATTMGR_XIAOMI_STATUS, _property)
 +
 +XIAOMI_ATTR_RO(connector_temp, XM_CONNECTOR_TEMP);
-+XIAOMI_ATTR_RO(authentic, XM_AUTHENTIC);
++XIAOMI_ATTR_RO(verify_process, XM_VERIFY_PROCESS);
++static struct qcom_battmgr_xiaomi_attr xiaomi_attr_authentic = {
++	.attr = __ATTR(authentic, 0644, qcom_battmgr_xiaomi_show,
++		       qcom_battmgr_xiaomi_authentic_store),
++	.opcode = BATTMGR_XIAOMI_STATUS,
++	.property = XM_AUTHENTIC,
++};
 +XIAOMI_ATTR_RO(real_type, XM_REAL_TYPE);
 +XIAOMI_ATTR_RO(pd_verified, XM_PD_VERIFIED);
 +XIAOMI_ATTR_RO(cc_orientation, XM_CC_ORIENTATION);
@@ -334,6 +498,8 @@ index 080b9e15f..a907f2a39 100644
 +static struct attribute *qcom_battmgr_xiaomi_attrs[] = {
 +	&xiaomi_attr_connector_temp.attr.attr,
 +	&xiaomi_attr_authentic.attr.attr,
++	&dev_attr_verify_digest.attr,
++	&xiaomi_attr_verify_process.attr.attr,
 +	&xiaomi_attr_real_type.attr.attr,
 +	&xiaomi_attr_pd_verified.attr.attr,
 +	&xiaomi_attr_cc_orientation.attr.attr,
@@ -373,7 +539,7 @@ index 080b9e15f..a907f2a39 100644
  static const enum power_supply_property sm8550_bat_props[] = {
  	POWER_SUPPLY_PROP_STATUS,
  	POWER_SUPPLY_PROP_HEALTH,
-@@ -1249,7 +1551,7 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+@@ -1249,7 +1698,7 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
  		power_supply_changed(battmgr->wls_psy);
  		break;
  	case BATTMGR_XIAOMI_STATUS:
@@ -382,7 +548,7 @@ index 080b9e15f..a907f2a39 100644
  		break;
  	default:
  		dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
-@@ -1635,12 +1937,53 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+@@ -1635,12 +2084,69 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
  	complete(&battmgr->ack);
  }
  
@@ -396,6 +562,22 @@ index 080b9e15f..a907f2a39 100644
 +					 size_t len)
 +{
 +	unsigned int opcode = le32_to_cpu(resp->hdr.opcode);
++
++	if (len == sizeof(struct qcom_battmgr_xiaomi_digest)) {
++		const struct qcom_battmgr_xiaomi_digest *digest = (const void *)resp;
++
++		if (opcode == BATTMGR_XIAOMI_STATUS) {
++			if (!READ_ONCE(battmgr->xiaomi.digest_pending))
++				return false;
++			memcpy(battmgr->xiaomi.digest, digest->digest, XM_DIGEST_LEN);
++			WRITE_ONCE(battmgr->xiaomi.digest_pending, false);
++		} else if (opcode != BATTMGR_XIAOMI_STATUS_SET) {
++			return false;
++		}
++		battmgr->error = 0;
++		complete(&battmgr->ack);
++		return true;
++	}
 +
 +	if (len != sizeof(resp->hdr) + sizeof(resp->intval))
 +		return false;
@@ -436,17 +618,18 @@ index 080b9e15f..a907f2a39 100644
  	/*
  	 * Xiaomi firmware broadcasts its own status block every few minutes.
  	 * It is not a reply to a request, so it must not complete the ack of
-@@ -1682,6 +2025,9 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
+@@ -1682,6 +2188,10 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
  		schedule_work(&battmgr->enable_work);
  	} else {
  		battmgr->service_up = false;
 +		/* The firmware starts again with its own defaults */
 +		battmgr->xiaomi.behaviour = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
 +		battmgr->xiaomi.current_limit = -1;
++		battmgr->xiaomi.digest_answered = false;
  	}
  }
  
-@@ -1728,6 +2074,10 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+@@ -1728,6 +2238,10 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
  
  	/* Xiaomi 12T Pro ADSP firmware (BSP enum with BATT_CONSTANT_CURRENT) */
  	battmgr->bat_prop_constant_current = of_machine_is_compatible("xiaomi,diting");
@@ -457,7 +640,7 @@ index 080b9e15f..a907f2a39 100644
  
  	match = of_match_device(qcom_battmgr_of_variants, dev->parent);
  	if (match)
-@@ -1769,9 +2119,14 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+@@ -1769,9 +2283,14 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
  	} else {
  		if (battmgr->variant == QCOM_BATTMGR_SM8550)
  			psy_desc = &sm8550_bat_psy_desc;
@@ -472,7 +655,7 @@ index 080b9e15f..a907f2a39 100644
  		battmgr->bat_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg);
  		if (IS_ERR(battmgr->bat_psy))
  			return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
-@@ -1802,9 +2157,20 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+@@ -1802,9 +2321,20 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
  
  	pmic_glink_client_register(battmgr->client);
  
@@ -493,7 +676,7 @@ index 080b9e15f..a907f2a39 100644
  static const struct auxiliary_device_id qcom_battmgr_id_table[] = {
  	{ .name = "pmic_glink.power-supply", },
  	{},
-@@ -1814,6 +2180,7 @@ MODULE_DEVICE_TABLE(auxiliary, qcom_battmgr_id_table);
+@@ -1814,6 +2344,7 @@ MODULE_DEVICE_TABLE(auxiliary, qcom_battmgr_id_table);
  static struct auxiliary_driver qcom_battmgr_driver = {
  	.name = "pmic_glink_power_supply",
  	.probe = qcom_battmgr_probe,

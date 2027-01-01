@@ -12,13 +12,13 @@ SERVICE=charge-diting.service
 }
 
 LIMITE=0
-COURANT=-1
+COURANT=3000000
 lire_conf() {
 	[ -r "$CONF" ] || return 0
 	while IFS='=' read -r cle val; do
 		case "$cle=$val" in
 			LIMITE=0|LIMITE=[6-9]0|LIMITE=[6-9]5) LIMITE=$val ;;
-			COURANT=-1|COURANT=500000|COURANT=[1-4]000000) COURANT=$val ;;
+			COURANT=500000|COURANT=[1-4]000000) COURANT=$val ;;
 		esac
 	done < "$CONF"
 }
@@ -56,7 +56,7 @@ essai() {
 case "${1-} ${2-}" in
 	"limite 0"|"limite 60"|"limite 65"|"limite 70"|"limite 75"|"limite 80"|"limite 85"|"limite 90"|"limite 95")
 		lire_conf; LIMITE=$2; appliquer ;;
-	"courant -1"|"courant 500000"|"courant 1000000"|"courant 2000000"|"courant 3000000"|"courant 4000000")
+	"courant 500000"|"courant 1000000"|"courant 2000000"|"courant 3000000"|"courant 4000000")
 		lire_conf; COURANT=$2; appliquer ;;
 	"essai arret") essai ;;
 	*) echo "Commande refusée." >&2; exit 2 ;;

@@ -1,0 +1,13 @@
+#!/bin/sh
+# systemd-sleep : endormi, le service ne surveille plus la température ; 1 A au plus
+C=/sys/class/power_supply/qcom-battmgr-bat/constant_charge_current
+F=/run/charge-diting/veille
+case "$1" in
+	pre)
+		[ -d /run/charge-diting ] || exit 0
+		touch "$F"
+		a=$(cat "$C" 2>/dev/null) || a=-1
+		if [ "$a" -lt 0 ] || [ "$a" -gt 1000000 ]; then echo 1000000 > "$C"; fi ;;
+	post) rm -f "$F" ;;
+esac
+exit 0
