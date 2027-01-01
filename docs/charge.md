@@ -64,15 +64,30 @@ Le plafond est alors le courant de la batterie, fixé à 2 A par le firmware (`x
 
 `xiaomi/apdo_max` vaut 33 avec les deux chargeurs, même sans PD : ce n'est pas la puissance du chargeur branché.
 
-### Plafond de 2 A : piste de l'authentification (non prouvée)
+### Plafond de 2 A : levé par l'authentification de la batterie (essai du 1er janv. 2027)
 
-`xiaomi/authentic` vaut 0. Sous HyperOS, c'est le programme `/vendor/bin/batterysecret` qui l'écrit : il envoie un
-nombre aléatoire à la jauge (`VERIFY_DIGEST`, n° 1), compare sa réponse à son propre calcul, puis écrit
-`authentic`. Il fait de même avec le chargeur par messages USB-PD (`pd_verifed`). Il n'utilise pas TrustZone et ne
-dépend que de bibliothèques Android courantes et de `/sys/class/qcom-battery/`.
+Sans batterie authentifiée, le firmware plafonne le courant à 2 A. Sous HyperOS, `/vendor/bin/batterysecret` envoie
+un nombre aléatoire à la jauge (`VERIFY_DIGEST`, n° 1), compare sa réponse à son calcul, puis écrit `authentic`.
 
-Piste propre : lui fournir ces fichiers depuis le pilote et l'exécuter tel quel, depuis la sauvegarde de
-l'utilisateur. La vérification reste réelle ; ni le programme ni sa clé n'entrent dans le dépôt.
+Le même programme, non modifié, pris dans la sauvegarde de l'utilisateur, **valide la batterie sous Linux** :
+
+| | `authentic` | Plafond (`xiaomi/charge_current`) |
+|---|---|---|
+| avant | 0 | 2 A |
+| après vérification réussie | 1 | **6 A** |
+
+Le plafond a été lu avec l'entrée du chargeur coupée (`force-discharge`), donc sans charger plus fort.
+
+- Exécution isolée par `bwrap` (ni réseau, ni capacités, `/sys` réduit à la batterie) avec les bibliothèques de
+  `system.img` de Waydroid. `property_get` (`ro.product.device` = `diting`) et `klog_write` passent par une petite cale.
+- Il faut un `/sys/class/qcom-battery` avec `verify_digest`, `authentic`, `verify_process` et `real_type`. Fourni par
+  un module d'essai, pas encore par le patch `0963`.
+- Le message `VERIFY_DIGEST` fait 52 octets ; la réponse à l'écriture aussi.
+- **Remettre `authentic` à 0 ne rabaisse pas le plafond** : il reste à 6 A, sans doute jusqu'au redémarrage de l'ADSP
+  (non vérifié). Garder une limite dans l'appli.
+- La vérification du chargeur (`pd_verifed`) n'est pas faite : pas de charge 120 W.
+
+Ni le programme ni sa clé n'entrent dans le dépôt.
 
 ## Protection thermique
 
