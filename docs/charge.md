@@ -117,7 +117,7 @@ un choix prudent, pas ceux d'HyperOS. Le palier en cours est dans `/run/charge-d
 
 Essayé sur le téléphone le 1er janv. 2027 avec des seuils abaissés (`CHARGE_DITING_SEUILS`) : 1,48 A, 0,99 A,
 0,48 A puis 0 mA mesurés. Vrai échauffement le même jour : la batterie
-a dépassé 40 °C puis 42 °C en charge à 2 A, et le courant est descendu à 1 A.
+a atteint 40 °C en charge à 2 A, et le courant est descendu tout seul au palier suivant.
 
 En veille, le service ne surveille plus rien : le courant est limité à 1 A (`system-sleep/charge-diting`). Service
 arrêté : 2 A.
