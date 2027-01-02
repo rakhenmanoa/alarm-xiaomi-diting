@@ -1345,3 +1345,12 @@ Traces `clk` et `rpmh` jusqu'à `machine_suspend` : CX, MX, MMCX et MXC demandé
 Seules restent les horloges de PCIe 0 (`gcc_pcie_0_*`, `gcc_aggre_noc_pcie_*`, `gcc_ddrss_pcie_sf_tbu_clk`) et `bi_tcxo`.
 Identique sans `ath11k_pci` : `dw_pcie_suspend_noirq()` juge que le lien ne peut pas passer en D3cold. Les deux ports
 annoncent pourtant PME en D3cold. À voir : l'état (`current_state`) du port racine à ce moment-là.
+
+### Couper la liaison PCIe (2 janv. 2027, module de test `tools/veille/pcieveille.c`)
+
+- Cause du refus : le port racine annonce `HotPlug+` et `CONFIG_HOTPLUG_PCI_PCIE` est absent. `pci_bridge_d3_possible()`
+  refuse donc le D3 (`bridge_d3=0`) et le port reste en D0. La puce Wi-Fi, elle, passe bien en D3hot.
+- Coupure forcée (`force=1`) : lien arrêté puis revenu en Gen 2 x1, Wi-Fi reconnecté. `Timeout waiting for L2 entry`
+  (LTSSM 0x12), sans conséquence vue.
+- **`cxsd`, `aosd` et `ddr` restent à 0 malgré cette coupure** : elle est peut-être nécessaire, mais ne suffit pas.
+  Horloges et votes restants non relevés pendant cet essai.
