@@ -14,7 +14,7 @@ ScrollView {
         c = pont.conso()
         if (typeof c.w === "number") { points = points.concat([c.w]).slice(-120); courbe.requestPaint() }
     }
-    Timer { interval: 3000; running: Qt.application.active; repeat: true; triggeredOnStart: true; onTriggered: page.maj() }
+    Timer { interval: 3000; running: win.allume && Qt.application.active; repeat: true; triggeredOnStart: true; onTriggered: page.maj() }
 
     ColumnLayout {
         x: 20; width: page.width - 40; spacing: 12

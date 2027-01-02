@@ -131,6 +131,11 @@ def main():
             self.fini.emit((sortie or "Réglage appliqué.") if code == 0 else
                            "Réglage non appliqué. " + (err or "Mot de passe refusé ou annulé."))
 
+        @pyqtSlot(result=bool)
+        def ecranAllume(self):
+            # écran éteint, la fenêtre reste « active » pour Qt
+            return all(lire(p) in ("0", "") for p in glob.glob("/sys/class/backlight/*/bl_power"))
+
         @pyqtSlot(result="QVariant")
         def etat(self):
             return etat()

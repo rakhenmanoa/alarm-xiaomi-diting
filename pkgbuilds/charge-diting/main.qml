@@ -8,6 +8,7 @@ ApplicationWindow {
     property var s: ({})
     property string message: ""
     property bool occupe: false
+    property bool allume: true
     function f(v, n, u) { return typeof v !== "number" ? "indisponible" : v.toFixed(n) + " " + u }
     function vaw(u, i, n) {
         if (typeof u !== "number" || typeof i !== "number") return "indisponible"
@@ -21,7 +22,9 @@ ApplicationWindow {
     function maj() { s = pont.etat() }
     function regler(quoi, valeur, attente) { message = attente || ""; occupe = true; pont.regler(quoi, valeur) }
     Component.onCompleted: maj()
-    Timer { interval: 2000; running: win.active; repeat: true; triggeredOnStart: true; onTriggered: win.maj() }
+    // Écran éteint : ne rien mesurer, seulement guetter son retour
+    Timer { interval: win.allume ? 2000 : 15000; running: win.active; repeat: true; triggeredOnStart: true
+            onTriggered: { win.allume = pont.ecranAllume(); if (win.allume) win.maj() } }
     Connections { target: pont; function onFini(m) { win.message = m; win.occupe = false; win.maj() } }
 
     component Ligne: RowLayout {
