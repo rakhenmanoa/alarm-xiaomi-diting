@@ -1364,5 +1364,7 @@ démarrage (`init_avg`, `init_peak`) : le noyau les garde comme plancher, pour t
 Un seul périphérique bloque : `1dfa000.crypto` (moteur de chiffrement), décrit dans le device tree mais sans pilote
 (`sync_state() pending due to 1dfa000.crypto`). Le plancher vaut donc aussi téléphone éveillé.
 
-À faire avec prudence : le relâchement forcé (`force-timeout`) faisait décrocher l'UFS. Le patch `0937` a depuis ajouté les
-tensions de l'UFS et `rpmhpd` est déjà synchronisé ; l'effet du relâchement des interconnexions seules n'a pas été essayé.
+À faire avec prudence : le relâchement forcé (`force-timeout`) a déjà fait décrocher l'UFS et figé le téléphone, même avec les
+tensions ajoutées par `0937` (voir [noyau.md](noyau.md)). `rpmhpd` est synchronisé aujourd'hui sans erreur UFS ; restent en
+attente `gcc`, `gpucc` (à cause de `3d6a000.gmu`), `mc_virt` et `aggre2` (à cause de `1dfa000.crypto`). Prochain essai : relâcher
+les interconnexions seules, avec une réservation de sécurité pour l'UFS.
