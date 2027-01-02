@@ -1399,3 +1399,12 @@ en deux fois, écran éteint, sur batterie :
 
 À faire pour le rendre permanent : pilote ou nœud désactivé pour `1dfa000.crypto`, D3 du port PCIe autorisé, réserve UFS à
 régler, réveils du Wi-Fi.
+
+### Mesure sur batterie avec le sommeil profond (2 janv. 2027, 10 min de chaque)
+
+- Éveillé, écran éteint : 53 mAh en 606 s au compteur, mais médiane mesurée de 692 mW (soit environ 29 mAh) ; baloo tournait.
+- Veille : 12 mAh en 603 s (7 veilles). Une minute après le réveil, 11 mAh de plus : surtout le retard du compteur. La veille a
+  donc pris entre 12 et 20 mAh environ. Trop court pour un chiffre fiable, refaire sur une heure.
+- Endormi 579 s, `cxsd` 562 s (97 %), `aosd` 475 s (82 %).
+- 5 réveils par WAKE# du Wi-Fi, 1 par le bouton d'alimentation, 1 par l'alarme.
+- UFS : 0 erreur après 7 réveils et environ 35 min dans cet état.
