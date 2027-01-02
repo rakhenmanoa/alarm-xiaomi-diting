@@ -1338,3 +1338,10 @@ Premiers essais le 2 janv. 2027 : le téléphone s'endort (`deep`) et se réveil
 - Le sommeil du groupe de processeurs le plus profond (`S1`) ne sert que pendant la veille : 5 fois, jamais au repos.
 - ADSP, SLPI et modem dorment bien de leur côté ; le CDSP est arrêté.
 - Seule une trace `rpmh` pendant une vraie veille dira quelles demandes restent au moment de s'endormir.
+
+### Ce qui reste demandé au moment de s'endormir (deux veilles, 2 janv. 2027)
+
+Traces `clk` et `rpmh` jusqu'à `machine_suspend` : CX, MX, MMCX et MXC demandés à 0 ; USB, UFS, affichage et caméra coupés.
+Seules restent les horloges de PCIe 0 (`gcc_pcie_0_*`, `gcc_aggre_noc_pcie_*`, `gcc_ddrss_pcie_sf_tbu_clk`) et `bi_tcxo`.
+Identique sans `ath11k_pci` : `dw_pcie_suspend_noirq()` juge que le lien ne peut pas passer en D3cold. Les deux ports
+annoncent pourtant PME en D3cold. À voir : l'état (`current_state`) du port racine à ce moment-là.
