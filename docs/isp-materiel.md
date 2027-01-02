@@ -1307,4 +1307,5 @@ par un hook pacman réappliqué à chaque mise à jour de `plasma-mobile`.
 
 Copie de test hors écran, extinction simulée : 4,65 % d'un cœur et 126 réveils/s avant,
 0,35 % et 4 réveils/s après ; le lecteur revient quand l'écran se rallume.
-Reste à mesurer sur un vrai verrouillage.
+Vrai verrouillage, sur batterie, écran éteint : 3,1 % et 65 réveils/s avant, 0,35 % et 4 réveils/s après.
+Puissance médiane sur deux minutes, une seule mesure de chaque : 388 mW avant, 346 mW après.
