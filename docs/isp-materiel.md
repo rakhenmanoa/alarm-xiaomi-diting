@@ -1305,6 +1305,10 @@ même en pause et écran éteint (lecteurs du PC vus par KDE Connect, par exempl
 `plasma-mobile-diting-addons` 0.1.0-2 masque ce lecteur tant que l'écran est éteint,
 par un hook pacman réappliqué à chaque mise à jour de `plasma-mobile`.
 
+**0.1.0-3 le décharge au lieu de le masquer** : avec 0.1.0-2, le vrai verrou s'animait encore (2 à 3 %, 65 réveils/s) après un
+verrouillage automatique et des veilles, pour une raison inconnue. Copie de test, vraie extinction : 0 réveil/s. À vérifier sur
+le vrai verrou. Le même lecteur s'anime aussi dans `plasmashell`, où il est compilé : non corrigé.
+
 Copie de test hors écran, extinction simulée : 4,65 % d'un cœur et 126 réveils/s avant,
 0,35 % et 4 réveils/s après ; le lecteur revient quand l'écran se rallume.
 Vrai verrouillage, sur batterie, écran éteint : 3,1 % et 65 réveils/s avant, 0,35 % et 4 réveils/s après.
@@ -1402,7 +1406,8 @@ régler, réveils du Wi-Fi.
 
 ### Mesure sur batterie avec le sommeil profond (2 janv. 2027, 10 min de chaque)
 
-- Éveillé, écran éteint : 53 mAh en 606 s au compteur, mais médiane mesurée de 692 mW (soit environ 29 mAh) ; baloo tournait.
+- Éveillé, écran éteint : 53 mAh en 606 s au compteur, mais médiane mesurée de 692 mW (soit environ 29 mAh) ; baloo, l'écran
+  verrouillé (3 %) et `plasmashell` (3 %) tournaient.
 - Veille : 12 mAh en 603 s (7 veilles). Une minute après le réveil, 11 mAh de plus : surtout le retard du compteur. La veille a
   donc pris entre 12 et 20 mAh environ. Trop court pour un chiffre fiable, refaire sur une heure.
 - Endormi 579 s, `cxsd` 562 s (97 %), `aosd` 475 s (82 %).

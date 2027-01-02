@@ -14,7 +14,7 @@
 # reconstruire plasma-mobile. Patch prêt pour KDE : ../plasma-mobile-diting/upstream/
 pkgname=plasma-mobile-diting-addons
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc="Xiaomi diting : ajouts à Plasma Mobile (tuile profil d'énergie, RAM de Waydroid, sélecteur d'applis Qt 6.12)"
 arch=(aarch64)
 url="https://github.com/rakhenmanoa/alarm-xiaomi-diting"

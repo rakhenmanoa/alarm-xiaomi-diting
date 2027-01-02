@@ -1,7 +1,8 @@
 #!/bin/sh
 # Écran verrouillé de Plasma Mobile : le titre du morceau en pause défilait en boucle,
-# écran éteint compris (environ 3 % d'un cœur). On masque le lecteur tant que l'écran
-# est éteint : le défilement s'arrête. Le reste de l'écran verrouillé n'est pas touché.
+# écran éteint compris (environ 3 % d'un cœur). On décharge le lecteur tant que l'écran
+# est éteint ; le cacher ne suffit pas, les lecteurs arrivés entre-temps s'animaient.
+# Le reste de l'écran verrouillé n'est pas touché.
 # Idempotent ; ne change rien si plasma-mobile a changé ces lignes.
 # Lancé par le hook pacman après chaque installation ou mise à jour de plasma-mobile.
 set -eu
@@ -9,24 +10,30 @@ dir=${1:-/usr/share/plasma/shells/org.kde.plasma.mobileshell/contents/lockscreen
 e=$dir/LockScreen.qml
 c=$dir/LockScreenContent.qml
 [ -f "$e" ] && [ -f "$c" ] || exit 0
-grep -q ditingEcranAllume "$e" "$c" && exit 0
+grep -q ditingLecteur "$c" && exit 0
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+# retirer la première version (0.1.0-2) de cette correction
+sed -E -e '/^        property bool ditingEcranAllume: true$/,/^$/d' -e '/ditingEcranAllume/d' "$e" > "$t/e0"
+sed -E -e '/^    Binding \{$/,/^    \}$/d' -e '/ditingEcranAllume/d' "$c" > "$t/c0"
 une() { [ "$(grep -cE "$1" "$2")" = 1 ]; }
-if ! une '^        id: dpms$' "$e" || ! une '^            id: lockScreenContent$' "$e" ||
-	! une '^        onDpmsTurnedOff: ' "$e" || ! une '^ +id: mediaControlsWidget$' "$c" ||
-	! une '^    required property var lockScreenState$' "$c" ||
-	! une '^    signal passwordRequested\(\)$' "$c"; then
+if ! une '^        id: dpms$' "$t/e0" || ! une '^            id: lockScreenContent$' "$t/e0" ||
+	! une '^        onDpmsTurnedOff: .*\{$' "$t/e0" || ! une '^    required property var lockScreenState$' "$t/c0" ||
+	! une '^        MobileShell\.MediaControlsWidget \{$' "$t/c0" || ! une '^            id: mediaControlsWidget$' "$t/c0" ||
+	! une '^            panelType: MobileShell\.PanelBackground\.PanelType\.Wallpaper$' "$t/c0" ||
+	! une 'mediaControlsWidget\.visible' "$t/c0"; then
 	echo "  écran verrouillé : fichiers de plasma-mobile différents, correction non appliquée" >&2
 	exit 0
 fi
-t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 sed -E \
-	-e 's/^        id: dpms$/&\n\n        property bool ditingEcranAllume: true\n        onDpmsTurnedOn: (screen) => {\n            if (screen.name === Screen.name) {\n                ditingEcranAllume = true;\n            }\n        }/' \
-	-e '/^        onDpmsTurnedOff: /,/^        }/ s/^( +)flickable\.goToClosePosition\(\);$/\1ditingEcranAllume = false;\n&/' \
-	-e 's/^            id: lockScreenContent$/&\n            ditingEcranAllume: dpms.ditingEcranAllume/' "$e" > "$t/e"
+	-e 's/^        id: dpms$/&\n\n        property bool ditingEcranAllume: true\n        onDpmsTurnedOn: {\n            ditingEcranAllume = true;\n        }/' \
+	-e 's/^        onDpmsTurnedOff: .*$/&\n            ditingEcranAllume = false;/' \
+	-e 's/^            id: lockScreenContent$/&\n            ditingEcranAllume: dpms.ditingEcranAllume/' "$t/e0" > "$t/e"
 sed -E \
 	-e 's/^    required property var lockScreenState$/&\n    property bool ditingEcranAllume: true/' \
-	-e 's/^    signal passwordRequested\(\)$/&\n\n    Binding {\n        target: mediaControlsWidget\n        property: "visible"\n        value: false\n        when: !root.ditingEcranAllume\n        restoreMode: Binding.RestoreBindingOrValue\n    }/' "$c" > "$t/c"
-[ "$(grep -c ditingEcranAllume "$t/e")" = 4 ] && [ "$(grep -c ditingEcranAllume "$t/c")" = 2 ] || { echo "  écran verrouillé : correction abandonnée" >&2; exit 0; }
+	-e 's/mediaControlsWidget\.visible/mediaControlsWidget.ditingLecteur/' \
+	-e 's/^        MobileShell\.MediaControlsWidget \{$/        Loader {/' \
+	-e 's/^            id: mediaControlsWidget$/&\n            readonly property bool ditingLecteur: item !== null \&\& item.visible\n            active: root.ditingEcranAllume\n            Layout.topMargin: ditingLecteur ? 0 : -Kirigami.Units.gridUnit/' \
+	-e 's/^            panelType: (MobileShell\.PanelBackground\.PanelType\.Wallpaper)$/            sourceComponent: MobileShell.MediaControlsWidget {\n                panelType: \1\n            }/' "$t/c0" > "$t/c"
 cat "$t/e" > "$e"
 cat "$t/c" > "$c"
-echo "  écran verrouillé : lecteur masqué quand l'écran est éteint"
+echo "  écran verrouillé : lecteur déchargé quand l'écran est éteint"
