@@ -1354,3 +1354,15 @@ annoncent pourtant PME en D3cold. À voir : l'état (`current_state`) du port ra
   (LTSSM 0x12), sans conséquence vue.
 - **`cxsd`, `aosd` et `ddr` restent à 0 malgré cette coupure** : elle est peut-être nécessaire, mais ne suffit pas.
   Horloges et votes restants non relevés pendant cet essai.
+
+### Cause la plus probable : les interconnexions ne sont jamais « synchronisées »
+
+Veille avec la liaison PCIe coupée et traces `clk`, `interconnect`, `rpmh` : plus aucune horloge (`bi_tcxo` compris), CX, MX,
+MMCX et MXC à 0, mais MC0, MM0 et SH0 gardent des votes élevés. Ce sont les bandes passantes laissées par le programme de
+démarrage (`init_avg`, `init_peak`) : le noyau les garde comme plancher, pour tous les fournisseurs, tant que `synced_state` est faux.
+
+Un seul périphérique bloque : `1dfa000.crypto` (moteur de chiffrement), décrit dans le device tree mais sans pilote
+(`sync_state() pending due to 1dfa000.crypto`). Le plancher vaut donc aussi téléphone éveillé.
+
+À faire avec prudence : le relâchement forcé (`force-timeout`) faisait décrocher l'UFS. Le patch `0937` a depuis ajouté les
+tensions de l'UFS et `rpmhpd` est déjà synchronisé ; l'effet du relâchement des interconnexions seules n'a pas été essayé.
