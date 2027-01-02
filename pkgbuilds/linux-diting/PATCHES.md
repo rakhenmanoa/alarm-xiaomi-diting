@@ -62,3 +62,4 @@ Appliqués après la série diting-ubuntu par `apply-series.sh`, dans l'ordre de
 - **0961** : sortie 10 bits (P010) du BPS
 - **0962** : modes du HP1 à pleine résolution, images brutes seulement : 16384 × 12288 à 6,5 i/s, et fenêtre centrale de 4096 × 3072 à 23 i/s (zoom 4×)
 - **0964** : ISP matériel : BPS et IPE arrêtés quand aucune application n'utilise la caméra (environ 50 mW de moins écran éteint) ; `idle_gate=0` pour revenir à l'ancien comportement
+- **0965** : ISP matériel : firmware de l'ICP arrêté pour la veille et relancé à la prochaine ouverture de la caméra (sinon images vertes jusqu'au redémarrage) ; compilé, pas encore essayé sur le téléphone

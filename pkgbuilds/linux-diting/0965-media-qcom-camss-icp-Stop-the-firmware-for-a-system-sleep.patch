@@ -1,0 +1,524 @@
+From 2ed96d86e7f383b4c1aa2d0101e34ae33e994bb0 Mon Sep 17 00:00:00 2001
+From: Fanasina RANDRIATSARAFARA <m.randriatsarafara.f@gmail.com>
+Date: Sat, 2 Jan 2027 07:44:44 +0300
+Subject: [PATCH] media: qcom: camss: icp: Stop the firmware for a system sleep
+
+The camera power domain is cut during a system sleep, and the ICP firmware
+is lost with it. The driver did not know: after a resume every command
+timed out, and applications showed green images until the next boot.
+
+Stop the firmware before the sleep, with its clocks and its bandwidth, and
+start it again for the next user of the video nodes. Nodes that stayed open
+get a new firmware session: each session now remembers which firmware start
+it belongs to.
+---
+ drivers/media/platform/qcom/camss/camss-bps.c |  28 +++-
+ .../media/platform/qcom/camss/camss-icp-hfi.c |  56 ++++---
+ .../media/platform/qcom/camss/camss-icp-hfi.h |   2 +
+ drivers/media/platform/qcom/camss/camss-icp.c | 140 ++++++++++++++++--
+ drivers/media/platform/qcom/camss/camss-icp.h |   4 +
+ drivers/media/platform/qcom/camss/camss-ipe.c |  25 +++-
+ 6 files changed, 212 insertions(+), 43 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-bps.c b/drivers/media/platform/qcom/camss/camss-bps.c
+index 758fda0f3..443b4f8fe 100644
+--- a/drivers/media/platform/qcom/camss/camss-bps.c
++++ b/drivers/media/platform/qcom/camss/camss-bps.c
+@@ -216,6 +216,7 @@ struct bps_ctx {
+ 
+ 	/* firmware session, opened on the first frame */
+ 	bool configured;
++	unsigned int boot;
+ 	u32 fw_handle;
+ 	void *cdm;		/* one per slot */
+ 	dma_addr_t cdm_dma;
+@@ -449,6 +450,7 @@ static int bps_fw_open(struct bps_ctx *ctx)
+ 
+ 	dev_dbg(bps->dev, "session %#x: %ux%u, CDM buffer %zu bytes\n",
+ 		ctx->fw_handle, ctx->out.width, ctx->out.height, ctx->cdm_size);
++	ctx->boot = bps->hfi->boot;
+ 	ctx->configured = true;
+ 	goto out;
+ 
+@@ -469,8 +471,10 @@ static void bps_fw_close(struct bps_ctx *ctx)
+ 	if (!ctx->configured)
+ 		return;
+ 
+-	icp_hfi_destroy_handle(bps->hfi, HFI_DEV_TYPE_BPS, bps_hfi_ctx(ctx),
+-			       ctx->fw_handle, 1000);
++	/* A session does not outlive its firmware */
++	if (ctx->boot == bps->hfi->boot)
++		icp_hfi_destroy_handle(bps->hfi, HFI_DEV_TYPE_BPS, bps_hfi_ctx(ctx),
++				       ctx->fw_handle, 1000);
+ 	dma_free_coherent(bps->dev, BPS_SLOTS * ctx->cdm_size, ctx->cdm, ctx->cdm_dma);
+ 	ctx->cdm = NULL;
+ 	ctx->configured = false;
+@@ -724,6 +728,8 @@ static void bps_work(struct work_struct *work)
+ 	slot->dst = dst;
+ 	slot->busy = true;
+ 
++	if (ctx->configured && ctx->boot != bps->hfi->boot)
++		bps_fw_close(ctx);
+ 	if (!ctx->configured && bps_fw_open(ctx))
+ 		goto error;
+ 
+@@ -1407,3 +1413,21 @@ void camss_bps_unregister(struct camss_bps *bps)
+ 	v4l2_m2m_unregister_media_controller(bps->m2m_dev);
+ 	video_unregister_device(&bps->vdev);
+ }
++
++/* Returns with no frame in the firmware, and starts no other one */
++void camss_bps_suspend(struct camss_bps *bps)
++{
++	if (IS_ERR_OR_NULL(bps))
++		return;
++
++	v4l2_m2m_suspend(bps->m2m_dev);
++	flush_workqueue(bps->wq);
++	bps_drain(bps, NULL);
++	bps->filled_ctx = NULL;
++}
++
++void camss_bps_resume(struct camss_bps *bps)
++{
++	if (!IS_ERR_OR_NULL(bps))
++		v4l2_m2m_resume(bps->m2m_dev);
++}
+diff --git a/drivers/media/platform/qcom/camss/camss-icp-hfi.c b/drivers/media/platform/qcom/camss/camss-icp-hfi.c
+index 950f7a333..9d9b820f6 100644
+--- a/drivers/media/platform/qcom/camss/camss-icp-hfi.c
++++ b/drivers/media/platform/qcom/camss/camss-icp-hfi.c
+@@ -82,11 +82,41 @@ static void hfi_q_setup(struct icp_hfi *hfi, int id)
+ 	}
+ }
+ 
++/* Empty queues, for a firmware that is about to start */
++void icp_hfi_reset_queues(struct icp_hfi *hfi)
++{
++	struct icp_hfi_mem *mem = &hfi->hfi_mem;
++	struct hfi_q_tbl_hdr *tbl;
++	int i;
++
++	memset(mem->fwuncached.vaddr, 0, mem->fwuncached.size);
++
++	/* Queue table */
++	tbl = mem->q_tbl.vaddr;
++	hfi->q_tbl = tbl;
++	tbl->version = HFI_QTBL_VERSION;
++	tbl->size = sizeof(*tbl) + HFI_Q_TABLE_QUEUES * sizeof(struct hfi_q_hdr);
++	tbl->q_hdr0_offset = sizeof(*tbl);
++	tbl->q_hdr_size = sizeof(struct hfi_q_hdr);
++	tbl->num_queues = HFI_Q_MAX;
++	tbl->num_active_queues = HFI_Q_MAX;
++
++	for (i = 0; i < HFI_Q_MAX; i++)
++		hfi_q_setup(hfi, i);
++
++	hfi->sfr = mem->sfr.vaddr;
++	hfi->sfr->size = HFI_SFR_LOG_SIZE;
++
++	hfi->ready = false;
++
++	/* Make the tables visible to the firmware before it is started */
++	wmb();
++}
++
+ int icp_hfi_init_queues(struct icp_hfi *hfi)
+ {
+ 	const struct hfi_resources *res = hfi->res;
+ 	struct icp_hfi_mem *mem = &hfi->hfi_mem;
+-	struct hfi_q_tbl_hdr *tbl;
+ 	size_t off = 0;
+ 	int i, ret;
+ 
+@@ -144,28 +174,7 @@ int icp_hfi_init_queues(struct icp_hfi *hfi)
+ 		goto err;
+ 	}
+ 
+-	memset(mem->fwuncached.vaddr, 0, mem->fwuncached.size);
+-
+-	/* Queue table */
+-	tbl = mem->q_tbl.vaddr;
+-	hfi->q_tbl = tbl;
+-	tbl->version = HFI_QTBL_VERSION;
+-	tbl->size = sizeof(*tbl) + HFI_Q_TABLE_QUEUES * sizeof(struct hfi_q_hdr);
+-	tbl->q_hdr0_offset = sizeof(*tbl);
+-	tbl->q_hdr_size = sizeof(struct hfi_q_hdr);
+-	tbl->num_queues = HFI_Q_MAX;
+-	tbl->num_active_queues = HFI_Q_MAX;
+-
+-	for (i = 0; i < HFI_Q_MAX; i++)
+-		hfi_q_setup(hfi, i);
+-
+-	hfi->sfr = mem->sfr.vaddr;
+-	hfi->sfr->size = HFI_SFR_LOG_SIZE;
+-
+-	hfi->ready = false;
+-
+-	/* Make the tables visible to the firmware before it is started */
+-	wmb();
++	icp_hfi_reset_queues(hfi);
+ 
+ 	/*
+ 	 * Image buffers (BPS input and output, CDM programs) go to the firmware
+@@ -482,6 +491,7 @@ int icp_hfi_core_init(struct icp_hfi *hfi)
+ 		goto out;
+ 	}
+ 
++	hfi->boot++;
+ 	hfi->ready = true;
+ 	dev_info(hfi->dev, "HFI ready, fw version 0x%08x\n", hfi->fw_version);
+ out:
+diff --git a/drivers/media/platform/qcom/camss/camss-icp-hfi.h b/drivers/media/platform/qcom/camss/camss-icp-hfi.h
+index d68892815..05b286204 100644
+--- a/drivers/media/platform/qcom/camss/camss-icp-hfi.h
++++ b/drivers/media/platform/qcom/camss/camss-icp-hfi.h
+@@ -287,6 +287,7 @@ struct icp_hfi {
+ 	 * State
+ 	 */
+ 	bool ready;         /* HFI fully initialized */
++	unsigned int boot;  /* Firmware starts: the sessions of an older one are gone */
+ 	u32 fw_version;     /* From GP1 register after boot */
+ 	u32 api_version;    /* From INIT_DONE response */
+ 
+@@ -695,6 +696,7 @@ static inline u32 hfi_queue_free(struct hfi_q_hdr *q)
+ }
+ 
+ /* Queue management */
++void icp_hfi_reset_queues(struct icp_hfi *hfi);
+ int icp_hfi_init_queues(struct icp_hfi *hfi);
+ void icp_hfi_deinit_queues(struct icp_hfi *hfi);
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-icp.c b/drivers/media/platform/qcom/camss/camss-icp.c
+index 6b12a1cc5..8ecc20da4 100644
+--- a/drivers/media/platform/qcom/camss/camss-icp.c
++++ b/drivers/media/platform/qcom/camss/camss-icp.c
+@@ -257,6 +257,8 @@ struct camss_icp {
+ 	struct mutex users_lock;
+ 	unsigned int users;
+ 	bool gated;
++	bool off;	/* stopped by a system sleep, until the next user */
++	struct work_struct restart;
+ 	struct camss_ipe *ipe;
+ };
+ 
+@@ -569,10 +571,14 @@ static bool icp_is_engine_clk(const char *name)
+ 	return strstr(name, "bps") || strstr(name, "ipe");
+ }
+ 
++static int icp_restart(struct camss_icp *icp);
++
+ static int icp_ungate(struct camss_icp *icp)
+ {
+ 	int i, ret;
+ 
++	if (icp->off)
++		return icp_restart(icp);
+ 	if (!icp->gated)
+ 		return 0;
+ 
+@@ -619,7 +625,7 @@ void icp_put(struct icp_hfi *phfi)
+ 	int i;
+ 
+ 	guard(mutex)(&icp->users_lock);
+-	if (WARN_ON(!icp->users) || --icp->users || !idle_gate || icp->gated)
++	if (WARN_ON(!icp->users) || --icp->users || !idle_gate || icp->gated || icp->off)
+ 		return;
+ 
+ 	for (i = icp->icp_res->clk_num - 1; i >= 0; i--)
+@@ -662,16 +668,19 @@ void icp_boost(struct icp_hfi *phfi, bool on)
+ 
+ static int icp_boot(struct camss_icp *icp)
+ {
++	bool again = icp->off;
+ 	const struct camss_icp_resources *icp_res = icp->icp_res;
+ 	u32 hw_version, data;
+ 	int i, ret;
+ 
+ 	/* Power on all domains via runtime PM */
+-	dev_info(icp->dev, "powering on the domains\n");
+-	ret = pm_runtime_resume_and_get(icp->dev);
+-	if (ret) {
+-		dev_err(icp->dev, "Failed to power on: %d\n", ret);
+-		return ret;
++	if (!again) {
++		dev_info(icp->dev, "powering on the domains\n");
++		ret = pm_runtime_resume_and_get(icp->dev);
++		if (ret) {
++			dev_err(icp->dev, "Failed to power on: %d\n", ret);
++			return ret;
++		}
+ 	}
+ 
+ 	/* Enable clocks */
+@@ -726,9 +735,13 @@ static int icp_boot(struct camss_icp *icp)
+ 	ICP_STAGE_STOP(2, err_clk, "firmware loaded");
+ 
+ 	/* Allocate HFI queues */
+-	ret = icp_hfi_init_queues(&icp->hfi);
+-	if (ret)
+-		goto err_clk;
++	if (again) {
++		icp_hfi_reset_queues(&icp->hfi);
++	} else {
++		ret = icp_hfi_init_queues(&icp->hfi);
++		if (ret)
++			goto err_clk;
++	}
+ 
+ 	ICP_STAGE_STOP(3, err_hfi, "HFI queues allocated, TrustZone not started");
+ 
+@@ -745,7 +758,8 @@ static int icp_boot(struct camss_icp *icp)
+ 	dev_info(icp->dev, "starting the ICP through TrustZone (pas_id %d)\n",
+ 		 icp_res->pas_id);
+ 	/* let a log saver write the message out before a possible reset */
+-	msleep(1000);
++	if (!again)
++		msleep(1000);
+ 	ret = qcom_pas_auth_and_reset(icp_res->pas_id);
+ 	if (ret) {
+ 		dev_err(icp->dev, "TZ auth_and_reset failed: %d\n", ret);
+@@ -857,14 +871,55 @@ static int icp_boot(struct camss_icp *icp)
+ err_running:
+ 	qcom_pas_shutdown(icp_res->pas_id);
+ err_hfi:
+-	icp_hfi_deinit_queues(&icp->hfi);
++	if (!again)
++		icp_hfi_deinit_queues(&icp->hfi);
+ err_clk:
+ 	for (i = 0; i < icp_res->noc_num; i++) {
+ 		if (icp->icc_path[i])
+ 			icc_set_bw(icp->icc_path[i], 0, 0);
+ 	}
+ 	clk_bulk_disable_unprepare(icp_res->clk_num, icp->clks);
+-	pm_runtime_put_sync(icp->dev);
++	if (!again)
++		pm_runtime_put_sync(icp->dev);
++	return ret;
++}
++
++/* Firmware, clocks and bandwidth; the caller holds users_lock, without users at work */
++static void icp_stop(struct camss_icp *icp)
++{
++	int i;
++
++	/* As when the module goes away: with the engines clocked */
++	if (icp_ungate(icp))
++		dev_err(icp->dev, "failed to start the engines\n");
++
++	icp->hfi.ready = false;
++	writel(0, icp->cirq_base + CIRQ_OB_MASK);
++	disable_irq(icp->irq);
++	qcom_pas_shutdown(icp->icp_res->pas_id);
++	writel(ICP_INIT_REQUEST_RESET, icp->csr_base + HFI_REG_HOST_ICP_INIT_REQ);
++
++	for (i = icp->icp_res->clk_num - 1; i >= 0; i--)
++		if (!icp->gated || !icp_is_engine_clk(icp->clks[i].id))
++			clk_disable_unprepare(icp->clks[i].clk);
++	icp_set_bw(icp, 0, 0);
++	icp->gated = false;
++	icp->off = true;
++}
++
++/* After icp_stop(); the caller holds users_lock */
++static int icp_restart(struct camss_icp *icp)
++{
++	int ret;
++
++	ret = icp_boot(icp);
++	if (ret)
++		return ret;
++	enable_irq(icp->irq);
++	icp->off = false;
++	ret = icp_hfi_core_init(&icp->hfi);
++	if (ret)
++		icp_stop(icp);
+ 	return ret;
+ }
+ 
+@@ -1611,6 +1666,52 @@ static const struct kernel_param_ops icp_selftest_run_ops = {
+ module_param_cb(icp_selftest_run, &icp_selftest_run_ops, NULL, 0200);
+ MODULE_PARM_DESC(icp_selftest_run, "Write anything to run the selftest again (camera idle)");
+ 
++/* Applications kept the nodes open over a system sleep */
++static void icp_restart_work(struct work_struct *work)
++{
++	struct camss_icp *icp = container_of(work, struct camss_icp, restart);
++
++	scoped_guard(mutex, &icp->users_lock) {
++		if (icp->off && icp->users && icp_restart(icp))
++			dev_err(icp->dev, "no firmware after the sleep\n");
++	}
++	camss_ipe_resume(icp->ipe);
++	camss_bps_resume(icp->bps);
++}
++
++/*
++ * The camera power domain is cut during a system sleep and the firmware is
++ * lost with it. Stop it cleanly, and drop the clocks and the bandwidth, which
++ * would keep the SoC from its deepest states.
++ */
++static int camss_icp_suspend(struct device *dev)
++{
++	struct camss_icp *icp = dev_get_drvdata(dev);
++
++	cancel_work_sync(&icp->restart);
++	camss_ipe_suspend(icp->ipe);
++	camss_bps_suspend(icp->bps);
++
++	guard(mutex)(&icp->users_lock);
++	if (!icp->off)
++		icp_stop(icp);
++	return 0;
++}
++
++/*
++ * The next user starts the firmware again: most wake-ups have none. With users
++ * already, wait for user space to run, the firmware files come from there.
++ */
++static int camss_icp_resume(struct device *dev)
++{
++	struct camss_icp *icp = dev_get_drvdata(dev);
++
++	queue_work(system_freezable_wq, &icp->restart);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(camss_icp_pm_ops, camss_icp_suspend, camss_icp_resume);
++
+ static int camss_icp_probe(struct platform_device *pdev)
+ {
+ 	struct dev_pm_domain_attach_data pd_data = { .pd_flags = PD_FLAG_DEV_LINK_ON };
+@@ -1656,6 +1757,7 @@ static int camss_icp_probe(struct platform_device *pdev)
+ 
+ 	mutex_init(&icp->boost_lock);
+ 	mutex_init(&icp->users_lock);
++	INIT_WORK(&icp->restart, icp_restart_work);
+ 	icp->users = 1;
+ 	ret = dev_pm_domain_attach_list(&pdev->dev, &pd_data, &icp->pd_list);
+ 	if (ret < 0 && ret != -EEXIST) {
+@@ -1759,6 +1861,8 @@ static void camss_icp_remove(struct platform_device *pdev)
+ 	icp_selftest_dev = NULL;
+ 	mutex_unlock(&icp_selftest_lock);
+ 
++	cancel_work_sync(&icp->restart);
++
+ 	/* The engine clocks are stopped below with the others */
+ 	if (icp_get(&icp->hfi))
+ 		dev_err(icp->dev, "failed to start the engines\n");
+@@ -1773,9 +1877,11 @@ static void camss_icp_remove(struct platform_device *pdev)
+ 
+ 	icp_res = icp->icp_res;
+ 	icp->hfi.ready = false;
+-	writel(0, icp->cirq_base + CIRQ_OB_MASK);
+-	qcom_pas_shutdown(icp_res->pas_id);
+-	writel(ICP_INIT_REQUEST_RESET, icp->csr_base + HFI_REG_HOST_ICP_INIT_REQ);
++	if (!icp->off) {
++		writel(0, icp->cirq_base + CIRQ_OB_MASK);
++		qcom_pas_shutdown(icp_res->pas_id);
++		writel(ICP_INIT_REQUEST_RESET, icp->csr_base + HFI_REG_HOST_ICP_INIT_REQ);
++	}
+ 
+ 	icp_hfi_deinit_queues(&icp->hfi);
+ 
+@@ -1784,7 +1890,8 @@ static void camss_icp_remove(struct platform_device *pdev)
+ 			icc_set_bw(icp->icc_path[i], 0, 0);
+ 	}
+ 	icp_rates_dev = NULL;
+-	clk_bulk_disable_unprepare(icp_res->clk_num, icp->clks);
++	if (!icp->off)
++		clk_bulk_disable_unprepare(icp_res->clk_num, icp->clks);
+ 
+ 	pm_runtime_put_sync(&pdev->dev);
+ 	pm_runtime_disable(&pdev->dev);
+@@ -1891,6 +1998,7 @@ static struct platform_driver camss_icp_driver = {
+ 	.driver = {
+ 		.name = "camss-icp",
+ 		.of_match_table = camss_icp_of_match,
++		.pm = pm_sleep_ptr(&camss_icp_pm_ops),
+ 	},
+ };
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-icp.h b/drivers/media/platform/qcom/camss/camss-icp.h
+index 10d861c79..94a5a2aac 100644
+--- a/drivers/media/platform/qcom/camss/camss-icp.h
++++ b/drivers/media/platform/qcom/camss/camss-icp.h
+@@ -64,10 +64,14 @@ void icp_hfi_put(struct icp_hfi *hfi);
+ struct camss_bps;
+ struct camss_bps *camss_bps_register(struct device *dev, struct icp_hfi *hfi);
+ void camss_bps_unregister(struct camss_bps *bps);
++void camss_bps_suspend(struct camss_bps *bps);
++void camss_bps_resume(struct camss_bps *bps);
+ 
+ /* Same for the IPE */
+ struct camss_ipe;
+ struct camss_ipe *camss_ipe_register(struct device *dev, struct icp_hfi *hfi);
+ void camss_ipe_unregister(struct camss_ipe *ipe);
++void camss_ipe_suspend(struct camss_ipe *ipe);
++void camss_ipe_resume(struct camss_ipe *ipe);
+ 
+ #endif /* __CAMSS_ICP_H__ */
+diff --git a/drivers/media/platform/qcom/camss/camss-ipe.c b/drivers/media/platform/qcom/camss/camss-ipe.c
+index 05393e7bd..ad82828e4 100644
+--- a/drivers/media/platform/qcom/camss/camss-ipe.c
++++ b/drivers/media/platform/qcom/camss/camss-ipe.c
+@@ -132,6 +132,7 @@ struct ipe_ctx {
+ 
+ 	/* firmware session, opened on the first frame */
+ 	bool configured;
++	unsigned int boot;
+ 	u32 fw_handle;
+ 	const struct firmware *params;
+ 
+@@ -492,6 +493,7 @@ static int ipe_fw_open(struct ipe_ctx *ctx)
+ 	if (!ctx->cdm)
+ 		goto err_scratch;
+ 
++	ctx->boot = ipe->hfi->boot;
+ 	ctx->configured = true;
+ 	return 0;
+ 
+@@ -512,8 +514,10 @@ static void ipe_fw_close(struct ipe_ctx *ctx)
+ 	if (!ctx->configured)
+ 		return;
+ 
+-	icp_hfi_destroy_handle(ipe->hfi, HFI_DEV_TYPE_IPE, ipe_hfi_ctx(ctx),
+-			       ctx->fw_handle, 1000);
++	/* A session does not outlive its firmware */
++	if (ctx->boot == ipe->hfi->boot)
++		icp_hfi_destroy_handle(ipe->hfi, HFI_DEV_TYPE_IPE, ipe_hfi_ctx(ctx),
++				       ctx->fw_handle, 1000);
+ 	dma_free_coherent(ipe->dev, ctx->cdm_size, ctx->cdm, ctx->cdm_dma);
+ 	dma_free_coherent(ipe->dev, ctx->scratch_size, ctx->scratch, ctx->scratch_dma);
+ 	ctx->cdm = NULL;
+@@ -574,6 +578,8 @@ static int ipe_process(struct ipe_ctx *ctx, dma_addr_t in, dma_addr_t out)
+ 	struct hfi_frame_buffers *buf;
+ 	int ret;
+ 
++	if (ctx->configured && ctx->boot != ipe->hfi->boot)
++		ipe_fw_close(ctx);
+ 	if (!ctx->configured) {
+ 		ret = ipe_fw_open(ctx);
+ 		if (ret)
+@@ -1162,3 +1168,18 @@ void camss_ipe_unregister(struct camss_ipe *ipe)
+ 	v4l2_m2m_unregister_media_controller(ipe->m2m_dev);
+ 	video_unregister_device(&ipe->vdev);
+ }
++
++void camss_ipe_suspend(struct camss_ipe *ipe)
++{
++	if (IS_ERR_OR_NULL(ipe))
++		return;
++
++	v4l2_m2m_suspend(ipe->m2m_dev);
++	flush_workqueue(ipe->wq);
++}
++
++void camss_ipe_resume(struct camss_ipe *ipe)
++{
++	if (!IS_ERR_OR_NULL(ipe))
++		v4l2_m2m_resume(ipe->m2m_dev);
++}
+-- 
+2.43.0
+

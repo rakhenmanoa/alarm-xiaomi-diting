@@ -1309,3 +1309,15 @@ Copie de test hors écran, extinction simulée : 4,65 % d'un cœur et 126 révei
 0,35 % et 4 réveils/s après ; le lecteur revient quand l'écran se rallume.
 Vrai verrouillage, sur batterie, écran éteint : 3,1 % et 65 réveils/s avant, 0,35 % et 4 réveils/s après.
 Puissance médiane sur deux minutes, une seule mesure de chaque : 388 mW avant, 346 mW après.
+
+## Veille (suspend)
+
+Premiers essais le 2 janv. 2027 : le téléphone s'endort (`deep`) et se réveille, alarme RTC comprise.
+
+- **Images vertes après une veille** : le domaine d'alimentation de la caméra est coupé, le firmware de l'ICP est perdu
+  et chaque commande expire (`HFI command 0x1010008 timed out`). Patch `0965`, à essayer.
+- **Aucun gain mesuré** : 10 min éveillé écran éteint, compteur de batterie 3396 -> 3375 mAh ; 10 min de veille
+  (3 veilles), 3375 -> 3349. Le compteur se met à jour avec retard : l'écart n'est pas significatif.
+- `aosd`, `cxsd` et `ddr` restent à 0 dans `/sys/kernel/debug/qcom_stats` : seuls les processeurs s'arrêtent.
+- Une erreur de liaison UFS corrigée par le noyau, au quatrième réveil d'une série de quatre.
+- Pour un essai, bloquer `diting-resuspend` (`systemctl mask --runtime`) : il rendort le téléphone après 20 s.
