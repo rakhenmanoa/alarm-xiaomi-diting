@@ -1287,3 +1287,13 @@ textures fines. En plein soleil, terre et herbe virent au violet : bleu à 121 a
 - Jusqu'à un gain de 16. Au-delà, l'ancien mode sert encore : le rose y reste possible. Sans assez de mémoire (troisième photo
   de suite), photo de 12 Mpx et message.
 - Le zoom 2× (`mode10`) et la 8K (`mode9`) regroupent aussi les pixels par 2 × 2 : à vérifier en plein soleil.
+
+## Consommation au repos (patch `0964`)
+
+Les horloges du BPS et de l'IPE et la bande passante réservée par l'ICP restaient actives en permanence, caméra
+fermée. Le pilote les arrête maintenant quand plus personne n'a ouvert leurs nœuds vidéo. Les domaines
+d'alimentation restent allumés et le firmware continue de tourner : rien à réinitialiser.
+
+Mesures sur batterie, écran éteint, le 2 janv. 2027 (médianes, quatre alternances) : 691 mW sans, **639 mW** avec.
+Décharger tout le module gagnait 73 mW. Le reste vient sans doute de l'ICP et des domaines d'alimentation : couper
+aussi ces derniers demanderait de préparer le firmware. Cinq ouvertures de la caméra réussies à 60 i/s.
