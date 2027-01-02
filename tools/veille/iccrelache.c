@@ -22,10 +22,28 @@ static int iccrelache_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/* Endormi, l'UFS est arrete : sa reserve empecherait la memoire de dormir */
+static int iccrelache_dort(struct device *dev)
+{
+	icc_set_bw(p_cfg, 0, 0);
+	return icc_set_bw(p_ddr, 0, 0);
+}
+
+/* Avant la reprise de l'UFS, qui vient dans une phase suivante */
+static int iccrelache_reveil(struct device *dev)
+{
+	icc_set_bw(p_ddr, ddr, ddr);
+	return icc_set_bw(p_cfg, cfg, cfg);
+}
+
+static const struct dev_pm_ops pm = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(iccrelache_dort, iccrelache_reveil)
+};
+
 static const struct of_device_id ids[] = { { .compatible = "qcom,sm8450-qce" }, { } };
 static struct platform_driver pilote = {
 	.probe = iccrelache_probe,
-	.driver = { .name = "iccrelache", .of_match_table = ids, .suppress_bind_attrs = true },
+	.driver = { .name = "iccrelache", .of_match_table = ids, .pm = &pm, .suppress_bind_attrs = true },
 };
 
 static int __init debut(void)

@@ -1379,3 +1379,23 @@ Le module prend la place du pilote de `1dfa000.crypto` et réserve d'abord 2 915
 - Éveillé, écran éteint : 597 mW avant, 556 mW après (une mesure de 80 s de chaque, à confirmer). Une seconde mesure après
   est à écarter : l'écran s'était allumé.
 - La réserve vaut aussi en veille, et l'UFS n'a pas été essayé sans elle. Veille pas encore essayée dans cet état.
+
+### Sommeil profond atteint (2 janv. 2027)
+
+Avec les deux modules de test (`iccrelache.c`, réserve UFS à 0 pendant la veille ; `pcieveille.c force=1`), une minute de veille
+en deux fois, écran éteint, sur batterie :
+
+| Compteur | Entrées | Durée, sur 51,6 s de sommeil |
+|---|---|---|
+| `cxsd` | 87 | 50,1 s (97 %) |
+| `ddr` | 87 | 50,2 s (97 %) |
+| `aosd` | 3173 | 42,5 s (82 %) |
+
+- UFS : 0 erreur aux trois réveils. Wi-Fi reconnecté.
+- Les deux corrections étaient actives ensemble ; `force=1` seul ne suffisait pas.
+- Deux réveils par `msmgpio 96` (`0000:00:00.0:wakeup`, la ligne WAKE# du Wi-Fi), après 30 et 22 s.
+- Un premier essai n'a dormi que 10 ms (`apss`), sans rien compter.
+- Consommation pas encore mesurée dans cet état.
+
+À faire pour le rendre permanent : pilote ou nœud désactivé pour `1dfa000.crypto`, D3 du port PCIe autorisé, réserve UFS à
+régler, réveils du Wi-Fi.
