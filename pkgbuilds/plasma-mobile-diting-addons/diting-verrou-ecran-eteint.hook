@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = plasma-mobile
+Target = plasma-mobile-diting-addons
+
+[Action]
+Description = Plasma Mobile : écran verrouillé au repos quand il est éteint (diting)
+When = PostTransaction
+Exec = /usr/lib/diting/diting-verrou-ecran-eteint

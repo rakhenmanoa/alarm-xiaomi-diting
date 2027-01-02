@@ -7,13 +7,14 @@
 #     à la fermeture » par app (ex-patch 0002, qui modifiait une page compilée
 #     de plasma-mobile, donc impossible à garder en ajout) ;
 #   - hook pacman qui réapplique la correction Qt 6.12 du sélecteur d'applis
-#     (bug KDE 529958) après chaque mise à jour de plasma-mobile.
+#     (bug KDE 529958) après chaque mise à jour de plasma-mobile ;
+#   - hook pacman qui arrête le titre défilant de l'écran verrouillé, écran éteint.
 # Non repris : patch 0001 (tiroir des réglages rapides vide, taille de page
 # négative). Il corrige du code compilé (paginatemodel.cpp) : impossible sans
 # reconstruire plasma-mobile. Patch prêt pour KDE : ../plasma-mobile-diting/upstream/
 pkgname=plasma-mobile-diting-addons
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Xiaomi diting : ajouts à Plasma Mobile (tuile profil d'énergie, RAM de Waydroid, sélecteur d'applis Qt 6.12)"
 arch=(aarch64)
 url="https://github.com/rakhenmanoa/alarm-xiaomi-diting"
@@ -28,8 +29,10 @@ install=plasma-mobile-diting-addons.install
 # Les dossiers platformprofile/ et kcm/ sont à côté du PKGBUILD : makepkg ne
 # copie pas les dossiers, on les lit donc directement depuis $startdir.
 source=(diting-taskswitcher-qt612
-        diting-taskswitcher-qt612.hook)
-sha256sums=('SKIP' 'SKIP')
+        diting-taskswitcher-qt612.hook
+        diting-verrou-ecran-eteint
+        diting-verrou-ecran-eteint.hook)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 build() {
   cmake -B build -S "$startdir/kcm" \
@@ -48,4 +51,6 @@ package() {
 
   install -Dm755 "$srcdir/diting-taskswitcher-qt612" "$pkgdir/usr/lib/diting/diting-taskswitcher-qt612"
   install -Dm644 "$srcdir/diting-taskswitcher-qt612.hook" "$pkgdir/usr/share/libalpm/hooks/90-diting-taskswitcher-qt612.hook"
+  install -Dm755 "$srcdir/diting-verrou-ecran-eteint" "$pkgdir/usr/lib/diting/diting-verrou-ecran-eteint"
+  install -Dm644 "$srcdir/diting-verrou-ecran-eteint.hook" "$pkgdir/usr/share/libalpm/hooks/90-diting-verrou-ecran-eteint.hook"
 }

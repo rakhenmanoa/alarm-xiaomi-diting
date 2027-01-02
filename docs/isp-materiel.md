@@ -1297,3 +1297,14 @@ d'alimentation restent allumés et le firmware continue de tourner : rien à ré
 Mesures sur batterie, écran éteint, le 2 janv. 2027 (médianes, quatre alternances) : 691 mW sans, **639 mW** avec.
 Décharger tout le module gagnait 73 mW. Le reste vient sans doute de l'ICP et des domaines d'alimentation : couper
 aussi ces derniers demanderait de préparer le firmware. Cinq ouvertures de la caméra réussies à 60 i/s.
+
+### Écran verrouillé, écran éteint
+
+Le lecteur de musique de l'écran verrouillé fait défiler en boucle un titre trop long,
+même en pause et écran éteint (lecteurs du PC vus par KDE Connect, par exemple).
+`plasma-mobile-diting-addons` 0.1.0-2 masque ce lecteur tant que l'écran est éteint,
+par un hook pacman réappliqué à chaque mise à jour de `plasma-mobile`.
+
+Copie de test hors écran, extinction simulée : 4,65 % d'un cœur et 126 réveils/s avant,
+0,35 % et 4 réveils/s après ; le lecteur revient quand l'écran se rallume.
+Reste à mesurer sur un vrai verrouillage.
