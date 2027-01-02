@@ -1325,3 +1325,16 @@ Premiers essais le 2 janv. 2027 : le téléphone s'endort (`deep`) et se réveil
 - `aosd`, `cxsd` et `ddr` restent à 0 dans `/sys/kernel/debug/qcom_stats` : seuls les processeurs s'arrêtent.
 - Une erreur de liaison UFS corrigée par le noyau, au quatrième réveil d'une série de quatre.
 - Pour un essai, bloquer `diting-resuspend` (`systemctl mask --runtime`) : il rendort le téléphone après 20 s.
+
+### Ce qui retient le sommeil profond (diagnostic du 2 janv. 2027, téléphone éveillé, écran éteint)
+
+- **CAMSS** : `acb7000.isp` actif depuis le démarrage, caméra fermée, avec 2 Gio/s réservés. Son compteur d'usage est à 0,
+  mais il a un enfant actif : l'ICP, que notre pilote allume au chargement (`child-1` dans la trace `rpm`).
+  En veille, `0965` et `pm_runtime_force_suspend` le relâchent ; éveillé, il coûte toujours.
+- **Affichage** : `ae00000.display-subsystem` est suspendu, mais ses quatre horloges (AHB, HF, SF, MDP) restent comptées
+  une fois de trop. Origine inconnue ; à relire juste après un démarrage, avant toute veille.
+- **PCIe (Wi-Fi)** : `dw_pcie_suspend_noirq()` ne coupe le lien que si la puce Wi-Fi est en D3hot. Sinon horloges, domaine
+  et une petite bande passante restent demandés pendant la veille. Suspect principal, à confirmer.
+- Le sommeil du groupe de processeurs le plus profond (`S1`) ne sert que pendant la veille : 5 fois, jamais au repos.
+- ADSP, SLPI et modem dorment bien de leur côté ; le CDSP est arrêté.
+- Seule une trace `rpmh` pendant une vraie veille dira quelles demandes restent au moment de s'endormir.
