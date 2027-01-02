@@ -1368,3 +1368,14 @@ Un seul périphérique bloque : `1dfa000.crypto` (moteur de chiffrement), décri
 tensions ajoutées par `0937` (voir [noyau.md](noyau.md)). `rpmhpd` est synchronisé aujourd'hui sans erreur UFS ; restent en
 attente `gcc`, `gpucc` (à cause de `3d6a000.gmu`), `mc_virt` et `aggre2` (à cause de `1dfa000.crypto`). Prochain essai : relâcher
 les interconnexions seules, avec une réservation de sécurité pour l'UFS.
+
+### Relâcher les interconnexions (2 janv. 2027, module de test `tools/veille/iccrelache.c`)
+
+Le module prend la place du pilote de `1dfa000.crypto` et réserve d'abord 2 915 200 et 819 200 (kB/s) pour l'UFS.
+`mc_virt` et `aggre2` passent à l'état synchronisé, et les bandes passantes du démarrage tombent à 0 ou aux vraies demandes.
+
+- **UFS : 0 erreur** en 3 min 15, lectures régulières comprises, puis 900 Mo lus (675 à 919 Mo/s) et 200 Mo écrits. `gcc` et
+  `gpucc` restent en attente (`3d6a000.gmu`) : ils n'ont pas été relâchés.
+- Éveillé, écran éteint : 597 mW avant, 556 mW après (une mesure de 80 s de chaque, à confirmer). Une seconde mesure après
+  est à écarter : l'écran s'était allumé.
+- La réserve vaut aussi en veille, et l'UFS n'a pas été essayé sans elle. Veille pas encore essayée dans cet état.
