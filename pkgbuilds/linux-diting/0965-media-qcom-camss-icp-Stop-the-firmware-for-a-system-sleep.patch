@@ -1,4 +1,4 @@
-From 2ed96d86e7f383b4c1aa2d0101e34ae33e994bb0 Mon Sep 17 00:00:00 2001
+From 8d2e84eaa007ba9e33f7963eb27cd177064aadbc Mon Sep 17 00:00:00 2001
 From: Fanasina RANDRIATSARAFARA <m.randriatsarafara.f@gmail.com>
 Date: Sat, 2 Jan 2027 07:44:44 +0300
 Subject: [PATCH] media: qcom: camss: icp: Stop the firmware for a system sleep
@@ -15,10 +15,10 @@ it belongs to.
  drivers/media/platform/qcom/camss/camss-bps.c |  28 +++-
  .../media/platform/qcom/camss/camss-icp-hfi.c |  56 ++++---
  .../media/platform/qcom/camss/camss-icp-hfi.h |   2 +
- drivers/media/platform/qcom/camss/camss-icp.c | 140 ++++++++++++++++--
+ drivers/media/platform/qcom/camss/camss-icp.c | 157 ++++++++++++++++--
  drivers/media/platform/qcom/camss/camss-icp.h |   4 +
- drivers/media/platform/qcom/camss/camss-ipe.c |  25 +++-
- 6 files changed, 212 insertions(+), 43 deletions(-)
+ drivers/media/platform/qcom/camss/camss-ipe.c |  25 ++-
+ 6 files changed, 229 insertions(+), 43 deletions(-)
 
 diff --git a/drivers/media/platform/qcom/camss/camss-bps.c b/drivers/media/platform/qcom/camss/camss-bps.c
 index 758fda0f3..443b4f8fe 100644
@@ -190,34 +190,38 @@ index d68892815..05b286204 100644
  void icp_hfi_deinit_queues(struct icp_hfi *hfi);
  
 diff --git a/drivers/media/platform/qcom/camss/camss-icp.c b/drivers/media/platform/qcom/camss/camss-icp.c
-index 6b12a1cc5..8ecc20da4 100644
+index 6b12a1cc5..aa3083c4d 100644
 --- a/drivers/media/platform/qcom/camss/camss-icp.c
 +++ b/drivers/media/platform/qcom/camss/camss-icp.c
-@@ -257,6 +257,8 @@ struct camss_icp {
+@@ -257,6 +257,10 @@ struct camss_icp {
  	struct mutex users_lock;
  	unsigned int users;
  	bool gated;
 +	bool off;	/* stopped by a system sleep, until the next user */
 +	struct work_struct restart;
++	struct work_struct start;
++	int start_ret;
  	struct camss_ipe *ipe;
  };
  
-@@ -569,10 +571,14 @@ static bool icp_is_engine_clk(const char *name)
- 	return strstr(name, "bps") || strstr(name, "ipe");
- }
- 
-+static int icp_restart(struct camss_icp *icp);
-+
- static int icp_ungate(struct camss_icp *icp)
+@@ -573,6 +577,16 @@ static int icp_ungate(struct camss_icp *icp)
  {
  	int i, ret;
  
-+	if (icp->off)
-+		return icp_restart(icp);
++	if (icp->off) {
++		/*
++		 * Not from here: the symbolic links met to reach the firmware
++		 * files would add to those of the open() that brought us here,
++		 * past the limit of 40.
++		 */
++		queue_work(system_dfl_wq, &icp->start);
++		flush_work(&icp->start);
++		return icp->start_ret;
++	}
  	if (!icp->gated)
  		return 0;
  
-@@ -619,7 +625,7 @@ void icp_put(struct icp_hfi *phfi)
+@@ -619,7 +633,7 @@ void icp_put(struct icp_hfi *phfi)
  	int i;
  
  	guard(mutex)(&icp->users_lock);
@@ -226,7 +230,7 @@ index 6b12a1cc5..8ecc20da4 100644
  		return;
  
  	for (i = icp->icp_res->clk_num - 1; i >= 0; i--)
-@@ -662,16 +668,19 @@ void icp_boost(struct icp_hfi *phfi, bool on)
+@@ -662,16 +676,19 @@ void icp_boost(struct icp_hfi *phfi, bool on)
  
  static int icp_boot(struct camss_icp *icp)
  {
@@ -251,7 +255,7 @@ index 6b12a1cc5..8ecc20da4 100644
  	}
  
  	/* Enable clocks */
-@@ -726,9 +735,13 @@ static int icp_boot(struct camss_icp *icp)
+@@ -726,9 +743,13 @@ static int icp_boot(struct camss_icp *icp)
  	ICP_STAGE_STOP(2, err_clk, "firmware loaded");
  
  	/* Allocate HFI queues */
@@ -268,7 +272,7 @@ index 6b12a1cc5..8ecc20da4 100644
  
  	ICP_STAGE_STOP(3, err_hfi, "HFI queues allocated, TrustZone not started");
  
-@@ -745,7 +758,8 @@ static int icp_boot(struct camss_icp *icp)
+@@ -745,7 +766,8 @@ static int icp_boot(struct camss_icp *icp)
  	dev_info(icp->dev, "starting the ICP through TrustZone (pas_id %d)\n",
  		 icp_res->pas_id);
  	/* let a log saver write the message out before a possible reset */
@@ -278,7 +282,7 @@ index 6b12a1cc5..8ecc20da4 100644
  	ret = qcom_pas_auth_and_reset(icp_res->pas_id);
  	if (ret) {
  		dev_err(icp->dev, "TZ auth_and_reset failed: %d\n", ret);
-@@ -857,14 +871,55 @@ static int icp_boot(struct camss_icp *icp)
+@@ -857,14 +879,55 @@ static int icp_boot(struct camss_icp *icp)
  err_running:
  	qcom_pas_shutdown(icp_res->pas_id);
  err_hfi:
@@ -336,10 +340,18 @@ index 6b12a1cc5..8ecc20da4 100644
  	return ret;
  }
  
-@@ -1611,6 +1666,52 @@ static const struct kernel_param_ops icp_selftest_run_ops = {
+@@ -1611,6 +1674,60 @@ static const struct kernel_param_ops icp_selftest_run_ops = {
  module_param_cb(icp_selftest_run, &icp_selftest_run_ops, NULL, 0200);
  MODULE_PARM_DESC(icp_selftest_run, "Write anything to run the selftest again (camera idle)");
  
++/* For icp_ungate(), which waits for it with users_lock */
++static void icp_start_work(struct work_struct *work)
++{
++	struct camss_icp *icp = container_of(work, struct camss_icp, start);
++
++	icp->start_ret = icp_restart(icp);
++}
++
 +/* Applications kept the nodes open over a system sleep */
 +static void icp_restart_work(struct work_struct *work)
 +{
@@ -389,15 +401,16 @@ index 6b12a1cc5..8ecc20da4 100644
  static int camss_icp_probe(struct platform_device *pdev)
  {
  	struct dev_pm_domain_attach_data pd_data = { .pd_flags = PD_FLAG_DEV_LINK_ON };
-@@ -1656,6 +1757,7 @@ static int camss_icp_probe(struct platform_device *pdev)
+@@ -1656,6 +1773,8 @@ static int camss_icp_probe(struct platform_device *pdev)
  
  	mutex_init(&icp->boost_lock);
  	mutex_init(&icp->users_lock);
 +	INIT_WORK(&icp->restart, icp_restart_work);
++	INIT_WORK(&icp->start, icp_start_work);
  	icp->users = 1;
  	ret = dev_pm_domain_attach_list(&pdev->dev, &pd_data, &icp->pd_list);
  	if (ret < 0 && ret != -EEXIST) {
-@@ -1759,6 +1861,8 @@ static void camss_icp_remove(struct platform_device *pdev)
+@@ -1759,6 +1878,8 @@ static void camss_icp_remove(struct platform_device *pdev)
  	icp_selftest_dev = NULL;
  	mutex_unlock(&icp_selftest_lock);
  
@@ -406,7 +419,7 @@ index 6b12a1cc5..8ecc20da4 100644
  	/* The engine clocks are stopped below with the others */
  	if (icp_get(&icp->hfi))
  		dev_err(icp->dev, "failed to start the engines\n");
-@@ -1773,9 +1877,11 @@ static void camss_icp_remove(struct platform_device *pdev)
+@@ -1773,9 +1894,11 @@ static void camss_icp_remove(struct platform_device *pdev)
  
  	icp_res = icp->icp_res;
  	icp->hfi.ready = false;
@@ -421,7 +434,7 @@ index 6b12a1cc5..8ecc20da4 100644
  
  	icp_hfi_deinit_queues(&icp->hfi);
  
-@@ -1784,7 +1890,8 @@ static void camss_icp_remove(struct platform_device *pdev)
+@@ -1784,7 +1907,8 @@ static void camss_icp_remove(struct platform_device *pdev)
  			icc_set_bw(icp->icc_path[i], 0, 0);
  	}
  	icp_rates_dev = NULL;
@@ -431,7 +444,7 @@ index 6b12a1cc5..8ecc20da4 100644
  
  	pm_runtime_put_sync(&pdev->dev);
  	pm_runtime_disable(&pdev->dev);
-@@ -1891,6 +1998,7 @@ static struct platform_driver camss_icp_driver = {
+@@ -1891,6 +2015,7 @@ static struct platform_driver camss_icp_driver = {
  	.driver = {
  		.name = "camss-icp",
  		.of_match_table = camss_icp_of_match,

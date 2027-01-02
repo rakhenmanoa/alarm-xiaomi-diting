@@ -1315,7 +1315,11 @@ Puissance médiane sur deux minutes, une seule mesure de chaque : 388 mW avant, 
 Premiers essais le 2 janv. 2027 : le téléphone s'endort (`deep`) et se réveille, alarme RTC comprise.
 
 - **Images vertes après une veille** : le domaine d'alimentation de la caméra est coupé, le firmware de l'ICP est perdu
-  et chaque commande expire (`HFI command 0x1010008 timed out`). Patch `0965`, à essayer.
+  et chaque commande expire (`HFI command 0x1010008 timed out`). Patch `0965` : firmware arrêté avant la
+  veille, relancé à la première ouverture (2,6 s au lieu de 1,4 s). Après 63 s de veille, trois ouvertures normales à 60 i/s.
+  Le rechargement passe par une tâche à part : lancé depuis `open()`, il dépasse la limite de 40 liens symboliques (`-ELOOP`).
+  Pas encore essayé : caméra ouverte pendant la veille.
+- `cxsd` reste à 0 même avec l'ICP, ses horloges et sa bande passante arrêtés : autre chose retient la puce.
 - **Aucun gain mesuré** : 10 min éveillé écran éteint, compteur de batterie 3396 -> 3375 mAh ; 10 min de veille
   (3 veilles), 3375 -> 3349. Le compteur se met à jour avec retard : l'écart n'est pas significatif.
 - `aosd`, `cxsd` et `ddr` restent à 0 dans `/sys/kernel/debug/qcom_stats` : seuls les processeurs s'arrêtent.
