@@ -17,7 +17,7 @@
  * À chaque geste, on rallume l'écran (requête DPMS « On » à KWin), sauf :
  *  - écran déjà allumé (événement arrivé pendant la fermeture du capteur) ;
  *  - capteur de proximité couvert (poche, face contre la table) : l'état
- *    est lu dans iio-sensor-proxy (propriété en cache, aucun délai) ;
+ *    est lu dans iio-sensor-proxy au moment du geste ;
  *  - appel actif : l'écran est géré par diting-proximite-appel (porter le
  *    téléphone à l'oreille est aussi un geste « lever ») ;
  *  - moins de DELAI_GESTE après le dernier rallumage : en main, le SLPI
@@ -117,19 +117,35 @@ init_proximite (void)
 	g_signal_connect (capteurs, "notify::g-name-owner", G_CALLBACK (proprio_change), NULL);
 }
 
+/*
+ * Lit une propriété à la source, pas dans le cache du GDBusProxy :
+ * iio-sensor-proxy n'annonce les changements qu'aux clients qui ont réservé
+ * le capteur, et ne renvoie pas la valeur à la réservation. Un « libre »
+ * arrivé écran allumé (proximité libérée) nous échappait, et le cache
+ * restait sur « couvert » : tous les gestes suivants étaient ignorés.
+ */
+static gboolean
+lire_booleen (const gchar *nom)
+{
+	g_autoptr (GError) err = NULL;
+	g_autoptr (GVariant) rep = NULL;
+	g_autoptr (GVariant) v = NULL;
+
+	rep = g_dbus_proxy_call_sync (capteurs, "org.freedesktop.DBus.Properties.Get",
+				      g_variant_new ("(ss)", "net.hadess.SensorProxy", nom),
+				      G_DBUS_CALL_FLAGS_NONE, 500, NULL, &err);
+	if (!rep) {
+		g_warning ("lecture de %s : %s", nom, err->message);
+		return FALSE;
+	}
+	g_variant_get (rep, "(v)", &v);
+	return g_variant_is_of_type (v, G_VARIANT_TYPE_BOOLEAN) && g_variant_get_boolean (v);
+}
+
 static gboolean
 proximite_couverte (void)
 {
-	g_autoptr (GVariant) a = NULL;
-	g_autoptr (GVariant) proche = NULL;
-
-	if (!capteurs)
-		return FALSE;
-	a = g_dbus_proxy_get_cached_property (capteurs, "HasProximity");
-	if (!a || !g_variant_get_boolean (a))
-		return FALSE;
-	proche = g_dbus_proxy_get_cached_property (capteurs, "ProximityNear");
-	return proche && g_variant_get_boolean (proche);
+	return capteurs && lire_booleen ("HasProximity") && lire_booleen ("ProximityNear");
 }
 
 /*****************************************************************************/
